@@ -16,6 +16,9 @@ rustroad-workspace = { path = "crates/rustroad-workspace" }
 rustroad-flow = { path = "crates/rustroad-flow" }
 rustroad-pyjson = { path = "crates/rustroad-pyjson" }
 rustroad-antenna-verify = { path = "crates/rustroad-antenna-verify" }
+# Shared RustRCX submodule crates (switch to git + rev pin once lab-emi/RustRCX is published).
+rustrcx-core = { git = "https://github.com/lab-emi/RustRCX.git", rev = "1fcbe1f2566baad509b0239cdc036deaac734eda" }
+rustrcx-formats = { git = "https://github.com/lab-emi/RustRCX.git", rev = "1fcbe1f2566baad509b0239cdc036deaac734eda" }
 serde = { version = "=1.0.228", features = ["derive", "rc"] }
 serde_json = { version = "=1.0.149", features = ["raw_value"] }
 thiserror = "=2.0.18"

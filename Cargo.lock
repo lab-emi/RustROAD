@@ -277,6 +277,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustrcx-core"
+version = "0.1.0"
+source = "git+https://github.com/lab-emi/RustRCX.git?rev=1fcbe1f2566baad509b0239cdc036deaac734eda#1fcbe1f2566baad509b0239cdc036deaac734eda"
+dependencies = [
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "rustrcx-formats"
+version = "0.1.0"
+source = "git+https://github.com/lab-emi/RustRCX.git?rev=1fcbe1f2566baad509b0239cdc036deaac734eda#1fcbe1f2566baad509b0239cdc036deaac734eda"
+dependencies = [
+ "rayon",
+ "rustrcx-core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "rustroad-antenna-verify"
 version = "0.5.0"
 dependencies = [
@@ -306,6 +331,7 @@ name = "rustroad-core"
 version = "0.5.0"
 dependencies = [
  "rayon",
+ "rustrcx-core",
  "serde",
  "serde_json",
  "sha2",
@@ -331,6 +357,7 @@ name = "rustroad-formats"
 version = "0.5.0"
 dependencies = [
  "rayon",
+ "rustrcx-formats",
  "serde",
  "serde_json",
  "thiserror",

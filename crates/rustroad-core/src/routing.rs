@@ -1742,15 +1742,6 @@ pub(crate) fn instance_index_override_bytes(
     )
 }
 
-pub(crate) fn instance_geometry_bytes(
-    source: &InstanceObstacles,
-    die: Rect,
-    bin: i64,
-    layer_count: usize,
-    limits: &RouteLimits,
-) -> Result<u64> {
-    instance_geometry_bytes_mode(source, die, bin, layer_count, limits, None)
-}
 fn instance_geometry_bytes_mode(
     source: &InstanceObstacles,
     die: Rect,
@@ -1859,6 +1850,7 @@ impl<'a> InstanceIndex<'a> {
     /// Extraction index: shares the router's bins and work accounting, plus
     /// cached instance bounds and a layer mask that skip instances without
     /// metal on the queried layer before any template work is charged.
+    #[cfg(test)]
     pub(crate) fn for_geometry(
         source: &'a InstanceObstacles,
         die: Rect,
