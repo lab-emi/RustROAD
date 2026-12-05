@@ -1,0 +1,24 @@
+{
+  "schema": "rustroad.ir-tech.v1",
+  "name": "SkyWater SKY130A",
+  "sources": [
+    "https://skywater-pdk.readthedocs.io/en/main/rules/rcx.html#resistance-values",
+    "https://github.com/google/skywater-pdk-libs-sky130_fd_sc_hd/blob/main/tech/sky130_fd_sc_hd.tlef"
+  ],
+  "notes": "Public RCX resistances and HD technology LEF thicknesses and average current limits at 90 C. The li1 limit uses the met1 limit per area as a screening assumption. Area limits are derived from width limits and thickness.",
+  "layers": {
+    "li1": { "r_sheet_ohm_per_sq": 12.8, "thickness_um": 0.10, "em_max_ma_per_um": 0.8, "em_max_a_per_m2": 8.0e9 },
+    "met1": { "r_sheet_ohm_per_sq": 0.125, "thickness_um": 0.35, "em_max_ma_per_um": 2.8, "em_max_a_per_m2": 8.0e9 },
+    "met2": { "r_sheet_ohm_per_sq": 0.125, "thickness_um": 0.35, "em_max_ma_per_um": 2.8, "em_max_a_per_m2": 8.0e9 },
+    "met3": { "r_sheet_ohm_per_sq": 0.047, "thickness_um": 0.8, "em_max_ma_per_um": 6.8, "em_max_a_per_m2": 8.5e9 },
+    "met4": { "r_sheet_ohm_per_sq": 0.047, "thickness_um": 0.8, "em_max_ma_per_um": 6.8, "em_max_a_per_m2": 8.5e9 },
+    "met5": { "r_sheet_ohm_per_sq": 0.029, "thickness_um": 1.2, "em_max_ma_per_um": 10.17, "em_max_a_per_m2": 8.475e9 }
+  },
+  "vias": {
+    "mcon": { "r_cut_ohm": 152.0, "em_max_ma_per_cut": 0.36, "layers": ["li1", "met1"] },
+    "via": { "r_cut_ohm": 4.50, "em_max_ma_per_cut": 0.29, "layers": ["met1", "met2"] },
+    "via2": { "r_cut_ohm": 3.41, "em_max_ma_per_cut": 0.48, "layers": ["met2", "met3"] },
+    "via3": { "r_cut_ohm": 3.41, "em_max_ma_per_cut": 0.48, "layers": ["met3", "met4"] },
+    "via4": { "r_cut_ohm": 0.38, "em_max_ma_per_cut": 2.49, "layers": ["met4", "met5"] }
+  }
+}

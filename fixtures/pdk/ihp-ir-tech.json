@@ -1,0 +1,25 @@
+{
+  "schema": "rustroad.ir-tech.v1",
+  "name": "IHP SG13G2",
+  "sources": [
+    "https://ihp-open-pdk-docs.readthedocs.io/en/main/process_specs/02_process_control_params.html"
+  ],
+  "notes": "Typical resistances and nominal thicknesses. The 105 C drawn-width limits are applied over all widths, with conservative screening for widths covered by the narrow-wire fixed-current rules. Area limits are derived from width limits and thickness.",
+  "layers": {
+    "Metal1": { "r_sheet_ohm_per_sq": 0.110, "thickness_um": 0.42, "em_max_ma_per_um": 1.0, "em_max_a_per_m2": 2.380952381e9 },
+    "Metal2": { "r_sheet_ohm_per_sq": 0.088, "thickness_um": 0.49, "em_max_ma_per_um": 2.0, "em_max_a_per_m2": 4.081632653e9 },
+    "Metal3": { "r_sheet_ohm_per_sq": 0.088, "thickness_um": 0.49, "em_max_ma_per_um": 2.0, "em_max_a_per_m2": 4.081632653e9 },
+    "Metal4": { "r_sheet_ohm_per_sq": 0.088, "thickness_um": 0.49, "em_max_ma_per_um": 2.0, "em_max_a_per_m2": 4.081632653e9 },
+    "Metal5": { "r_sheet_ohm_per_sq": 0.088, "thickness_um": 0.49, "em_max_ma_per_um": 2.0, "em_max_a_per_m2": 4.081632653e9 },
+    "TopMetal1": { "r_sheet_ohm_per_sq": 0.018, "thickness_um": 2.0, "em_max_ma_per_um": 15.0, "em_max_a_per_m2": 7.5e9 },
+    "TopMetal2": { "r_sheet_ohm_per_sq": 0.011, "thickness_um": 3.0, "em_max_ma_per_um": 16.0, "em_max_a_per_m2": 5.333333333e9 }
+  },
+  "vias": {
+    "Via1": { "r_cut_ohm": 9.0, "em_max_ma_per_cut": 0.4, "layers": ["Metal1", "Metal2"] },
+    "Via2": { "r_cut_ohm": 9.0, "em_max_ma_per_cut": 0.4, "layers": ["Metal2", "Metal3"] },
+    "Via3": { "r_cut_ohm": 9.0, "em_max_ma_per_cut": 0.4, "layers": ["Metal3", "Metal4"] },
+    "Via4": { "r_cut_ohm": 9.0, "em_max_ma_per_cut": 0.4, "layers": ["Metal4", "Metal5"] },
+    "TopVia1": { "r_cut_ohm": 2.2, "em_max_ma_per_cut": 1.4, "layers": ["Metal5", "TopMetal1"] },
+    "TopVia2": { "r_cut_ohm": 1.1, "em_max_ma_per_cut": 10.0, "layers": ["TopMetal1", "TopMetal2"] }
+  }
+}

@@ -4,6 +4,7 @@ use serde::Serialize;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
+mod ir_drop;
 mod layout_commands;
 mod steps;
 
@@ -66,6 +67,8 @@ impl EcoBudgetArgs {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Extract a supply grid and analyze static IR drop, transient drop, and EM.
+    IrDrop(ir_drop::Args),
     /// Import the strict JSON physical-design subset into a new workspace.
     Init {
         #[arg(long)]
@@ -651,6 +654,14 @@ fn emit_diagnostic(value: &impl Serialize) -> Result<(), Box<dyn std::error::Err
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     // Flow steps are file-only and open no workspace in this process.
     let cli = match cli.command {
+        Command::IrDrop(args) => {
+            let limits = Limits {
+                max_cells: cli.max_cells,
+                max_rows: cli.max_rows,
+                max_expansions: cli.max_expansions,
+            };
+            return args.run(cli.workspace.as_deref(), &limits);
+        }
         Command::Step(step) => return steps::run(step),
         Command::Layout(command) => {
             let limits = Limits {
@@ -1331,6 +1342,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         | Command::ApplyEco { .. }
         | Command::AntennaEco { .. }
         | Command::Floorplan { .. }
+        | Command::IrDrop(_)
         | Command::Step(_)
         | Command::Layout(_) => {
             unreachable!("file-only commands return before the workspace check")

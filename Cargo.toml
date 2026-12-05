@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/rustroad-core", "crates/rustroad-formats", "crates/rustroad-workspace", "crates/rustroad-flow", "crates/rustroad-cli", "crates/rustroad-pyjson", "crates/rustroad-antenna-verify"]
+members = ["crates/rustroad-core", "crates/rustroad-formats", "crates/rustroad-workspace", "crates/rustroad-flow", "crates/rustroad-cli", "crates/rustroad-pyjson", "crates/rustroad-antenna-verify", "crates/rustroad-ir"]
 resolver = "3"
 
 [workspace.package]
@@ -16,9 +16,12 @@ rustroad-workspace = { path = "crates/rustroad-workspace" }
 rustroad-flow = { path = "crates/rustroad-flow" }
 rustroad-pyjson = { path = "crates/rustroad-pyjson" }
 rustroad-antenna-verify = { path = "crates/rustroad-antenna-verify" }
+rustroad-ir = { path = "crates/rustroad-ir" }
 # Shared RustRCX submodule crates (switch to git + rev pin once lab-emi/RustRCX is published).
 rustrcx-core = { git = "https://github.com/lab-emi/RustRCX.git", rev = "1fcbe1f2566baad509b0239cdc036deaac734eda" }
 rustrcx-formats = { git = "https://github.com/lab-emi/RustRCX.git", rev = "1fcbe1f2566baad509b0239cdc036deaac734eda" }
+rustspice-core = { git = "https://github.com/lab-emi/RustSpice.git", rev = "5958829ab3272c4c7b7229b1ef3ac4a2998d763f" }
+rustspice-solver = { git = "https://github.com/lab-emi/RustSpice.git", rev = "5958829ab3272c4c7b7229b1ef3ac4a2998d763f" }
 serde = { version = "=1.0.228", features = ["derive", "rc"] }
 serde_json = { version = "=1.0.149", features = ["raw_value"] }
 thiserror = "=2.0.18"
@@ -27,6 +30,7 @@ rayon = "=1.12.0"
 memmap2 = "=0.9.11"
 fs2 = "=0.4.3"
 clap = { version = "=4.6.7", features = ["derive"] }
+xxhash-rust = { version = "=0.8.19", default-features = false, features = ["xxh3"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

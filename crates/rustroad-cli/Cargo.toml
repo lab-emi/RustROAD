@@ -18,6 +18,7 @@ rustroad-workspace.workspace = true
 rustroad-flow.workspace = true
 rustroad-pyjson.workspace = true
 rustroad-antenna-verify.workspace = true
+rustroad-ir.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

@@ -1,0 +1,22 @@
+[package]
+name = "rustroad-ir"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Resistive PDN extraction, IR-drop analysis, and electromigration checks"
+
+[dependencies]
+rayon.workspace = true
+rustroad-core.workspace = true
+rustroad-formats.workspace = true
+rustroad-workspace.workspace = true
+rustspice-core.workspace = true
+rustspice-solver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+xxhash-rust.workspace = true
+
+[lints]
+workspace = true

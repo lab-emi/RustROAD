@@ -1,0 +1,25 @@
+{
+  "schema": "rustroad.ir-tech.v1",
+  "name": "GF180MCU D (5LM, 11 kA top metal)",
+  "sources": [
+    "https://gf180mcu-pdk.readthedocs.io/en/latest/analog/layout/inter_specs/inter_specs_4.html",
+    "https://gf180mcu-pdk.readthedocs.io/en/latest/analog/spice/elec_specs/elec_specs_5_2.html",
+    "https://gf180mcu-pdk.readthedocs.io/en/latest/physical_verification/design_manual/drm_14_2.html",
+    "https://opencircuitdesign.com/open_pdks/reference.html"
+  ],
+  "notes": "Typical resistances and 110 C unidirectional EM limits. Metal5 and MetalTop are alternative names for the fifth, 1.1 um top conductor in this stack. Area limits are derived from the aluminum thickness and width limits.",
+  "layers": {
+    "Metal1": { "r_sheet_ohm_per_sq": 0.090, "thickness_um": 0.45, "em_max_ma_per_um": 1.0, "em_max_a_per_m2": 2.222222222e9 },
+    "Metal2": { "r_sheet_ohm_per_sq": 0.090, "thickness_um": 0.45, "em_max_ma_per_um": 1.0, "em_max_a_per_m2": 2.222222222e9 },
+    "Metal3": { "r_sheet_ohm_per_sq": 0.090, "thickness_um": 0.45, "em_max_ma_per_um": 1.0, "em_max_a_per_m2": 2.222222222e9 },
+    "Metal4": { "r_sheet_ohm_per_sq": 0.090, "thickness_um": 0.45, "em_max_ma_per_um": 1.0, "em_max_a_per_m2": 2.222222222e9 },
+    "Metal5": { "r_sheet_ohm_per_sq": 0.040, "thickness_um": 1.10, "em_max_ma_per_um": 2.2, "em_max_a_per_m2": 2.0e9 },
+    "MetalTop": { "r_sheet_ohm_per_sq": 0.040, "thickness_um": 1.10, "em_max_ma_per_um": 2.2, "em_max_a_per_m2": 2.0e9 }
+  },
+  "vias": {
+    "Via1": { "r_cut_ohm": 4.5, "em_max_ma_per_cut": 0.28, "layers": ["Metal1", "Metal2"] },
+    "Via2": { "r_cut_ohm": 4.5, "em_max_ma_per_cut": 0.28, "layers": ["Metal2", "Metal3"] },
+    "Via3": { "r_cut_ohm": 4.5, "em_max_ma_per_cut": 0.28, "layers": ["Metal3", "Metal4"] },
+    "Via4": { "r_cut_ohm": 4.5, "em_max_ma_per_cut": 0.28 }
+  }
+}
