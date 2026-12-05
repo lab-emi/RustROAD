@@ -17,7 +17,7 @@
 //!    exist in the timed netlist, and all reports must come from one
 //!    workspace revision;
 //! 4. refinement: the netlist being edited must equal the timed netlist up
-//!    to inserted buffer trees (clock tree) and tie cells; an instance with
+//!    to inserted buffer trees (clock tree), tie cells and tie fanout copies; an instance with
 //!    the ECO prefix that only the timed netlist has means the reports belong
 //!    to a later netlist.
 //!
@@ -477,6 +477,75 @@ fn signal_pins(dirs: &PinDirections, master: &str) -> Option<(Vec<String>, Vec<S
     Some((inputs, outputs))
 }
 
+struct Driver<'a> {
+    instance: &'a rustroad_formats::verilog::Instance,
+    pin: String,
+}
+
+fn net_drivers<'a>(
+    netlist: &'a Netlist,
+    index: &NetIndex,
+    dirs: &PinDirections,
+) -> Result<HashMap<String, Option<Driver<'a>>>> {
+    let mut drivers = HashMap::new();
+    for instance in &netlist.instances {
+        let Some((_, outputs)) = signal_pins(dirs, &instance.cell) else {
+            continue;
+        };
+        for pin in outputs {
+            if let Some(key) = index.pin_net.get(&format!("{}/{pin}", instance.name)) {
+                drivers
+                    .entry(index.root(key)?)
+                    .and_modify(|driver| *driver = None)
+                    .or_insert(Some(Driver { instance, pin }));
+            }
+        }
+    }
+    Ok(drivers)
+}
+
+fn tie_copy_net(instance: &str) -> Option<String> {
+    let sequence = instance.strip_prefix(crate::ties::TIE_COPY_PREFIX)?;
+    sequence
+        .parse::<usize>()
+        .ok()
+        .filter(|number| number.to_string() == sequence)
+        .map(|number| format!("{}{number}", crate::ties::TIE_COPY_NET_PREFIX))
+}
+
+/// The importer copies a tie master and its input bindings, keeps the same
+/// output pin, and gives that pin a private net. This also distinguishes the
+/// two outputs of a dual-polarity tie master.
+fn is_tie_copy(
+    copy: &Driver<'_>,
+    original: &Driver<'_>,
+    timed: &NetIndex,
+    have: &str,
+    dirs: &PinDirections,
+) -> Result<bool> {
+    let Some(copy_net) = tie_copy_net(&copy.instance.name) else {
+        return Ok(false);
+    };
+    if copy.instance.cell != original.instance.cell
+        || copy.pin != original.pin
+        || !timed.same(&copy_net, have)?
+    {
+        return Ok(false);
+    }
+    let Some((inputs, _)) = signal_pins(dirs, &copy.instance.cell) else {
+        return Ok(false);
+    };
+    for input in inputs {
+        let source_key = format!("{}/{}", original.instance.name, input);
+        let copy_key = format!("{}/{}", copy.instance.name, input);
+        match (timed.pin_net.get(&source_key), timed.pin_net.get(&copy_key)) {
+            (Some(source), Some(copy)) if timed.same(source, copy)? => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 /// `edited` must equal `timed` up to inserted buffer trees and tie cells.
 pub fn check_refinement(
     edited: &Netlist,
@@ -534,18 +603,17 @@ pub fn check_refinement(
         }
         b.inserted_instances.push(i.name.clone());
     }
-    // Driver of every timed net class (output pins by cell-LEF direction).
-    let mut driver: HashMap<String, &str> = HashMap::new();
-    for i in &timed.instances {
-        let Some((_, outputs)) = signal_pins(dirs, &i.cell) else {
-            continue;
-        };
-        for pin in outputs {
-            if let Some(key) = t.pin_net.get(&format!("{}/{}", i.name, pin)) {
-                driver.insert(t.root(key)?, i.name.as_str());
-            }
-        }
-    }
+    let driver = net_drivers(timed, t, dirs)?;
+    let edited_index = b
+        .inserted_instances
+        .iter()
+        .any(|name| tie_copy_net(name).is_some())
+        .then(|| NetIndex::new(edited, cells, limits))
+        .transpose()?;
+    let edited_drivers = edited_index
+        .as_ref()
+        .map(|index| net_drivers(edited, index, dirs))
+        .transpose()?;
     let timed_by_name: HashMap<&str, &rustroad_formats::verilog::Instance> = timed
         .instances
         .iter()
@@ -587,14 +655,30 @@ pub fn check_refinement(
             }
             let mut ok = false;
             for _ in 0..MAX_BUFFER_WALK {
-                let Some(d) = driver.get(&t.root(&have)?) else {
+                let Some(Some(d)) = driver.get(&t.root(&have)?) else {
                     break;
                 };
-                if ties.contains(d) && matches!(signal, Expr::Constant(_)) {
+                let instance = d.instance.name.as_str();
+                if ties.contains(instance) && matches!(signal, Expr::Constant(_)) {
                     ok = true;
                     break;
                 }
-                let Some(input) = buffer_input.get(d) else {
+                if !edited_names.contains(instance)
+                    && tie_copy_net(instance).is_some()
+                    && dirs
+                        .get(&i.cell)
+                        .and_then(|pins| pins.get(&pin))
+                        .map(String::as_str)
+                        == Some("INPUT")
+                    && let Some((index, drivers)) =
+                        edited_index.as_ref().zip(edited_drivers.as_ref())
+                    && let Some(Some(original)) = drivers.get(&index.root(&want)?)
+                    && is_tie_copy(d, original, t, &have, dirs)?
+                {
+                    ok = true;
+                    break;
+                }
+                let Some(input) = buffer_input.get(instance) else {
                     break;
                 };
                 have = input.clone();

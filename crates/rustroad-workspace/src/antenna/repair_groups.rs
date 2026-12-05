@@ -9,9 +9,9 @@
 use super::net_index::NetIndex;
 use super::report::SourceDigest;
 use super::{
-    AntennaReport, AntennaRequest, InventoryBounds, InventoryReport, NetObservation, Prepared,
-    RepairReport, RepairRequest, RepairScope, RepairSession, check_prepared, cut_area_source,
-    inventory, planner_limits, prepare, prepare_cut_area, repair_prepared, source_fingerprint,
+    AntennaPdk, AntennaReport, AntennaRequest, InventoryBounds, InventoryReport, NetObservation,
+    Prepared, RepairReport, RepairRequest, RepairScope, RepairSession, check_prepared,
+    cut_area_source, inventory, planner_limits, prepare_model, repair_prepared, source_fingerprint,
     validate_selection,
 };
 use crate::{Error, Metadata, Result, SnapshotCaps};
@@ -23,7 +23,11 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+mod closure;
 mod via_offsets;
+pub use closure::{
+    CloseAntennaReport, CloseAntennaRequest, close_antenna, plan_ranked_antenna_groups,
+};
 pub use via_offsets::{ViaOffsetPlan, ViaOffsetSummary, read_via_offset_plan, repair_via_offsets};
 
 fn trace(message: impl FnOnce() -> String) {
@@ -82,6 +86,8 @@ pub struct RankedGroupRepair {
     /// Outer order is priority order. Each group contains sorted canonical names.
     pub groups: Vec<Vec<String>>,
     pub cut_area_model: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdk: Option<AntennaPdk>,
     /// Source fingerprint of the base check, including the exact model.
     pub source_sha256: String,
     /// Planner work limit per attempt; aggregate work remains in the policy.
@@ -325,12 +331,20 @@ struct Session {
     logical: u64,
     paranoid: bool,
 }
+#[derive(Default)]
+struct SessionModel<'a> {
+    pdk: Option<AntennaPdk>,
+    detect_pdk: bool,
+    path: Option<&'a Path>,
+    source: Option<&'a str>,
+}
+
 impl Session {
     fn open(
         path: &Path,
         base_rev: &str,
         limits: &Limits,
-        bound_model: Option<(&Path, &str)>,
+        model: SessionModel<'_>,
     ) -> Result<(Self, Prepared)> {
         let lock = crate::lock(path, false, true)?;
         crate::check_base(base_rev, &crate::head(path)?)?;
@@ -365,8 +379,11 @@ impl Session {
         }
         // Preparation depends on static placement/PDN/LEF/config, not signal routes.
         // The selected jumper worker changes only signal routes and revision fields.
-        let mut prep = prepare(&metadata.design, bundle, &placed, state)?;
-        prepare_cut_area(&mut prep, bound_model.map(|(path, _)| path))?;
+        let pdk = match model.pdk {
+            None if model.detect_pdk => AntennaPdk::detect(&bundle.technology)?,
+            pdk => pdk,
+        };
+        let prep = prepare_model(&metadata.design, bundle, &placed, state, pdk, model.path)?;
         let digest = SourceDigest::new(
             &metadata.design,
             &bundle.connectivity,
@@ -375,7 +392,7 @@ impl Session {
             &prep.sources,
         )?;
         let source = digest.fingerprint(&state.routes)?;
-        if bound_model.is_some_and(|(_, sha)| sha != source) {
+        if model.source.is_some_and(|sha| sha != source) {
             return Err(super::fail(
                 "STALE_REPORT",
                 "ranked base route or model source differs",
@@ -423,6 +440,39 @@ impl Session {
             .map(|r| &r.routes)
             .ok_or_else(|| super::fail("NO_ROUTING", "missing routing state"))
     }
+
+    fn refresh(&mut self, prep: &Prepared) -> Result<()> {
+        let bundle = self
+            .metadata
+            .physical
+            .as_ref()
+            .ok_or_else(|| super::fail("NO_PHYSICAL", "missing physical state"))?;
+        let state = bundle
+            .routing
+            .as_ref()
+            .ok_or_else(|| super::fail("NO_ROUTING", "missing routing state"))?;
+        self.digest = SourceDigest::new(
+            &self.metadata.design,
+            &bundle.connectivity,
+            &self.placed,
+            state,
+            &prep.sources,
+        )?;
+        self.source = self.digest.fingerprint(&state.routes)?;
+        self.index = NetIndex::new(prep, &state.routes)?;
+        Ok(())
+    }
+
+    fn advance(&mut self) -> Result<()> {
+        self.logical += 1;
+        self.number = crate::next_free_revision(&self.path, self.number)?;
+        self.metadata
+            .parent_revision
+            .clone_from(&self.metadata.revision);
+        self.metadata.revision = format!("rev{}", self.number);
+        self.source = self.digest.fingerprint(self.routes()?)?;
+        Ok(())
+    }
     fn inventory(&self, prep: &Prepared) -> Result<InventoryReport> {
         let mut inventory = inventory::from_prepared(
             &self.metadata,
@@ -460,12 +510,14 @@ impl Session {
         before_bytes: u64,
         remaining: usize,
         max_planner_work: Option<usize>,
+        antenna: AntennaRequest,
     ) -> Result<RepairReport> {
         let base = self.metadata.revision.clone();
         let mut result = repair_prepared(
             &self.path,
             &base,
             &RepairRequest {
+                antenna,
                 scope: RepairScope::SelectedSupportedNets(names.to_vec()),
                 max_jumpers: remaining,
                 max_planner_work,
@@ -490,12 +542,8 @@ impl Session {
             // next slot after its parent, skipping orphan directories of
             // interrupted commits exactly as `commit_in_place` does (the
             // session holds the exclusive lock, so the slots cannot change).
-            self.logical += 1;
-            self.number = crate::next_free_revision(&self.path, self.number)?;
-            self.metadata.parent_revision = base;
-            self.metadata.revision = format!("rev{}", self.number);
+            self.advance()?;
             result.revision.clone_from(&self.metadata.revision);
-            self.source = self.digest.fingerprint(self.routes()?)?;
         }
         Ok(result)
     }
@@ -560,7 +608,7 @@ fn macro_touches(session: &Session) -> Result<BTreeSet<String>> {
             && model.masters[model.instance_masters[instance as usize] as usize]
                 .class
                 .as_deref()
-                == Some("BLOCK")
+                .is_some_and(|class| class.split_whitespace().next() == Some("BLOCK"))
         {
             touches.insert(model.nets[net as usize].name.clone());
         }
@@ -611,8 +659,12 @@ fn eligible_ranked(
         .map(|(id, layer)| (layer.name.as_str(), id))
         .collect();
     let mut first: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut pin_cut = BTreeSet::new();
     for row in report.checks.iter().filter(|row| row.violated) {
-        let id = layers[row.layer.as_str()];
+        let Some(&id) = layers.get(row.layer.as_str()) else {
+            pin_cut.insert(row.net.as_str());
+            continue;
+        };
         let existing = first.entry(row.net.as_str()).or_insert(id);
         if prep.positions[id] < prep.positions[*existing] {
             *existing = id;
@@ -622,9 +674,10 @@ fn eligible_ranked(
     eligible(report, touches)
         .into_iter()
         .filter(|net| {
-            first.get(net.as_str()).is_some_and(|&id| {
-                prep.input.layers[id].vertical.is_some() && upper.contains(&(id as u32))
-            })
+            !pin_cut.contains(net.as_str())
+                && first.get(net.as_str()).is_some_and(|&id| {
+                    prep.input.layers[id].vertical.is_some() && upper.contains(&(id as u32))
+                })
         })
         .collect()
 }
@@ -662,11 +715,11 @@ pub fn repair_antenna_groups(
         workspace,
         base_rev,
         limits,
-        ranked.map(|ranked| {
-            (
-                ranked.cut_area_model.as_path(),
-                ranked.source_sha256.as_str(),
-            )
+        ranked.map_or_else(SessionModel::default, |ranked| SessionModel {
+            pdk: ranked.pdk,
+            path: Some(&ranked.cut_area_model),
+            source: Some(&ranked.source_sha256),
+            ..SessionModel::default()
         }),
     )?;
     trace(|| format!("open {:.3}s", started.elapsed().as_secs_f64()));
@@ -841,6 +894,7 @@ pub fn repair_antenna_groups(
                 before_bytes,
                 p.max_total_jumpers - total_jumpers,
                 max_planner_work,
+                AntennaRequest::default(),
             )?;
             drop(before);
             repairs_total += repair_tick.elapsed().as_secs_f64();

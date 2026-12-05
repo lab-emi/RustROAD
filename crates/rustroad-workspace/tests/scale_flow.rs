@@ -340,6 +340,11 @@ fn floorplan_place_and_track_route_round_trip_through_schema_6() {
     let f = Fixture::new();
     let report = f.floorplan("a").unwrap();
     assert_eq!(report["io_pins"], 5);
+    assert_eq!(report["pin_buses"], serde_json::json!({}));
+    let floor: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.path("a-floor.json")).unwrap()).unwrap();
+    assert_eq!(floor["pin_buses"], serde_json::json!({}));
+    assert_eq!(floor["macro_placements"], serde_json::json!({}));
     assert!(report["estimated_utilization"].as_f64().unwrap() <= 0.41);
     // The floorplan outputs are deterministic and refuse to overwrite inputs.
     let again = f.floorplan("b").unwrap();

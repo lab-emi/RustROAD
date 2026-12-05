@@ -85,6 +85,7 @@ pub struct FloorplanReport {
     pub io_width_dbu: i64,
     pub io_order: &'static str,
     pub placement_hpwl_dbu: u64,
+    pub pin_buses: BTreeMap<String, BTreeMap<String, [i64; 2]>>,
     pub outputs: Vec<Artifact>,
     pub status: &'static str,
 }
@@ -638,6 +639,8 @@ pub fn floorplan_with_limits(
         "die_area": die,
         "core_area": core,
         "site": {"name": req.site, "width": sw, "height": sh},
+        "macro_placements": design_floor.macro_placements,
+        "pin_buses": design_floor.pin_buses,
         "rows": floor_rows.iter().map(|r| serde_json::json!({"x_start": r.x_start, "x_end": r.x_end, "y": r.y})).collect::<Vec<_>>(),
     });
     let mut outputs = Vec::new();
@@ -675,6 +678,7 @@ pub fn floorplan_with_limits(
         io_width_dbu: io_width,
         io_order: "connectivity_centroid_nearest_side",
         placement_hpwl_dbu: hpwl,
+        pin_buses: design_floor.pin_buses,
         outputs,
         status: "written",
     })

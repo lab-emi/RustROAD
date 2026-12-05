@@ -1,0 +1,11 @@
+{
+  "schema": "rustroad.antenna-pdk.v1",
+  "pdk": "gf180mcuD",
+  "routing_layers": ["Metal1", "Metal2", "Metal3", "Metal4", "Metal5"],
+  "default_diode": "gf180mcu_fd_sc_mcu7t5v0__antenna",
+  "layer_rules": [
+    { "layers": ["Metal1", "Metal2", "Metal3", "Metal4"], "sidewall_ratio": 400, "thickness_um": "0.55" },
+    { "layers": ["Metal5"], "sidewall_ratio": 400, "thickness_um": "1.0025" },
+    { "layers": ["Via1", "Via2", "Via3", "Via4"], "area_ratio": 20 }
+  ]
+}

@@ -1,6 +1,6 @@
 //! Ordered selected checks sharing one locked snapshot and prepared LEF model.
 use super::{
-    AnalysisLimits, AntennaRequest, check_budgets, check_prepared, prepare, prepare_cut_area,
+    AnalysisLimits, AntennaRequest, check_budgets, check_prepared, prepare_model,
     source_fingerprint, validate_selection,
 };
 use crate::{Error, Result, SnapshotCaps};
@@ -190,8 +190,14 @@ pub fn check_antenna_batch(
         .as_ref()
         .ok_or_else(|| super::fail("NO_ROUTING", "route before the antenna check"))?;
     let placed: Vec<_> = snapshot.records().collect();
-    let mut prep = prepare(&metadata.design, bundle, &placed, state)?;
-    prepare_cut_area(&mut prep, request.cut_area_model.as_deref())?;
+    let prep = prepare_model(
+        &metadata.design,
+        bundle,
+        &placed,
+        state,
+        request.pdk,
+        request.cut_area_model.as_deref(),
+    )?;
     let source = source_fingerprint(
         &metadata.design,
         &bundle.connectivity,

@@ -453,6 +453,9 @@ enum Command {
     },
     /// Read-only native process-antenna check of the routed HEAD (JSON report).
     CheckAntenna {
+        /// Apply the built-in antenna rules for sky130, ihp or gf180.
+        #[arg(long)]
+        pdk: Option<rustroad_workspace::antenna::AntennaPdk>,
         /// What-if shapes `[{net, layer, rect:[lx,ly,ux,uy]}]` in DBU merged into nets.
         #[arg(long)]
         extra_shapes: Option<PathBuf>,
@@ -492,6 +495,30 @@ enum Command {
         /// Bounded rustroad.antenna-check-batch.v1 plan, pinned to one revision.
         #[arg(long)]
         plan: PathBuf,
+    },
+    /// Close native process-antenna violations and publish one routed revision.
+    CloseAntenna {
+        #[arg(long)]
+        base_rev: String,
+        /// PDK antenna profile: sky130, ihp or gf180. Inferred from the LEF if omitted.
+        #[arg(long)]
+        pdk: Option<rustroad_workspace::antenna::AntennaPdk>,
+        #[arg(long)]
+        routing_config: Option<PathBuf>,
+        /// Override the built-in cut and sidewall calibration with a pinned JSON model.
+        #[arg(long)]
+        model: Option<PathBuf>,
+        #[arg(long)]
+        diode_cell: Option<String>,
+        #[arg(long, default_value_t = 3)]
+        max_rounds: usize,
+        #[arg(long)]
+        enable_via_offsets: bool,
+        /// Revision-bound per-net electrical margins from timing analysis.
+        #[arg(long)]
+        drv_headroom: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
     /// Repair canonical antenna groups in one bounded, exclusively locked process.
     RepairAntennaGroups {
@@ -1245,6 +1272,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             emit(&rustroad_flow::assess_path(&manifest)?)
         }
         Command::CheckAntenna {
+            pdk,
             extra_shapes,
             cut_area_model,
             selected_nets,
@@ -1259,6 +1287,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         } => emit(&rustroad_workspace::antenna::check_antenna(
             &workspace,
             &rustroad_workspace::antenna::AntennaRequest {
+                pdk,
                 extra_shapes,
                 cut_area_model,
                 selected_nets: selected_nets
@@ -1286,6 +1315,49 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 &mut stdout.lock(),
             )?;
             Ok(())
+        }
+        Command::CloseAntenna {
+            base_rev,
+            pdk,
+            routing_config,
+            model,
+            diode_cell,
+            max_rounds,
+            enable_via_offsets,
+            drv_headroom,
+            json,
+        } => {
+            let report = rustroad_workspace::antenna::close_antenna(
+                &workspace,
+                &base_rev,
+                &rustroad_workspace::antenna::CloseAntennaRequest {
+                    pdk,
+                    routing_config,
+                    model,
+                    diode_cell,
+                    max_rounds,
+                    enable_via_offsets,
+                    drv_headroom,
+                    ..Default::default()
+                },
+                &limits,
+            )?;
+            if json {
+                emit(&report)
+            } else {
+                writeln!(
+                    io::stdout().lock(),
+                    "{} {} ({} → {} modeled violations, {} diodes, {} jumpers, {} offsets)",
+                    report.status,
+                    report.new_rev,
+                    report.violations_before,
+                    report.violations_after,
+                    report.diodes_inserted,
+                    report.metal_jumpers_applied,
+                    report.via_offsets_applied,
+                )?;
+                Ok(())
+            }
         }
         Command::RepairAntennaGroups { base_rev, plan } => {
             let plan = rustroad_workspace::antenna::read_group_repair_plan(&plan)?;

@@ -47,6 +47,16 @@ pub(super) struct Model {
 }
 
 impl Profile {
+    pub(super) fn available(&self, prep: &Prepared) -> bool {
+        [&self.receiver_cut, &self.portal_cut]
+            .into_iter()
+            .all(|name| {
+                prep.cut_adjacent
+                    .keys()
+                    .any(|&id| &prep.input.layers[id as usize].name == name)
+            })
+    }
+
     pub(super) fn resolve(self, prep: &Prepared) -> Result<Model> {
         let cap = i64::from(prep.dbu).saturating_mul(20);
         if [

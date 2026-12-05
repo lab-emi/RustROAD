@@ -52,17 +52,24 @@ use std::sync::Arc;
 mod batch;
 mod cut_area;
 mod inventory;
+mod magic;
 mod net_index;
+mod presets;
 mod repair_groups;
 mod report;
 mod sidewall_bridge;
 pub use batch::{CheckBatchPlan, CheckBatchSummary, check_antenna_batch, read_check_batch_plan};
 pub use inventory::{InventoryBounds, InventoryEntry, InventoryReport, antenna_inventory};
+pub use magic::{
+    MagicAntennaBindings, MagicAntennaInput, MagicFinding, MagicReceiver, bind_sky130_magic_antenna,
+};
 use net_index::NetIndex;
+pub use presets::AntennaPdk;
 pub use repair_groups::{
-    GroupRepairPlan, GroupRepairPolicy, GroupRepairSummary, RankedGroupRepair, ViaOffsetPlan,
-    ViaOffsetSummary, read_group_repair_plan, read_via_offset_plan, repair_antenna_groups,
-    repair_via_offsets,
+    CloseAntennaReport, CloseAntennaRequest, GroupRepairPlan, GroupRepairPolicy,
+    GroupRepairSummary, RankedGroupRepair, ViaOffsetPlan, ViaOffsetSummary, close_antenna,
+    plan_ranked_antenna_groups, read_group_repair_plan, read_via_offset_plan,
+    repair_antenna_groups, repair_via_offsets,
 };
 pub use report::{
     AnalysisLimits, NetCoverage, NetObservation, ReportMemoryStats, SelectedAnalysis,
@@ -89,6 +96,8 @@ fn fail(code: &str, m: impl std::fmt::Display) -> Error {
 #[derive(Clone, Debug)]
 pub struct AntennaRequest {
     pub extra_shapes: Option<PathBuf>,
+    /// Optional built-in process rules in addition to the imported LEF.
+    pub pdk: Option<AntennaPdk>,
     /// Optional PDK-pinned process-stage cut-area model.
     pub cut_area_model: Option<PathBuf>,
     /// Explicit read-only subset. Omission preserves the legacy complete inventory.
@@ -117,6 +126,7 @@ impl Default for AntennaRequest {
     fn default() -> Self {
         Self {
             extra_shapes: None,
+            pdk: None,
             cut_area_model: None,
             selected_nets: None,
             max_shapes_per_net: 200_000,
@@ -583,7 +593,11 @@ struct Prepared {
     positions: Vec<usize>,
     cut_adjacent: HashMap<u32, (u32, u32)>,
     cut_area: Option<cut_area::Model>,
+    sidewall_bridge: Option<sidewall_bridge::Model>,
     layer_rules: HashMap<String, LayerAntenna>,
+    layer_rc: HashMap<String, lef::LefLayerRc>,
+    deck_thickness_1e4: HashMap<String, i64>,
+    pin_contact: Option<(presets::PinContact, usize)>,
     pin_area: HashMap<String, HashMap<String, PinArea>>,
     checked_layers: Vec<String>,
     rule_free_layers: Vec<String>,
@@ -598,6 +612,7 @@ struct PinArea {
     diffusion: i64,
     values: Vec<(PinAntennaKind, Option<usize>, i64)>,
     unsupported_qualification: bool,
+    contact_area: i128,
 }
 
 impl PinArea {
@@ -667,6 +682,7 @@ fn prepare(
     bundle: &crate::pdk::PhysicalBundle,
     placed: &[rustroad_core::Placed],
     state: &crate::routing::RoutingState,
+    pdk: Option<AntennaPdk>,
 ) -> Result<Prepared> {
     // Re-read both LEF sources and require the imported identity.
     let dbu = design.units_per_micron;
@@ -694,11 +710,41 @@ fn prepare(
         .enumerate()
         .map(|(i, l)| (l.name.as_str(), i))
         .collect();
-    let layer_rules: HashMap<String, LayerAntenna> = docs
+    let mut layer_rules: HashMap<String, LayerAntenna> = docs
         .iter()
         .flat_map(|d| d.antenna.layers.iter())
         .map(|a| (a.layer.clone(), a.clone()))
         .collect();
+    let (deck_thickness_1e4, pin_contact) = if let Some(pdk) = pdk {
+        let (profile, source) = pdk.profile()?;
+        if profile
+            .routing_layers
+            .iter()
+            .any(|name| !stack.contains_key(name.as_str()))
+        {
+            return Err(fail(
+                "ANTENNA_PDK",
+                format!("technology LEF does not match {}", pdk.name()),
+            ));
+        }
+        sources.push(source);
+        let thickness = profile.add_rules(&mut layer_rules)?;
+        let contact = profile
+            .pin_contact
+            .map(|contact| {
+                let rank = stack.get(contact.layer.as_str()).copied().ok_or_else(|| {
+                    fail(
+                        "ANTENNA_PDK",
+                        format!("technology LEF lacks {}", contact.layer),
+                    )
+                })?;
+                Ok::<_, Error>((contact, rank))
+            })
+            .transpose()?;
+        (thickness, contact)
+    } else {
+        (HashMap::new(), None)
+    };
     let mut pin_area: HashMap<String, HashMap<String, PinArea>> = HashMap::new();
     for d in &docs {
         for p in &d.antenna.pins {
@@ -710,7 +756,10 @@ fn prepare(
                 !matches!(
                     value.kind,
                     PinAntennaKind::GateArea | PinAntennaKind::DiffArea
-                )
+                ) && !pin_contact.as_ref().is_some_and(|(contact, _)| {
+                    value.kind == PinAntennaKind::PartialCutArea
+                        && value.layer.as_deref() == Some(contact.layer.as_str())
+                })
             });
             let values = p
                 .values
@@ -721,6 +770,19 @@ fn prepare(
                     (v.kind, rank, v.value)
                 })
                 .collect();
+            let contact_area = p
+                .values
+                .iter()
+                .find_map(|value| {
+                    pin_contact
+                        .as_ref()
+                        .filter(|(contact, _)| {
+                            value.kind == PinAntennaKind::PartialCutArea
+                                && value.layer.as_deref() == Some(contact.layer.as_str())
+                        })
+                        .map(|_| i128::from(value.value))
+                })
+                .unwrap_or_default();
             pin_area.entry(p.macro_name.clone()).or_default().insert(
                 p.pin.clone(),
                 PinArea {
@@ -728,8 +790,56 @@ fn prepare(
                     diffusion: p.diff_area,
                     values,
                     unsupported_qualification,
+                    contact_area,
                 },
             );
+        }
+    }
+    if let Some((contact, _)) = &pin_contact {
+        let mut work = 0;
+        let defaults = AntennaRequest::default();
+        for master in docs.iter().flat_map(|doc| &doc.macros) {
+            let Some(areas) = pin_area.get_mut(&master.name) else {
+                continue;
+            };
+            for pin in &master.pins {
+                let Some(area) = areas.get_mut(&pin.name) else {
+                    continue;
+                };
+                if area.contact_area > 0 {
+                    continue;
+                }
+                let mut rects = Vec::new();
+                for geometry in pin.ports.iter().flat_map(|port| &port.geometries) {
+                    match geometry {
+                        lef::LefGeometry::Rect {
+                            layer,
+                            rect: [lx, ly, ux, uy],
+                        } if layer == &contact.layer => {
+                            rects.push(Rect {
+                                lx: *lx,
+                                ly: *ly,
+                                ux: *ux,
+                                uy: *uy,
+                            });
+                        }
+                        lef::LefGeometry::Polygon { layer, .. } if layer == &contact.layer => {
+                            area.unsupported_qualification = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if !rects.is_empty() {
+                    area.contact_area = union_area_perimeter(
+                        &rects,
+                        defaults.max_union_cells,
+                        &mut 0,
+                        &mut work,
+                        defaults.max_work,
+                    )?
+                    .0;
+                }
+            }
         }
     }
     let unsupported: Vec<_> = docs
@@ -792,6 +902,7 @@ fn prepare(
         if cumulative_side
             && input.layers[i as usize].vertical.is_some()
             && layer_rules.get(name).is_none_or(|a| a.thickness.is_none())
+            && !deck_thickness_1e4.contains_key(name)
         {
             diagnostics.push(format!("ANTENNA_NO_THICKNESS: {name} contributes to cumulative side history but has no THICKNESS"));
             partial = true;
@@ -813,7 +924,7 @@ fn prepare(
                     || a.diff_side_area_ratio.is_some()
                     || a.cum_side_area_ratio.is_some()
                     || a.cum_diff_side_area_ratio.is_some();
-                if side && a.thickness.is_none() {
+                if side && a.thickness.is_none() && !deck_thickness_1e4.contains_key(name) {
                     diagnostics.push(format!("ANTENNA_NO_THICKNESS: {name} has a side-area rule but no THICKNESS; side checks skipped"));
                     partial = true;
                 }
@@ -824,7 +935,10 @@ fn prepare(
             }
         }
     }
-    let cumulative = if docs.iter().flat_map(|d| &d.antenna.layers).any(|a| {
+    if let Some((contact, _)) = &pin_contact {
+        checked_layers.insert(0, contact.layer.clone());
+    }
+    let cumulative = if layer_rules.values().any(|a| {
         a.cum_area_ratio.is_some()
             || a.cum_diff_area_ratio.is_some()
             || a.cum_side_area_ratio.is_some()
@@ -850,7 +964,15 @@ fn prepare(
         positions: position,
         cut_adjacent,
         cut_area: None,
+        sidewall_bridge: None,
         layer_rules,
+        layer_rc: tech
+            .layer_rc
+            .iter()
+            .map(|(name, rc)| (name.clone(), rc.clone()))
+            .collect(),
+        deck_thickness_1e4,
+        pin_contact,
         pin_area,
         checked_layers,
         rule_free_layers,
@@ -859,6 +981,21 @@ fn prepare(
         cumulative,
         unsupported,
     })
+}
+
+fn sidewall_area(
+    prep: &Prepared,
+    layer: &str,
+    rule: &LayerAntenna,
+    perimeter: i128,
+) -> Option<f64> {
+    rule.thickness
+        .map(|thickness| (perimeter * i128::from(thickness)) as f64 / prep.dbu2)
+        .or_else(|| {
+            prep.deck_thickness_1e4.get(layer).map(|&thickness| {
+                (perimeter * i128::from(thickness)) as f64 / (f64::from(prep.dbu) * 10_000.0)
+            })
+        })
 }
 
 /// Logical routed nets of `routes` (rail-tie router nets have ids past the
@@ -963,34 +1100,36 @@ fn terminal_area(
     ti: usize,
     layer: Option<u32>,
 ) -> (i64, i64, bool) {
+    let rank = layer.map_or(usize::MAX, |l| prep.positions[l as usize]);
+    pin_antenna(prep, model, ti).map_or((0, 0, false), |area| area_at(area, rank))
+}
+
+fn area_at(area: &PinArea, rank: usize) -> (i64, i64, bool) {
+    if area.values.is_empty() {
+        return (area.gate, area.diffusion, area.unsupported_qualification);
+    }
+    (
+        area.at(PinAntennaKind::GateArea, rank, true),
+        area.at(PinAntennaKind::DiffArea, rank, true),
+        area.unsupported_qualification,
+    )
+}
+
+fn pin_antenna<'a>(
+    prep: &'a Prepared,
+    model: &rustroad_core::connectivity::ConnectedDesign,
+    ti: usize,
+) -> Option<&'a PinArea> {
     let t = &prep.input.terminals[ti];
     match model.pins[t.pin as usize].owner {
         PinOwner::Instance { instance, terminal } => {
             let master = &model.masters[model.instance_masters[instance as usize] as usize];
             let pin = &master.pins[terminal as usize].name;
-            let area = prep
-                .pin_area
+            prep.pin_area
                 .get(master.name.as_str())
-                .and_then(|pins| pins.get(pin.as_str()));
-            let rank = layer.map_or(usize::MAX, |l| prep.positions[l as usize]);
-            area.map_or((0, 0, false), |a| {
-                let legacy = a.values.is_empty();
-                (
-                    if legacy {
-                        a.gate
-                    } else {
-                        a.at(PinAntennaKind::GateArea, rank, true)
-                    },
-                    if legacy {
-                        a.diffusion
-                    } else {
-                        a.at(PinAntennaKind::DiffArea, rank, true)
-                    },
-                    a.unsupported_qualification,
-                )
-            })
+                .and_then(|pins| pins.get(pin.as_str()))
         }
-        PinOwner::Port { .. } => (0, 0, false),
+        PinOwner::Port { .. } => None,
     }
 }
 
@@ -1118,9 +1257,8 @@ fn evaluate_net(
             request.max_work,
         )?;
         let bridge_bytes = prep
-            .cut_area
+            .sidewall_bridge
             .as_ref()
-            .and_then(|model| model.sidewall_bridge.as_ref())
             .map_or(0, |_| sidewall_bridge::scratch_bytes(shapes.len()));
         Some(
             memory.reserve(
@@ -1155,6 +1293,17 @@ fn evaluate_net(
     // A gate has one component at each fabrication step. Its history survives
     // later component merges; averaging the histories would lose the worst gate.
     let mut damage: HashMap<usize, GateDamage> = HashMap::new();
+    presets::check_pin_contacts(
+        prep,
+        design,
+        model,
+        &net_name,
+        shapes,
+        request,
+        stats,
+        &mut rows,
+        &mut damage,
+    )?;
     let mut added = vec![false; shapes.len()];
     for &layer in &prep.order {
         // No metal of this net on this layer: nothing to add or check.
@@ -1274,9 +1423,8 @@ fn evaluate_net(
             metal.entry(dsu.find(i)).or_default().push(shapes[i].rect);
         }
         let bridge = prep
-            .cut_area
+            .sidewall_bridge
             .as_ref()
-            .and_then(|model| model.sidewall_bridge.as_ref())
             .filter(|bridge| bridge.measured_layer == layer);
         let bridges = match bridge {
             Some(bridge) => bridge.transfers(
@@ -1333,7 +1481,7 @@ fn evaluate_net(
                 area as f64 / dbu2,
                 effective_area.map(|a| a as f64 / dbu2),
             )];
-            if !is_cut && let Some(t) = rule.thickness {
+            if !is_cut && let Some(side_area) = sidewall_area(prep, lname, rule, perimeter) {
                 let modeled = match (bridge, bridges.get(&root)) {
                     (Some(bridge), Some(donor)) => {
                         let (_, donor_perimeter) = union_area_perimeter(
@@ -1352,7 +1500,7 @@ fn evaluate_net(
                     }
                     _ => None,
                 };
-                kinds.push((true, (perimeter * i128::from(t)) as f64 / dbu2, modeled));
+                kinds.push((true, side_area, modeled));
             }
             for (side, metal_um2, effective_metal_um2) in kinds {
                 let partial_rules = rules_for(rule, dbu2, side, false);
@@ -1543,8 +1691,8 @@ fn whole_net_rows(
         let diff_um2 = diffusion as f64 / dbu2;
         let is_cut = input.layers[layer as usize].vertical.is_none();
         let mut kinds = vec![(false, area as f64 / dbu2)];
-        if !is_cut && let Some(t) = rule.thickness {
-            kinds.push((true, (perimeter * i128::from(t)) as f64 / dbu2));
+        if !is_cut && let Some(side_area) = sidewall_area(prep, lname, rule, perimeter) {
+            kinds.push((true, side_area));
         }
         gates.sort();
         diffusions.sort();
@@ -1867,18 +2015,43 @@ pub fn check_antenna(
         .as_ref()
         .ok_or_else(|| fail("NO_ROUTING", "route before the antenna check"))?;
     let placed: Vec<_> = snapshot.records().collect();
-    let mut prep = prepare(design, bundle, &placed, state)?;
-    prepare_cut_area(&mut prep, request.cut_area_model.as_deref())?;
+    let prep = prepare_model(
+        design,
+        bundle,
+        &placed,
+        state,
+        request.pdk,
+        request.cut_area_model.as_deref(),
+    )?;
     check_prepared(metadata, &placed, &prep, request, None, None)
 }
 
-fn prepare_cut_area(prep: &mut Prepared, path: Option<&Path>) -> Result<()> {
-    if let Some(path) = path {
-        let (model, source) = cut_area::read(path, prep)?;
-        prep.cut_area = Some(model);
-        prep.sources.push(source);
+fn prepare_model(
+    design: &rustroad_core::Design,
+    bundle: &crate::pdk::PhysicalBundle,
+    placed: &[rustroad_core::Placed],
+    state: &crate::routing::RoutingState,
+    pdk: Option<AntennaPdk>,
+    path: Option<&Path>,
+) -> Result<Prepared> {
+    let path = path.filter(|path| *path != Path::new("builtin:lef"));
+    let builtin = path.map(AntennaPdk::from_model_path).transpose()?.flatten();
+    if builtin.is_some() && pdk.is_some() && builtin != pdk {
+        return Err(fail("ANTENNA_PDK", "conflicting built-in models"));
     }
-    Ok(())
+    let pdk = pdk.or(builtin);
+    let mut prep = prepare(design, bundle, placed, state, pdk)?;
+    let cut = match (path, builtin, pdk) {
+        (Some(path), None, _) => Some(cut_area::read(path, &prep)?),
+        (_, _, Some(AntennaPdk::Sky130)) => cut_area::sky130(&prep)?,
+        _ => None,
+    };
+    if let Some(calibration) = cut {
+        prep.cut_area = calibration.cuts;
+        prep.sidewall_bridge = calibration.bridge;
+        prep.sources.push(calibration.source);
+    }
+    Ok(prep)
 }
 
 fn cut_area_source(sources: &[SourceCheck]) -> Option<&SourceCheck> {
@@ -2067,10 +2240,12 @@ fn check_prepared(
         status,
         safety_margin: SafetyMargin {
             fraction: request.safety_margin,
-            rule: if prep.cut_area.as_ref().is_some_and(|model| model.sidewall_bridge.is_some()) {
+            rule: if prep.cut_area.is_some() && prep.sidewall_bridge.is_some() {
                 "violated when the active ratio > (1 - fraction) x LEF limit. exceeds_lef_limit compares the active ratio, including optional cut weights and local sidewall transfers, to the un-margined LEF limit."
             } else if prep.cut_area.is_some() {
                 "violated when the active ratio > (1 - fraction) x LEF limit. exceeds_lef_limit compares the active ratio (with cut-area weights where applicable) to the LEF limit without applying the margin. lef_violations counts those rows."
+            } else if prep.sidewall_bridge.is_some() {
+                "violated when the active ratio > (1 - fraction) x LEF limit. The active sidewall ratio includes modeled local transfers."
             } else {
                 "violated when ratio > (1 - fraction) x LEF limit; exceeds_lef_limit is the raw comparison"
             }.into(),
@@ -2094,7 +2269,7 @@ fn check_prepared(
             },
             oxide: "OXIDE1",
             cumulative: prep.cumulative.clone(),
-            side_area: if prep.cut_area.as_ref().is_some_and(|model| model.sidewall_bridge.is_some()) {
+            side_area: if prep.sidewall_bridge.is_some() {
                 "drawn union perimeter x LEF THICKNESS; effective sidewall includes PDK-calibrated local bridge transfers on matched process components"
             } else {
                 "union perimeter x LEF THICKNESS"
@@ -2444,8 +2619,14 @@ pub fn repair_antenna(
         .routing
         .as_ref()
         .ok_or_else(|| fail("NO_ROUTING", "route before the antenna repair"))?;
-    let mut prep = prepare(&metadata.design, bundle, &placed, state)?;
-    prepare_cut_area(&mut prep, request.antenna.cut_area_model.as_deref())?;
+    let prep = prepare_model(
+        &metadata.design,
+        bundle,
+        &placed,
+        state,
+        request.antenna.pdk,
+        request.antenna.cut_area_model.as_deref(),
+    )?;
     repair_prepared(path, base_rev, request, &mut metadata, &placed, &prep, None)
 }
 

@@ -6,6 +6,7 @@ use crate::pdk::read_input;
 use crate::{Error, Result};
 use rustroad_core::Rect;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const SCHEMA: &str = "rustroad.antenna-cut-area.v1";
@@ -37,17 +38,73 @@ pub(super) struct Model {
     upper_size: i64,
     containment: i64,
     overlap: i64,
-    pub(super) sidewall_bridge: Option<sidewall_bridge::Model>,
 }
 
-pub(super) fn read(path: &Path, prep: &Prepared) -> Result<(Model, SourceCheck)> {
+pub(super) struct Calibration {
+    pub cuts: Option<Model>,
+    pub bridge: Option<sidewall_bridge::Model>,
+    pub source: SourceCheck,
+}
+
+pub(super) fn read(path: &Path, prep: &Prepared) -> Result<Calibration> {
     let (doc, source) = read_input(path, 16 * 1024, "antenna_cut_area")?;
     let profile: Profile = serde_json::from_str(&doc)?;
+    Ok(Calibration {
+        cuts: Some(resolve(&profile, prep)?),
+        bridge: profile
+            .sidewall_bridge
+            .map(|profile| profile.resolve(prep))
+            .transpose()?,
+        source: SourceCheck {
+            role: source.role,
+            path: source.path,
+            sha256: source.sha256,
+        },
+    })
+}
+
+pub(super) fn sky130(prep: &Prepared) -> Result<Option<Calibration>> {
+    let doc = super::presets::SKY130_AXES;
+    let profile: Profile = serde_json::from_str(doc)?;
+    if prep.dbu != profile.dbu_per_micron || !technology_matches(prep, &profile) {
+        return Ok(None);
+    }
+    let cuts = [&profile.lower_cut, &profile.upper_cut]
+        .iter()
+        .all(|cut| {
+            prep.input
+                .layers
+                .iter()
+                .any(|layer| layer.name == cut.layer)
+        })
+        .then(|| resolve(&profile, prep))
+        .transpose()?;
+    let bridge = profile
+        .sidewall_bridge
+        .filter(|bridge| bridge.available(prep))
+        .map(|bridge| bridge.resolve(prep))
+        .transpose()?;
+    Ok((cuts.is_some() || bridge.is_some()).then(|| Calibration {
+        cuts,
+        bridge,
+        source: SourceCheck {
+            role: "antenna_cut_area".into(),
+            path: "builtin:sky130-contact-sidewall-axes".into(),
+            sha256: format!("{:x}", Sha256::digest(doc)),
+        },
+    }))
+}
+
+fn technology_matches(prep: &Prepared, profile: &Profile) -> bool {
+    prep.sources.iter().any(|source| {
+        source.role == "technology_lef" && source.sha256 == profile.technology_lef_sha256
+    })
+}
+
+fn resolve(profile: &Profile, prep: &Prepared) -> Result<Model> {
     if profile.schema != SCHEMA
         || prep.dbu != profile.dbu_per_micron
-        || !prep.sources.iter().any(|source| {
-            source.role == "technology_lef" && source.sha256 == profile.technology_lef_sha256
-        })
+        || !technology_matches(prep, profile)
         || !(0 < profile.containment_dbu && profile.containment_dbu < profile.overlap_dbu)
         || [&profile.lower_cut, &profile.upper_cut]
             .iter()
@@ -94,25 +151,14 @@ pub(super) fn read(path: &Path, prep: &Prepared) -> Result<(Model, SourceCheck)>
             "cut layers must bound the same intermediate routing layer",
         ));
     }
-    Ok((
-        Model {
-            lower,
-            upper,
-            lower_size: profile.lower_cut.square_dbu,
-            upper_size: profile.upper_cut.square_dbu,
-            containment: profile.containment_dbu,
-            overlap: profile.overlap_dbu,
-            sidewall_bridge: profile
-                .sidewall_bridge
-                .map(|profile| profile.resolve(prep))
-                .transpose()?,
-        },
-        SourceCheck {
-            role: source.role,
-            path: source.path,
-            sha256: source.sha256,
-        },
-    ))
+    Ok(Model {
+        lower,
+        upper,
+        lower_size: profile.lower_cut.square_dbu,
+        upper_size: profile.upper_cut.square_dbu,
+        containment: profile.containment_dbu,
+        overlap: profile.overlap_dbu,
+    })
 }
 
 /// Only changed weights are stored. At most 8 bytes per upper cut (1.53 MiB
@@ -255,7 +301,6 @@ mod tests {
             upper_size: 800,
             containment: 430,
             overlap: 750,
-            sidewall_bridge: None,
         }
     }
 

@@ -29,6 +29,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
+pub(crate) const TIE_COPY_PREFIX: &str = "rr_tie_copy_";
+pub(crate) const TIE_COPY_NET_PREFIX: &str = "rr_tie_copy_net_";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TieLimits {

@@ -1,0 +1,10 @@
+{
+  "schema": "rustroad.antenna-pdk.v1",
+  "pdk": "ihp-sg13g2",
+  "routing_layers": ["Metal1", "Metal2", "Metal3", "Metal4", "Metal5", "TopMetal1", "TopMetal2"],
+  "default_diode": "sg13g2_antennanp",
+  "layer_rules": [
+    { "layers": ["Metal1", "Metal2", "Metal3", "Metal4", "Metal5", "TopMetal1", "TopMetal2"], "area_ratio": 200, "cumulative": true },
+    { "layers": ["Via1", "Via2", "Via3", "Via4", "TopVia1", "TopVia2"], "area_ratio": 20, "cumulative": true }
+  ]
+}

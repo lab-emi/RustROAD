@@ -868,7 +868,7 @@ pub(super) fn distribute_ties(
         .map(|i| i.name.as_str())
         .chain(bundle.netlist.wires.iter().map(|w| w.name.as_str()))
         .chain(bundle.netlist.ports.iter().map(|p| p.name.as_str()))
-        .filter(|n| n.starts_with("rr_tie_copy_"))
+        .filter(|n| n.starts_with(crate::ties::TIE_COPY_PREFIX))
         .map(str::to_owned)
         .collect();
     let mut additions = Vec::new();
@@ -891,8 +891,8 @@ pub(super) fn distribute_ties(
                 if sequence > limits.max_cells.saturating_add(names.len()) {
                     return Err(Error::Budget("tie distribution name search".into()));
                 }
-                let name = format!("rr_tie_copy_{sequence}");
-                let net = format!("rr_tie_copy_net_{sequence}");
+                let name = format!("{}{sequence}", crate::ties::TIE_COPY_PREFIX);
+                let net = format!("{}{sequence}", crate::ties::TIE_COPY_NET_PREFIX);
                 sequence += 1;
                 if !names.contains(&name) && !names.contains(&net) {
                     names.insert(name.clone());

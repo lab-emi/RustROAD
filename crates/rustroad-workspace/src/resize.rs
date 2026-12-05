@@ -31,7 +31,14 @@ pub fn read_catalog(
     names: &BTreeSet<&str>,
     nominal_rc: bool,
 ) -> Result<Catalog> {
-    let metadata = &snapshot.metadata;
+    read_catalog_from(&snapshot.metadata, names, nominal_rc)
+}
+
+pub(crate) fn read_catalog_from(
+    metadata: &crate::Metadata,
+    names: &BTreeSet<&str>,
+    nominal_rc: bool,
+) -> Result<Catalog> {
     let bundle = metadata
         .physical
         .as_ref()

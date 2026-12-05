@@ -1022,6 +1022,138 @@ fn cts_buffered_timed_netlist_refines_the_mapped_netlist() {
 }
 
 #[test]
+fn committed_tie_fanout_copies_refine_the_mapped_netlist() {
+    use rustroad_core::{Limits, connectivity::ConnectivityLimits};
+    use rustroad_workspace::pdk::{ImportSources, import_pdk_with_config};
+
+    let mut c = case(&[("ss", "r1/D", -0.10, 8.0)], 8.0, default_profile());
+    let mapped = NETLIST
+        .replace(
+            "  wire n0;",
+            "  wire n0, tied, high;\n  conb_1 t0 (.LO(tied), .HI(high));",
+        )
+        .replace(".D(n0)", ".D(tied)")
+        .replace(".D(n1)", ".D(tied)");
+    fs::write(&c.req.netlist, &mapped).unwrap();
+    let cell_lef = c.d.join("cells.lef");
+    let cells = CELL_LEF
+        .replace("SIZE 1 BY 2 ;", "SIZE 1 BY 2 ; SITE s ;")
+        .replace(
+            "END LIBRARY",
+            "MACRO conb_1 CLASS CORE ; SIZE 1 BY 2 ; SITE s ;
+           PIN LO DIRECTION OUTPUT ; USE SIGNAL ; END LO
+           PIN HI DIRECTION OUTPUT ; USE SIGNAL ; END HI
+         END conb_1
+         MACRO FILL CLASS CORE SPACER ; SIZE 1 BY 2 ; SITE s ; END FILL
+         END LIBRARY",
+        );
+    fs::write(&cell_lef, &cells).unwrap();
+    let mut profile = default_profile();
+    profile["sources"] = json!([{"role": "cell_lef", "path": cell_lef,
+        "sha256": format!("{:x}", Sha256::digest(cells.as_bytes())), "bytes": cells.len()}]);
+    fs::write(&c.req.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+    let technology_lef = c.d.join("tech.lef");
+    fs::write(
+        &technology_lef,
+        "VERSION 5.8 ; UNITS DATABASE MICRONS 1000 ; END UNITS
+         SITE s CLASS CORE ; SIZE 1 BY 2 ; END s
+         LAYER M1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.4 ; WIDTH 0.2 ; END M1
+         LAYER M2 TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 0.4 ; WIDTH 0.2 ; END M2
+         LAYER M3 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.4 ; WIDTH 0.2 ; END M3
+         END LIBRARY",
+    )
+    .unwrap();
+    let floorplan = write(
+        &c.d,
+        "floor.json",
+        &json!({
+            "name": "top", "units_per_micron": 1000,
+            "die_area": {"lx": 0, "ly": 0, "ux": 12000, "uy": 6000},
+            "core_area": {"lx": 1000, "ly": 2000, "ux": 11000, "uy": 4000},
+            "site": {"name": "s", "width": 1000, "height": 2000},
+            "rows": [{"x_start": 1000, "x_end": 11000, "y": 2000}]
+        }),
+    );
+    let config = write(
+        &c.d,
+        "physical.json",
+        &json!({
+            "power_net": "VDD", "ground_net": "VSS", "power_pin": "VDD", "ground_pin": "VSS",
+            "body_power_pins": [], "body_ground_pins": [], "rail_layer": "M1", "strap_layer": "M2",
+            "via": "V12", "io_layer": "M3", "alternating_rows": false, "filler_cells": ["FILL"],
+            "tie_high": {"cell": "conb_1", "pin": "HI"}, "tie_low": {"cell": "conb_1", "pin": "LO"},
+            "max_tie_fanout": 1
+        }),
+    );
+    let workspace = c.d.join("road");
+    let limits = Limits::default();
+    import_pdk_with_config(
+        &workspace,
+        "rev0",
+        &ImportSources {
+            technology_lef,
+            cell_lef,
+            floorplan,
+            netlist: c.req.netlist.clone(),
+        },
+        &limits,
+        &ConnectivityLimits::default(),
+        Some(&config),
+    )
+    .unwrap();
+    let mut timed = Vec::new();
+    rustroad_workspace::read(&workspace, &limits)
+        .unwrap()
+        .export_verilog(&mut timed)
+        .unwrap();
+    let timed = String::from_utf8(timed).unwrap();
+    assert!(timed.contains("conb_1 rr_tie_copy_0"), "{timed}");
+    assert!(timed.contains("r1 (.D(rr_tie_copy_net_0)"), "{timed}");
+    c.req.timed_netlist = c.d.join("timed.v");
+    fs::write(&c.req.timed_netlist, &timed).unwrap();
+    record(&c.d, "rev2", &c.req.timed_netlist);
+    c.req.hold_reports = vec![write(
+        &c.d,
+        "hold-copy.json",
+        &hold_report_rev(
+            0.05,
+            &[("ss", "r1/D", -0.10, 8.0)],
+            "spef_rc",
+            "rev2",
+            Some(&|endpoint, hold, setup| {
+                let mut row = hold_row(endpoint, hold, setup, 0.05);
+                row["net"] = json!("rr_tie_copy_net_0");
+                row["net_driver"] = json!("rr_tie_copy_0/LO");
+                row["path"] = json!({"stages": [
+                    {"pin": "rr_tie_copy_0/LO", "net": "rr_tie_copy_net_0"},
+                    {"pin": "r1/D", "net": "rr_tie_copy_net_0"}
+                ]});
+                row
+            }),
+        ),
+    )];
+    let plan = plan_hold(&c.req).unwrap();
+    assert_eq!(plan.status, "planned");
+    assert_eq!(plan.inputs.binding.redirected_pins, 1);
+    assert_eq!(plan.inputs.binding.path_stages_bound, 2);
+    assert_eq!(plan.sinks[0].driver_net, "tied");
+
+    // Keep the copied instance and net identities but swap the tie polarity.
+    let wrong = timed.replace(
+        "rr_tie_copy_0 (.LO(rr_tie_copy_net_0), .HI())",
+        "rr_tie_copy_0 (.LO(), .HI(rr_tie_copy_net_0))",
+    );
+    assert_ne!(wrong, timed);
+    fs::write(&c.req.timed_netlist, wrong).unwrap();
+    record(&c.d, "rev2", &c.req.timed_netlist);
+    let err = plan_hold(&c.req).unwrap_err().to_string();
+    assert!(
+        err.starts_with("STALE_REPORT:") && err.contains("r1/D"),
+        "{err}"
+    );
+}
+
+#[test]
 fn antenna_eco_plans_a_selected_net_subset_report() {
     // `check-antenna --selected-nets` writes subset_* statuses; the planner
     // treats the listed nets as a complete report does and says the plan is

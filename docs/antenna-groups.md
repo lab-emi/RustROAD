@@ -1,5 +1,42 @@
 # Single-process grouped antenna repair
 
+`close-antenna` checks the routed HEAD in bounded native batches and tries
+receiver diodes, ranked groups of jumpers, and optional horizontal via offsets
+under one workspace lock.
+
+```sh
+rustroad --workspace road close-antenna --base-rev rev4 --pdk sky130 \
+  --routing-config routing.json --max-rounds 3 --threads 4 --enable-via-offsets --json
+```
+
+The `sky130A`, `ihp-sg13g2`, and `gf180mcuD` presets use the imported
+technology and cell LEF with deck rules where needed. SKY130 includes the
+technology-pinned cut and sidewall calibration. The `licon` check uses
+qualified cut areas or contact rectangles exposed by the cell LEF. The
+via-offset scout keeps V4 sites and M5 geometry fixed and checks ±1 and ±2
+M4 track shifts on the original M3 track. A legal pad-gap fill can accompany
+an accepted move.
+
+Diodes use legal sites near the earliest violating receiver component. The
+track router preserves previous routes where possible. A lattice workspace
+uses a bounded full reroute for a diode trial. Each accepted stage
+improves the native result and passes the incremental LEF-based RC and fanout
+guard. To also apply measured electrical margins, pass `--drv-headroom` with
+a `rustroad.antenna-drv-headroom.v1` JSON file. Its `source_sha256` comes
+from `selection.source_sha256` in a `check-antenna --pdk ... --selected-nets`
+report on the routed base. Its `nets` object keys canonical routed net names
+to `capacitance_slack_pf`, `capacitance_limit_pf`, `transition_slack_ns`,
+and `fanout_slack`. Use the tightest applicable margins across corners.
+
+The `rusteda.v1` receipt reports the before and after modeled row counts
+and accepted changes. `closed` means the modeled check completed with zero
+violations. `partial` indicates incomplete model coverage. `unresolved`
+indicates remaining violations. If edits pass the final checks, the command
+publishes one revision. Foundry signoff uses exported GDS and an independent
+antenna and DRC deck.
+The read-only Rust Magic binder can match reported gate rectangles against
+extracted MOS devices and the workspace's actual receiver pins and nets.
+
 `repair-antenna-groups` runs the native selected-check/jumper policy against one
 exclusively locked, decoded workspace. It reuses static placement, PDN, LEF and
 routing configuration and refreshes the source fingerprint whenever routes change.

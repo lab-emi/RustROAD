@@ -1,10 +1,10 @@
 //! Typed pilot for a single contact replacement and short retained-wire links.
 //! No routing search. Reject trials without publishing a geometry revision.
 
-use super::Session;
+use super::{Session, SessionModel};
 use crate::antenna::{
-    AntennaRequest, AntennaStats, CheckRow, MAX_REPORT_MEMORY_BYTES, NetIndex, Prepared,
-    charge_work, evaluate_net, fail, net_index, new_gate_violation, violated_gates,
+    AntennaPdk, AntennaRequest, AntennaStats, CheckRow, MAX_REPORT_MEMORY_BYTES, NetIndex,
+    Prepared, charge_work, evaluate_net, fail, net_index, new_gate_violation, violated_gates,
 };
 use crate::{Error, Result, pdk::read_input};
 use rustroad_core::Limits;
@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+mod scout;
+pub(super) use scout::scout;
+
 const SCHEMA: &str = "rustroad.antenna-via-offsets.v1";
 const MAX_CANDIDATES: usize = 64;
 const MAX_COMPONENT_RECORDS: usize = 16_384;
@@ -24,12 +27,14 @@ const MAX_SPLIT_VERTICES: usize = 32;
 
 type Point = [i64; 2];
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViaOffsetPlan {
     schema: String,
     source_sha256: String,
     cut_area_model: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pdk: Option<AntennaPdk>,
     #[serde(default)]
     fill_aligned_pad_notch: bool,
     #[serde(default)]
@@ -67,8 +72,8 @@ pub struct ViaOffsetSummary {
     model_cut_layer: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     moved_cut_layer: Option<String>,
-    accepted: usize,
-    native_work: usize,
+    pub(super) accepted: usize,
+    pub(super) native_work: usize,
     native_work_cap: usize,
     hard_checks: usize,
     comparisons_per_hard_check_cap: usize,
@@ -143,7 +148,6 @@ impl ViaOffsetPlan {
             || self.candidates.iter().any(|c| {
                 c.net.is_empty()
                     || c.via.is_empty()
-                    || c.links.is_empty()
                     || c.links.len() > 6
                     || c.links.iter().any(|link| link.layer.is_empty())
             })
@@ -894,16 +898,40 @@ pub fn repair_via_offsets(
         workspace,
         base_rev,
         limits,
-        Some((&plan.cut_area_model, &plan.source_sha256)),
+        SessionModel {
+            pdk: plan.pdk,
+            path: Some(&plan.cut_area_model),
+            source: Some(&plan.source_sha256),
+            ..SessionModel::default()
+        },
     )?;
+    let result = apply_offsets(&mut session, &prep, plan, AntennaRequest::default())?;
+    session.commit(&prep)?;
+    Ok(result)
+}
+
+pub(super) fn apply_offsets(
+    session: &mut Session,
+    prep: &Prepared,
+    plan: &ViaOffsetPlan,
+    request: AntennaRequest,
+) -> Result<ViaOffsetSummary> {
+    plan.validate()?;
+    if plan.source_sha256 != session.source {
+        return Err(fail(
+            "STALE_REPORT",
+            "via-offset plan source differs from the current routes",
+        ));
+    }
+    let base_rev = session.metadata.revision.clone();
     let model = prep
         .cut_area
         .as_ref()
         .ok_or_else(|| fail("ANTENNA_VIA_OFFSETS", "cut model required"))?;
     let cut_name = &prep.input.layers[model.upper as usize].name;
     let mut evaluation = Evaluation {
-        prep: &prep,
-        request: AntennaRequest::default(),
+        prep,
+        request,
         stats: AntennaStats::default(),
         memory: crate::antenna::report::ReportMemory::new(MAX_REPORT_MEMORY_BYTES),
         fill_aligned_pad_notch: plan.fill_aligned_pad_notch,
@@ -918,7 +946,7 @@ pub fn repair_via_offsets(
     let old_sites = plan
         .candidates
         .iter()
-        .map(|c| bind_candidate(&session, &prep, c))
+        .map(|c| bind_candidate(session, prep, c))
         .collect::<Result<Vec<_>>>()?;
     let mut trials = Vec::with_capacity(plan.candidates.len());
     let mut accepted_sites = BTreeSet::new();
@@ -936,7 +964,7 @@ pub fn repair_via_offsets(
                 ("skipped", "old via site already replaced".into(), None)
             }
             Some(old) => try_candidate(
-                &mut session,
+                session,
                 &mut evaluation,
                 candidate,
                 old,
@@ -960,15 +988,11 @@ pub fn repair_via_offsets(
     }
     let accepted = accepted_sites.len();
     if accepted > 0 {
-        session.number = crate::next_free_revision(workspace, session.number)?;
-        session.metadata.revision = format!("rev{}", session.number);
-        session.logical = 1;
-        session.source = session.digest.fingerprint(session.routes()?)?;
-        session.commit(&prep)?;
+        session.advance()?;
     }
     Ok(ViaOffsetSummary {
         schema: SCHEMA,
-        base_revision: base_rev.into(),
+        base_revision: base_rev,
         revision: session.metadata.revision.clone(),
         source_before_sha256,
         source_after_sha256: session.source.clone(),
@@ -1014,6 +1038,16 @@ mod tests {
             }],
         }))
         .unwrap();
+        plan.validate().unwrap();
+        plan.eager_lower_pad_gap_fill = true;
+        plan.fill_aligned_pad_notch = false;
+        assert!(
+            plan.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("needs both")
+        );
+        plan.fill_aligned_pad_notch = true;
         plan.validate().unwrap();
         plan.candidates.clear();
         let error = repair_via_offsets(

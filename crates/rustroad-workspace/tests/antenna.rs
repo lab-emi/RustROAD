@@ -1818,8 +1818,8 @@ fn grouped_repair_refuses_conflicts_and_invalid_or_existing_outputs() {
 #[test]
 fn ranked_group_repair_keeps_declared_order_and_pins_its_model_source() {
     use rustroad_workspace::antenna::{
-        GroupRepairPlan, InventoryBounds, RankedGroupRepair, antenna_inventory,
-        repair_antenna_groups,
+        CloseAntennaRequest, GroupRepairPlan, InventoryBounds, RankedGroupRepair,
+        antenna_inventory, close_antenna, plan_ranked_antenna_groups, repair_antenna_groups,
     };
     let tech = TECHNOLOGY.replace(
         "ANTENNADIFFSIDEAREARATIO 400 ; ANTENNAGATEPLUSDIFF 15 ; END M2",
@@ -1862,6 +1862,53 @@ fn ranked_group_repair_keeps_declared_order_and_pins_its_model_source() {
     )
     .unwrap();
     let source = before.selection.unwrap().source_sha256;
+    let request = CloseAntennaRequest {
+        model: Some(profile_path.clone()),
+        ..CloseAntennaRequest::default()
+    };
+    let generated = plan_ranked_antenna_groups(
+        &workspace,
+        &base,
+        &request,
+        f.root.join("native-ranked"),
+        &limits(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(generated.schema, "rustroad.antenna-group-repair.v1");
+    let ranked = generated.ranked.as_ref().unwrap();
+    assert_eq!(ranked.source_sha256, source);
+    assert!(
+        ranked
+            .groups
+            .iter()
+            .all(|pair| pair.len() <= 2 && pair.windows(2).all(|p| p[0] < p[1]))
+    );
+    let closure_workspace = copy_workspace(&f, "close-ranked");
+    let native = close_antenna(&closure_workspace, &base, &request, &limits()).unwrap();
+    assert!(native.metal_jumpers_applied > 0, "{native:?}");
+    assert!(
+        native.violations_before > native.violations_after,
+        "{native:?}"
+    );
+    assert_eq!(native.diodes_inserted, 0);
+    let diode_workspace = copy_workspace(&f, "close-lattice-diode");
+    let diode = close_antenna(
+        &diode_workspace,
+        &base,
+        &CloseAntennaRequest {
+            diode_cell: Some("DIO".into()),
+            ..request
+        },
+        &limits(),
+    )
+    .unwrap();
+    assert!(diode.diodes_inserted > 0, "{diode:?}");
+    assert!(
+        diode.violations_after < diode.violations_before,
+        "{diode:?}"
+    );
+
     let mut groups: Vec<_> = names.into_iter().rev().map(|name| vec![name]).collect();
     assert!(groups.len() > 1);
     let mut plan = GroupRepairPlan::new(f.root.join("ranked-groups"));
@@ -1869,6 +1916,7 @@ fn ranked_group_repair_keeps_declared_order_and_pins_its_model_source() {
     plan.ranked = Some(RankedGroupRepair {
         groups: groups.clone(),
         cut_area_model: profile_path,
+        pdk: None,
         source_sha256: "0".repeat(64),
         max_planner_work: 45_000_000,
     });

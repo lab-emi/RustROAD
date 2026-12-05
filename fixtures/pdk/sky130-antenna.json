@@ -1,0 +1,15 @@
+{
+  "schema": "rustroad.antenna-pdk.v1",
+  "pdk": "sky130A",
+  "routing_layers": ["li1", "met1", "met2", "met3", "met4", "met5"],
+  "default_diode": "sky130_fd_sc_hd__diode_2",
+  "pin_contact": { "layer": "licon", "area_ratio": 3 },
+  "layer_rules": [
+    { "layers": ["li1"], "sidewall_ratio": 75, "thickness_um": "0.1" },
+    { "layers": ["met1", "met2"], "sidewall_ratio": 400, "thickness_um": "0.36" },
+    { "layers": ["met3", "met4"], "sidewall_ratio": 400, "thickness_um": "0.845" },
+    { "layers": ["met5"], "sidewall_ratio": 400, "thickness_um": "1.26" },
+    { "layers": ["mcon", "via"], "area_ratio": 3 },
+    { "layers": ["via2", "via3", "via4"], "area_ratio": 6 }
+  ]
+}
