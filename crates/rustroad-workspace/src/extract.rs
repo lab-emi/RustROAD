@@ -348,7 +348,7 @@ impl CouplingIndex {
     }
 }
 
-fn load_profile(path: &Path) -> Result<(RcProfile, ArtifactPin)> {
+pub fn load_profile(path: &Path) -> Result<(RcProfile, ArtifactPin)> {
     let (text, source) = read_input(path, MAX_PROFILE_BYTES, "rc_profile")?;
     let profile: RcProfile = serde_json::from_str(&text)?;
     if profile.schema != RC_PROFILE_SCHEMA

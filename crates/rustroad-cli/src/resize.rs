@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: Apache-2.0
+use rustroad_core::Limits;
+use rustroad_core::connectivity::ConnectivityLimits;
+use rustroad_resizer::{Operations, Phase, Request, ResizerLimits, WireRates};
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(clap::Args)]
+pub(crate) struct Args {
+    #[arg(long)]
+    base_rev: String,
+    /// Liberty file as CORNER=PATH. Repeat for multiple libraries or corners.
+    #[arg(long = "lib", required = true, value_parser = library)]
+    libraries: Vec<(String, PathBuf)>,
+    #[arg(long)]
+    sdc: PathBuf,
+    /// PDK layer resistance and ground capacitance calibration.
+    #[arg(long, conflicts_with_all = ["wire_r_per_um", "wire_c_per_um"])]
+    rc_profile: Option<PathBuf>,
+    /// Wire resistance in ohms per micron.
+    #[arg(long, requires = "wire_c_per_um")]
+    wire_r_per_um: Option<f64>,
+    /// Wire capacitance in pF per micron.
+    #[arg(long, requires = "wire_r_per_um")]
+    wire_c_per_um: Option<f64>,
+    #[arg(long, value_enum, default_value = "post-place")]
+    phase: PhaseArg,
+    #[arg(long)]
+    repair_drv: bool,
+    #[arg(long)]
+    repair_setup: bool,
+    #[arg(long)]
+    repair_hold: bool,
+    #[arg(long)]
+    recover_area: bool,
+    #[arg(long)]
+    useful_skew: bool,
+    #[arg(long, default_value_t = 20)]
+    max_iterations: usize,
+    #[arg(long, default_value_t = 85.0)]
+    max_density_pct: f64,
+    #[arg(long, default_value_t = 0.05)]
+    hold_margin_ns: f64,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum PhaseArg {
+    #[value(name = "post-place")]
+    Place,
+    #[value(name = "post-cts")]
+    Cts,
+    #[value(name = "post-grt")]
+    Grt,
+    #[value(name = "post-route")]
+    Route,
+}
+
+fn library(arg: &str) -> Result<(String, PathBuf), String> {
+    let (corner, path) = arg.split_once('=').ok_or("expected CORNER=PATH")?;
+    if corner.is_empty() || path.is_empty() {
+        return Err("expected a nonempty corner and path".into());
+    }
+    Ok((corner.to_owned(), PathBuf::from(path)))
+}
+
+impl Args {
+    pub(crate) fn run(
+        self,
+        workspace: &Path,
+        placement: &Limits,
+        connectivity: &ConnectivityLimits,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut liberty: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (corner, path) in self.libraries {
+            liberty.entry(corner).or_default().push(path);
+        }
+        let operations = if self.repair_drv
+            || self.repair_setup
+            || self.repair_hold
+            || self.recover_area
+            || self.useful_skew
+        {
+            Operations {
+                repair_drv: self.repair_drv,
+                repair_setup: self.repair_setup,
+                repair_hold: self.repair_hold,
+                recover_area: self.recover_area,
+                useful_skew: self.useful_skew,
+            }
+        } else {
+            Operations::default()
+        };
+        let report = rustroad_resizer::resize(
+            workspace,
+            &Request {
+                base_rev: self.base_rev,
+                liberty,
+                sdc: self.sdc,
+                rc_profile: self.rc_profile,
+                wire_rates: self.wire_r_per_um.zip(self.wire_c_per_um).map(
+                    |(ohm_per_um, pf_per_um)| WireRates {
+                        ohm_per_um,
+                        pf_per_um,
+                    },
+                ),
+                phase: match self.phase {
+                    PhaseArg::Place => Phase::PostPlace,
+                    PhaseArg::Cts => Phase::PostCts,
+                    PhaseArg::Grt => Phase::PostGrt,
+                    PhaseArg::Route => Phase::PostRoute,
+                },
+                operations,
+                limits: ResizerLimits {
+                    max_iterations: self.max_iterations,
+                    max_density_pct: self.max_density_pct,
+                    hold_margin_ns: self.hold_margin_ns,
+                    ..ResizerLimits::default()
+                },
+            },
+            placement,
+            connectivity,
+        )?;
+        if self.json {
+            return crate::emit(&report);
+        }
+        let mut output = io::stdout().lock();
+        writeln!(
+            output,
+            "Committed {} from {} in {:.1} ms",
+            report.new_rev, report.base_rev, report.wall_ms
+        )?;
+        for (before, after) in report.before.iter().zip(&report.after) {
+            writeln!(
+                output,
+                "{}  WNS {} → {} ns  TNS {:.3} → {:.3} ns  hold violations {} → {}  DRVs {}/{}/{} → {}/{}/{}",
+                after.corner,
+                slack(before.wns_ns),
+                slack(after.wns_ns),
+                before.tns_ns,
+                after.tns_ns,
+                before.hold_violations,
+                after.hold_violations,
+                before.drvs.slew,
+                before.drvs.cap,
+                before.drvs.fanout,
+                after.drvs.slew,
+                after.drvs.cap,
+                after.drvs.fanout,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn slack(s: Option<f64>) -> String {
+    s.map_or_else(|| "n/a".to_owned(), |ns| format!("{ns:.3}"))
+}

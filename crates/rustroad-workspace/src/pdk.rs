@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
-const MAX_LEF_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_LEF_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_NETLIST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_AGGREGATE_BYTES: u64 = 144 * 1024 * 1024;
 
@@ -843,42 +843,10 @@ fn select_technology(
                 m.name
             )));
         }
-        let pins = m
-            .pins
-            .iter()
-            .map(|p| -> Result<MasterPin> {
-                let direction = p.direction.as_deref().map(direction).transpose()?;
-                let use_ = match p.use_.as_deref().unwrap_or("SIGNAL") {
-                    "SIGNAL" => PinUse::Signal,
-                    "CLOCK" => PinUse::Clock,
-                    "POWER" => PinUse::Power,
-                    "GROUND" => PinUse::Ground,
-                    other => return Err(invalid(format!("unsupported LEF pin USE {other}"))),
-                };
-                Ok(MasterPin {
-                    name: p.name.clone(),
-                    direction,
-                    use_,
-                    shape: p.shape.clone(),
-                    ports: p
-                        .ports
-                        .iter()
-                        .map(|p| p.geometries.iter().map(geometry).collect())
-                        .collect(),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        masters.push(Master {
-            buses: floor.pin_buses.get(&m.name).cloned().unwrap_or_default(),
-            obstruction_spacing: m.obstruction_spacing.clone(),
-            name: m.name.clone(),
-            class: m.class.clone(),
-            symmetry: m.symmetry.clone(),
-            site: m.site.clone().unwrap_or_default(),
-            size: m.size,
-            pins,
-            obstructions: m.obstructions.iter().map(geometry).collect(),
-        });
+        masters.push(materialize_master(
+            m,
+            floor.pin_buses.get(&m.name).cloned().unwrap_or_default(),
+        )?);
     }
     let manufacturing_grid = match (tech.manufacturing_grid, cells.manufacturing_grid) {
         (Some(a), Some(b)) if a != b => return Err(invalid("LEF manufacturing grid mismatch")),
@@ -904,6 +872,48 @@ fn select_technology(
         masters,
     ))
 }
+pub(super) fn materialize_master(
+    m: &lef::LefMacro,
+    buses: BTreeMap<String, [i64; 2]>,
+) -> Result<Master> {
+    let pins = m
+        .pins
+        .iter()
+        .map(|p| -> Result<MasterPin> {
+            let direction = p.direction.as_deref().map(direction).transpose()?;
+            let use_ = match p.use_.as_deref().unwrap_or("SIGNAL") {
+                "SIGNAL" => PinUse::Signal,
+                "CLOCK" => PinUse::Clock,
+                "POWER" => PinUse::Power,
+                "GROUND" => PinUse::Ground,
+                other => return Err(invalid(format!("unsupported LEF pin USE {other}"))),
+            };
+            Ok(MasterPin {
+                name: p.name.clone(),
+                direction,
+                use_,
+                shape: p.shape.clone(),
+                ports: p
+                    .ports
+                    .iter()
+                    .map(|p| p.geometries.iter().map(geometry).collect())
+                    .collect(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Master {
+        buses,
+        obstruction_spacing: m.obstruction_spacing.clone(),
+        name: m.name.clone(),
+        class: m.class.clone(),
+        symmetry: m.symmetry.clone(),
+        site: m.site.clone().unwrap_or_default(),
+        size: m.size,
+        pins,
+        obstructions: m.obstructions.iter().map(geometry).collect(),
+    })
+}
+
 fn direction(value: &str) -> Result<Direction> {
     match value {
         "INPUT" => Ok(Direction::Input),

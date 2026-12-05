@@ -79,6 +79,20 @@ pub struct LefDocument {
     /// its "not modeled" diagnostics because the workspace does not use it.
     #[serde(default, skip_serializing_if = "LefAntenna::is_empty")]
     pub antenna: LefAntenna,
+    /// Nominal electrical annotations, kept separate from layer geometry.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub layer_rc: std::collections::BTreeMap<String, LefLayerRc>,
+}
+
+/// Decimal LEF RC parameters. Preserve the source precision and keep the
+/// electrical annotations out of geometry equality for duplicate layers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LefLayerRc {
+    pub sheet_ohm: Option<String>,
+    pub area_pf_per_um2: Option<String>,
+    pub edge_pf_per_um: Option<String>,
+    pub cut_ohm: Option<String>,
 }
 /// Exact LEF antenna data. Areas are integer DBU^2 at the parse DBU; ratios
 /// and factors are integer millionths (`RATIO_SCALE`); PWL points are
@@ -739,6 +753,7 @@ impl<'a> Parser<'a, '_> {
             enclosure_below: None,
             enclosure_above: None,
         };
+        let mut rc = LefLayerRc::default();
         loop {
             let key = self.next()?;
             if key.is("END") {
@@ -752,9 +767,34 @@ impl<'a> Parser<'a, '_> {
                     self.charge(2 * size_of::<LayerAntenna>() + layer.name.len(), key.line)?;
                     self.doc.antenna.layers.push(antenna);
                 }
+                if rc != LefLayerRc::default() {
+                    self.charge(size_of::<LefLayerRc>() + layer.name.len(), key.line)?;
+                    self.doc.layer_rc.insert(layer.name.clone(), rc);
+                }
                 return Ok(layer);
             }
             let values = self.statement()?;
+            let electrical = match (key.text.to_ascii_uppercase().as_str(), values.as_slice()) {
+                ("RESISTANCE", [unit, value]) if unit.is("RPERSQ") => {
+                    Some((&mut rc.sheet_ohm, value))
+                }
+                ("CAPACITANCE", [unit, value]) if unit.is("CPERSQDIST") => {
+                    Some((&mut rc.area_pf_per_um2, value))
+                }
+                ("EDGECAPACITANCE", [value]) => Some((&mut rc.edge_pf_per_um, value)),
+                ("RESISTANCE", [value]) => Some((&mut rc.cut_ohm, value)),
+                _ => None,
+            };
+            if let Some((field, value)) = electrical
+                && field.is_none()
+                && value
+                    .text
+                    .parse::<f64>()
+                    .is_ok_and(|v| v.is_finite() && v >= 0.0)
+            {
+                self.charge(value.text.len(), key.line)?;
+                *field = Some(value.text.to_owned());
+            }
             if key.is("THICKNESS") && values.len() == 1 && antenna.thickness.is_none() {
                 let t = self.coord(values[0])?;
                 if t <= 0 {
@@ -1636,6 +1676,7 @@ pub fn parse_lef(input: &str, dbu: u32, limits: &LefLimits) -> Result<LefDocumen
             vias: Vec::new(),
             diagnostics: Vec::new(),
             antenna: LefAntenna::default(),
+            layer_rc: std::collections::BTreeMap::new(),
         },
         charged_bytes: 0,
         pending_pin_antenna: Vec::new(),

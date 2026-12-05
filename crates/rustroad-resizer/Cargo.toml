@@ -1,0 +1,25 @@
+[package]
+name = "rustroad-resizer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rustroad-core.workspace = true
+rustroad-formats.workspace = true
+rustroad-workspace.workspace = true
+ruststa = { path = "../../../RustSTA/crates/engines/ruststa" }
+rusteda-core = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "ed0a8e6ecd3cf4b56586a26ab845e29e6e58ca56" }
+rusteda-formats = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "ed0a8e6ecd3cf4b56586a26ab845e29e6e58ca56" }
+rusteda-workspace = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "ed0a8e6ecd3cf4b56586a26ab845e29e6e58ca56" }
+rusteda-compute = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "ed0a8e6ecd3cf4b56586a26ab845e29e6e58ca56" }
+rustc-hash = "=2.1.2"
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+rayon.workspace = true

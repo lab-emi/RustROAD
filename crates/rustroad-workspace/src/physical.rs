@@ -1472,6 +1472,22 @@ pub(super) fn prepare(
             });
         }
     }
+    finish_placement(design, bundle, placed, limits, &row_segments, tap_work)
+}
+
+/// Fill and rebuild physical tables from legal logic and tap positions.
+pub(super) fn finish_placement(
+    design: &mut Design,
+    bundle: &mut PhysicalBundle,
+    mut placed: Vec<Placed>,
+    limits: &Limits,
+    row_segments: &[rustroad_core::Row],
+    tap_work: usize,
+) -> Result<(Vec<Placed>, usize)> {
+    let cfg = bundle
+        .config
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("physical config absent".into()))?;
     let by_name: HashMap<_, _> = bundle
         .connectivity
         .masters
@@ -1511,7 +1527,7 @@ pub(super) fn prepare(
     for intervals in occupied.values_mut() {
         intervals.sort_unstable();
     }
-    for row in &row_segments {
+    for row in row_segments {
         let all = occupied.get(&row.y).map(Vec::as_slice).unwrap_or(&[]);
         let first = all.partition_point(|p| p.1 <= row.x_start);
         let last = all.partition_point(|p| p.0 < row.x_end);

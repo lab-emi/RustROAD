@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/rustroad-core", "crates/rustroad-formats", "crates/rustroad-workspace", "crates/rustroad-flow", "crates/rustroad-cli", "crates/rustroad-pyjson", "crates/rustroad-antenna-verify", "crates/rustroad-ir"]
+members = ["crates/rustroad-core", "crates/rustroad-formats", "crates/rustroad-workspace", "crates/rustroad-flow", "crates/rustroad-cli", "crates/rustroad-pyjson", "crates/rustroad-antenna-verify", "crates/rustroad-ir", "crates/rustroad-resizer"]
 resolver = "3"
 
 [workspace.package]
@@ -17,6 +17,7 @@ rustroad-flow = { path = "crates/rustroad-flow" }
 rustroad-pyjson = { path = "crates/rustroad-pyjson" }
 rustroad-antenna-verify = { path = "crates/rustroad-antenna-verify" }
 rustroad-ir = { path = "crates/rustroad-ir" }
+rustroad-resizer = { path = "crates/rustroad-resizer" }
 # Shared RustRCX submodule crates (switch to git + rev pin once lab-emi/RustRCX is published).
 rustrcx-core = { git = "https://github.com/lab-emi/RustRCX.git", rev = "1fcbe1f2566baad509b0239cdc036deaac734eda" }
 rustrcx-formats = { git = "https://github.com/lab-emi/RustRCX.git", rev = "1fcbe1f2566baad509b0239cdc036deaac734eda" }

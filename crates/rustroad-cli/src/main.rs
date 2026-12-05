@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 mod ir_drop;
 mod layout_commands;
+mod resize;
 mod steps;
 
 #[derive(Parser)]
@@ -69,6 +70,8 @@ impl EcoBudgetArgs {
 enum Command {
     /// Extract a supply grid and analyze static IR drop, transient drop, and EM.
     IrDrop(ir_drop::Args),
+    /// Repair physical timing in memory and publish a legalized revision.
+    Resize(resize::Args),
     /// Import the strict JSON physical-design subset into a new workspace.
     Init {
         #[arg(long)]
@@ -866,6 +869,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
     match cli.command {
+        Command::Resize(args) => args.run(&workspace, &limits, &connection_limits),
         Command::Init { base_rev, input } => {
             let design = rustroad_workspace::read_design(&input, &limits)?;
             emit(&rustroad_workspace::init(

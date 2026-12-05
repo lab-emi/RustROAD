@@ -32,6 +32,7 @@ pub mod placement_diagnostics;
 pub mod placement_seed;
 mod port_ties;
 mod receipt;
+pub mod resize;
 pub mod routing;
 mod segmented_supply;
 mod storage;

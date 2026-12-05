@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: Apache-2.0
+//! In-memory physical timing optimization of immutable RustROAD revisions.
+#![deny(unsafe_code)]
+
+pub mod family;
+mod legalize;
+mod model;
+mod rc;
+mod session;
+mod transforms;
+
+pub use rc::WireRates;
+use rusteda_core::diag::Severity;
+use rusteda_core::liberty::Library;
+use rusteda_formats::{liberty, sdc};
+use rustroad_core::Limits;
+use rustroad_core::connectivity::ConnectivityLimits;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Workspace(#[from] rustroad_workspace::Error),
+    #[error(transparent)]
+    Placement(#[from] rustroad_core::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Netlist(#[from] rusteda_core::netlist::NetlistError),
+    #[error(transparent)]
+    Edit(#[from] rusteda_workspace::edits::EditsError),
+    #[error("RESIZE_TIMING: {0}")]
+    Timing(#[from] ruststa::engine::incr::SessionError),
+    #[error("RESIZE_INPUT: {0}")]
+    Invalid(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Phase {
+    #[default]
+    PostPlace,
+    PostCts,
+    PostGrt,
+    PostRoute,
+}
+impl Phase {
+    pub(crate) fn routed(self) -> bool {
+        matches!(self, Self::PostGrt | Self::PostRoute)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Operations {
+    pub repair_drv: bool,
+    pub repair_setup: bool,
+    pub repair_hold: bool,
+    pub recover_area: bool,
+    pub useful_skew: bool,
+}
+impl Default for Operations {
+    fn default() -> Self {
+        Self {
+            repair_drv: true,
+            repair_setup: true,
+            repair_hold: true,
+            recover_area: false,
+            useful_skew: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ResizerLimits {
+    pub max_iterations: usize,
+    pub max_candidates_per_pass: usize,
+    pub max_critical_paths: usize,
+    pub max_path_depth: usize,
+    pub max_new_cells: usize,
+    pub max_density_pct: f64,
+    pub hold_margin_ns: f64,
+    pub max_skew_delta_ns: f64,
+    pub area_margin_ns: f64,
+    pub max_displacement_sites: u32,
+    pub max_displacement_rows: u32,
+    pub long_wire_sites: u32,
+    pub max_row_work: usize,
+    pub max_drv_rows: usize,
+    pub max_timing_bytes: u64,
+}
+
+impl Default for ResizerLimits {
+    fn default() -> Self {
+        Self {
+            max_iterations: 20,
+            max_candidates_per_pass: 64,
+            max_critical_paths: 32,
+            max_path_depth: 512,
+            max_new_cells: 1024,
+            max_density_pct: 85.0,
+            hold_margin_ns: 0.05,
+            max_skew_delta_ns: 0.10,
+            area_margin_ns: 0.10,
+            max_displacement_sites: 64,
+            max_displacement_rows: 4,
+            long_wire_sites: 32,
+            max_row_work: 64_000_000,
+            max_drv_rows: 1_000_000,
+            max_timing_bytes: 16 << 30,
+        }
+    }
+}
+
+impl ResizerLimits {
+    fn validate(&self) -> Result<()> {
+        if !(1..=1000).contains(&self.max_iterations)
+            || !(1..=4096).contains(&self.max_candidates_per_pass)
+            || !(1..=1024).contains(&self.max_critical_paths)
+            || !(1..=65_536).contains(&self.max_path_depth)
+            || self.max_new_cells > 250_000
+            || !(0.0..=100.0).contains(&self.max_density_pct)
+            || self.max_density_pct == 0.0
+            || !self.hold_margin_ns.is_finite()
+            || self.hold_margin_ns < 0.0
+            || !self.max_skew_delta_ns.is_finite()
+            || self.max_skew_delta_ns <= 0.0
+            || !self.area_margin_ns.is_finite()
+            || self.area_margin_ns < 0.0
+            || self.max_displacement_sites > 4096
+            || self.max_displacement_rows > 128
+            || self.max_row_work == 0
+            || self.max_drv_rows == 0
+            || self.max_timing_bytes == 0
+        {
+            return Err(Error::Invalid(
+                "invalid resizer budgets, density or timing margins".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub struct Request {
+    pub base_rev: String,
+    pub liberty: BTreeMap<String, Vec<PathBuf>>,
+    pub sdc: PathBuf,
+    pub rc_profile: Option<PathBuf>,
+    pub wire_rates: Option<WireRates>,
+    pub phase: Phase,
+    pub operations: Operations,
+    pub limits: ResizerLimits,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct DrvCounts {
+    pub slew: u64,
+    pub cap: u64,
+    pub fanout: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CornerMetrics {
+    pub corner: String,
+    pub wns_ns: Option<f64>,
+    pub tns_ns: f64,
+    pub worst_setup_slack_ns: Option<f64>,
+    pub worst_hold_slack_ns: Option<f64>,
+    pub setup_violations: u32,
+    pub hold_violations: u32,
+    pub drvs: DrvCounts,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct TransformCounts {
+    pub upsized: usize,
+    pub downsized: usize,
+    pub cloned: usize,
+    pub buffers_inserted: usize,
+    pub pins_swapped: usize,
+    pub skew_adjusted: usize,
+    pub hold_buffers: usize,
+    pub rollbacks: usize,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct LegalizationStats {
+    pub placements: usize,
+    pub moved_existing: usize,
+    pub max_displacement_dbu: u64,
+    pub total_displacement_dbu: u64,
+    pub mean_displacement_dbu: f64,
+    pub rejected: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub schema: &'static str,
+    pub engine: &'static str,
+    pub ok: bool,
+    pub command: &'static str,
+    pub base_rev: String,
+    pub new_rev: String,
+    pub phase: Phase,
+    pub before: Vec<CornerMetrics>,
+    pub after: Vec<CornerMetrics>,
+    pub transforms: TransformCounts,
+    pub legalization: LegalizationStats,
+    pub iterations: usize,
+    pub forward_nodes_evaluated: u64,
+    pub routed_nets_used: usize,
+    pub routing_invalidated: bool,
+    pub wall_ms: f64,
+}
+
+pub fn resize(
+    path: &Path,
+    request: &Request,
+    placement: &Limits,
+    connectivity: &ConnectivityLimits,
+) -> Result<Report> {
+    let start = Instant::now();
+    request.limits.validate()?;
+    if request.rc_profile.is_some() && request.wire_rates.is_some() {
+        return Err(Error::Invalid(
+            "select an RC profile or explicit wire rates".into(),
+        ));
+    }
+    let snapshot = rustroad_workspace::resize::read_base(path, &request.base_rev, placement)?;
+    let metadata = snapshot.metadata();
+    let bundle = metadata.physical.as_ref().unwrap();
+    let libs = read_libraries(&request.liberty)?;
+    let sdc = read_sdc(&request.sdc)?;
+    let names = libs
+        .iter()
+        .flat_map(|(_, l)| l)
+        .flat_map(|lib| lib.cells.iter().map(|c| c.name.as_str()))
+        .collect();
+    let catalog = rustroad_workspace::resize::read_catalog(
+        &snapshot,
+        &names,
+        request.rc_profile.is_none() && request.wire_rates.is_none(),
+    )?;
+    let masters = catalog.masters;
+    let families = family::Families::classify(&libs, &masters);
+    let design = &metadata.design;
+    let legal = legalize::Legalizer::new(design, bundle, snapshot.records(), &request.limits)?;
+    let rates = rc::WireModel::new(
+        bundle,
+        request.rc_profile.as_deref(),
+        request.wire_rates,
+        &catalog.layer_rc,
+    )?;
+    let (model, netlist) = model::Model::from_bundle(bundle, masters)?;
+    let rc = rc::RcTable::new(&model, &netlist, &legal, request.phase, &rates)?;
+    let routed_nets_used = rc.routed_nets;
+    let has_routes = bundle.routing.is_some();
+    let available = placement
+        .max_cells
+        .min(connectivity.max_instances)
+        .saturating_sub(
+            design
+                .cells
+                .len()
+                .saturating_sub(bundle.generated_fillers.len()),
+        );
+    let mut limits = request.limits.clone();
+    limits.max_new_cells = limits.max_new_cells.min(available);
+    limits.long_wire_sites = limits.long_wire_sites.max(1);
+    let long_wire_dbu = design
+        .site
+        .width
+        .unsigned_abs()
+        .saturating_mul(u64::from(limits.long_wire_sites));
+    let out = transforms::optimize(transforms::Problem {
+        model,
+        netlist,
+        legal,
+        rc,
+        rates,
+        families,
+        libs,
+        sdc,
+        limits: &limits,
+        operations: request.operations,
+        long_wire_dbu,
+    })?;
+    let routing_invalidated = out.changes.is_some() && has_routes;
+    drop(snapshot);
+    let summary = rustroad_workspace::resize::commit(
+        path,
+        &request.base_rev,
+        out.changes,
+        placement,
+        connectivity,
+    )?;
+    Ok(Report {
+        schema: "rusteda.v1",
+        engine: "rustroad",
+        ok: true,
+        command: "rustroad resize",
+        base_rev: request.base_rev.clone(),
+        new_rev: summary.revision,
+        phase: request.phase,
+        before: out.before,
+        after: out.after,
+        transforms: out.transforms,
+        legalization: out.legalization,
+        iterations: out.iterations,
+        forward_nodes_evaluated: out.forward_nodes,
+        routed_nets_used,
+        routing_invalidated,
+        wall_ms: start.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+fn read_libraries(paths: &BTreeMap<String, Vec<PathBuf>>) -> Result<Vec<(String, Vec<Library>)>> {
+    if paths.is_empty() || paths.len() > 32 {
+        return Err(Error::Invalid(
+            "supply one to 32 named library corners".into(),
+        ));
+    }
+    paths
+        .iter()
+        .map(|(name, files)| {
+            if name.is_empty() || name.len() > 128 || files.is_empty() || files.len() > 32 {
+                return Err(Error::Invalid(format!("invalid library group {name:?}")));
+            }
+            let mut cells = BTreeSet::new();
+            let mut libs = Vec::new();
+            for path in files {
+                if !path.metadata()?.is_file() {
+                    return Err(Error::Invalid(format!(
+                        "{} is not a regular Liberty file",
+                        path.display()
+                    )));
+                }
+                let lib = liberty::read_file(path)
+                    .map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))?;
+                for cell in &lib.cells {
+                    if !cells.insert(cell.name.clone()) {
+                        return Err(Error::Invalid(format!(
+                            "duplicate cell {} at corner {name}",
+                            cell.name
+                        )));
+                    }
+                }
+                libs.push(lib);
+            }
+            Ok((name.clone(), libs))
+        })
+        .collect()
+}
+
+fn read_sdc(path: &Path) -> Result<sdc::Sdc> {
+    const MAX_SDC_BYTES: u64 = 16 << 20;
+    if !path.metadata()?.is_file() {
+        return Err(Error::Invalid("SDC input must be a regular file".into()));
+    }
+    let mut content = String::new();
+    File::open(path)?
+        .take(MAX_SDC_BYTES + 1)
+        .read_to_string(&mut content)?;
+    if content.len() as u64 > MAX_SDC_BYTES {
+        return Err(Error::Invalid("SDC byte budget exceeded".into()));
+    }
+    let name = path.to_string_lossy();
+    let (constraints, diagnostics) = sdc::read(
+        &[sdc::Source::new(name, content)],
+        &sdc::Env::default(),
+        &sdc::Limits::default(),
+    );
+    let errors: Vec<_> = diagnostics
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    if errors.is_empty() {
+        Ok(constraints)
+    } else {
+        Err(ruststa::engine::incr::SessionError::Diag(errors).into())
+    }
+}

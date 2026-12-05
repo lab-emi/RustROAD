@@ -6,7 +6,7 @@ use rustroad_core::connectivity::{Direction, PinOwner};
 use rustroad_core::{Cell, Limits, Placed};
 use rustroad_formats::verilog;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -453,6 +453,9 @@ pub struct ClockReport {
     /// (`root_at_driver`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub root_at_driver: bool,
+    /// Validated leaf replacements recorded by the physical timing resizer.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub leaf_masters: BTreeMap<String, String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -642,11 +645,14 @@ pub(crate) fn validate_tree(bundle: &PhysicalBundle) -> Result<()> {
     if buffers.len() != report.buffers.len() || leaves.len() != report.sinks.len() {
         return Err(fail("duplicate clock report endpoint"));
     }
-    let allowed = cfg.masters();
-    for &i in &buffers {
-        if !allowed.contains(&bundle.netlist.instances[i].cell) {
-            return Err(fail("clock buffer type mismatch"));
+    for (name, cell) in &report.leaf_masters {
+        if !by_name
+            .get(name.as_str())
+            .is_some_and(|i| buffers.contains(i))
+        {
+            return Err(fail("clock leaf replacement does not name a tree buffer"));
         }
+        master(bundle, cfg, cell)?;
     }
     let model = &bundle.connectivity;
     let root = root_net(bundle, cfg)?;
@@ -724,7 +730,13 @@ pub(crate) fn validate_tree(bundle: &PhysicalBundle) -> Result<()> {
                     .levels
                     .checked_sub(depth + 1)
                     .ok_or_else(|| fail("clock buffer deeper than the reported levels"))?;
-                if bundle.netlist.instances[instance].cell != cfg.cell_for_level(level) {
+                let inst = &bundle.netlist.instances[instance];
+                let expected = match report.leaf_masters.get(&inst.name) {
+                    Some(cell) if level == 0 => cell.as_str(),
+                    Some(_) => return Err(fail("clock master replacement requires a leaf")),
+                    None => cfg.cell_for_level(level),
+                };
+                if inst.cell != expected {
                     return Err(fail("clock buffer master differs from its level policy"));
                 }
                 queue.push_back((
@@ -1063,6 +1075,7 @@ pub fn synthesize_with_sdc(
         seed_order,
         seed_regrouped: kept.len(),
         root_at_driver: false,
+        leaf_masters: BTreeMap::new(),
     });
     let mut root_seeded = false;
     if cfg.clustering == ClockClustering::Hilbert

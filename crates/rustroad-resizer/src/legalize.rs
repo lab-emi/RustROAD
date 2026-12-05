@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Bounded nearest-site legalization with a live row and bin occupancy index.
+use crate::{ResizerLimits, Result};
+use rusteda_core::names;
+use rustroad_core::connectivity::Master;
+use rustroad_core::{Design, Orientation, Placed, Rect, Row};
+use rustroad_workspace::pdk::PhysicalBundle;
+use std::collections::{BTreeMap, BTreeSet};
+
+type Bin = [i64; 2];
+
+struct LegalRow {
+    orientation: Orientation,
+    segments: Vec<(i64, i64)>,
+    occupied: BTreeMap<i64, (String, i64)>,
+}
+
+struct CellPosition {
+    placed: Placed,
+    orientation: Orientation,
+    fixed: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PlacementEdit {
+    pub placed: Placed,
+    pub orientation: Orientation,
+    pub displacement: u64,
+}
+
+pub(crate) struct Legalizer {
+    rows: BTreeMap<i64, LegalRow>,
+    positions: BTreeMap<String, CellPosition>,
+    occupancy: BTreeMap<Bin, i128>,
+    core: Rect,
+    site: [i64; 2],
+    bin: [i64; 2],
+    spacing: i64,
+    x_radius: i64,
+    y_radius: i64,
+    max_density_pct: f64,
+}
+
+impl Legalizer {
+    pub fn new(
+        design: &Design,
+        bundle: &PhysicalBundle,
+        positions: impl Iterator<Item = Placed>,
+        limits: &ResizerLimits,
+    ) -> Result<Self> {
+        let site = [design.site.width, design.site.height];
+        let blockages = bundle
+            .config
+            .as_ref()
+            .map_or(&[][..], |c| c.placement_blockages.as_slice());
+        let segments = rustroad_core::fixed::row_segments(design, limits.max_row_work)?;
+        let rows = design
+            .rows
+            .iter()
+            .map(|r| {
+                (
+                    r.y,
+                    LegalRow {
+                        orientation: r.orientation,
+                        segments: Vec::new(),
+                        occupied: BTreeMap::new(),
+                    },
+                )
+            })
+            .collect();
+        let mut this = Self {
+            rows,
+            positions: BTreeMap::new(),
+            occupancy: BTreeMap::new(),
+            core: design.core_area,
+            site,
+            bin: [site[0].saturating_mul(32), site[1].saturating_mul(4)],
+            spacing: site[0].saturating_mul(i64::from(
+                bundle.config.as_ref().map_or(0, |c| c.cell_spacing_sites),
+            )),
+            x_radius: site[0].saturating_mul(i64::from(limits.max_displacement_sites)),
+            y_radius: site[1].saturating_mul(i64::from(limits.max_displacement_rows)),
+            max_density_pct: limits.max_density_pct,
+        };
+        for r in segments {
+            let open = subtract_blockages(r, site, blockages);
+            this.rows.get_mut(&r.y).unwrap().segments.extend(open);
+        }
+        let fillers: BTreeSet<_> = bundle
+            .generated_fillers
+            .iter()
+            .map(String::as_str)
+            .collect();
+        for (c, placed) in design.cells.iter().zip(positions) {
+            if fillers.contains(c.name.as_str()) {
+                continue;
+            }
+            let orientation = rustroad_core::placed_orientation_for(design, c, &placed)?;
+            let name = names::escape_segment(&c.name);
+            if c.fixed.is_some() {
+                this.positions.insert(
+                    name,
+                    CellPosition {
+                        placed,
+                        orientation,
+                        fixed: true,
+                    },
+                );
+            } else {
+                this.apply(
+                    &name,
+                    PlacementEdit {
+                        placed,
+                        orientation,
+                        displacement: 0,
+                    },
+                );
+            }
+        }
+        Ok(this)
+    }
+
+    pub fn position(&self, name: &str) -> Option<(Placed, Orientation)> {
+        self.positions.get(name).map(|p| (p.placed, p.orientation))
+    }
+
+    pub fn is_fixed(&self, name: &str) -> bool {
+        self.positions.get(name).is_some_and(|p| p.fixed)
+    }
+
+    pub fn positions(&self) -> impl Iterator<Item = (&str, [i64; 2])> + '_ {
+        self.positions
+            .iter()
+            .map(|(n, p)| (n.as_str(), [p.placed.x, p.placed.y]))
+    }
+
+    pub fn plan(&self, name: &str, master: &Master, anchor: [i64; 2]) -> Option<PlacementEdit> {
+        let old = self.positions.get(name);
+        let [width, height] = master.size;
+        if old.is_some_and(|p| p.fixed)
+            || width <= 0
+            || width % self.site[0] != 0
+            || height != self.site[1]
+        {
+            return None;
+        }
+        let [ax, ay] = anchor;
+        let x_min = ax.saturating_sub(self.x_radius);
+        let x_max = ax.saturating_add(self.x_radius);
+        let mut best: Option<(u64, i64, i64, Orientation)> = None;
+        let flex = master.symmetry.iter().any(|s| s == "X");
+        let removed = old.map(|p| self.covered_bins(p.placed));
+        for (&y, row) in self
+            .rows
+            .range(ay.saturating_sub(self.y_radius)..=ay.saturating_add(self.y_radius))
+        {
+            let dy = ay.abs_diff(y);
+            if (row.orientation == Orientation::FS && !flex) || best.is_some_and(|b| dy > b.0) {
+                continue;
+            }
+            for &(start, end) in &row.segments {
+                let Some(last) = end.checked_sub(width) else {
+                    continue;
+                };
+                let lo = x_min.max(start);
+                let hi = x_max.min(last);
+                if lo > hi {
+                    continue;
+                }
+                let step = i128::from(self.site[0]);
+                let origin = i128::from(start);
+                let mut x = origin + (i128::from(lo) - origin + step - 1).div_euclid(step) * step;
+                while x <= i128::from(hi) {
+                    let x1 = x as i64;
+                    let score = ax.abs_diff(x1).saturating_add(dy);
+                    if best.is_none_or(|b| (score, y, x1) < (b.0, b.1, b.2)) {
+                        let p = Placed {
+                            id: 0,
+                            x: x1,
+                            y,
+                            width,
+                            height,
+                        };
+                        if let Some(after) = collision(row, p, name, self.spacing) {
+                            // All sites up to the right clearance of this interval collide.
+                            x = (x + step).max(
+                                origin
+                                    + (i128::from(after) - origin + step - 1).div_euclid(step)
+                                        * step,
+                            );
+                            continue;
+                        }
+                        if self.density_fits(p, removed.as_ref()) {
+                            best = Some((score, y, x1, row.orientation));
+                        }
+                    }
+                    x += step;
+                }
+            }
+        }
+        best.map(|(displacement, y, x, orientation)| PlacementEdit {
+            placed: Placed {
+                id: 0,
+                x,
+                y,
+                width,
+                height,
+            },
+            orientation,
+            displacement,
+        })
+    }
+
+    pub fn apply(&mut self, name: &str, change: PlacementEdit) {
+        if let Some(old) = self.positions.remove(name) {
+            let p = old.placed;
+            self.rows.get_mut(&p.y).unwrap().occupied.remove(&p.x);
+            for (bin, area) in self.covered_bins(p) {
+                let used = self.occupancy.get_mut(&bin).unwrap();
+                *used -= area;
+                if *used == 0 {
+                    self.occupancy.remove(&bin);
+                }
+            }
+        }
+        let p = change.placed;
+        self.rows
+            .get_mut(&p.y)
+            .unwrap()
+            .occupied
+            .insert(p.x, (name.to_owned(), p.x + p.width));
+        for (bin, area) in self.covered_bins(p) {
+            *self.occupancy.entry(bin).or_default() += area;
+        }
+        self.positions.insert(
+            name.to_owned(),
+            CellPosition {
+                placed: p,
+                orientation: change.orientation,
+                fixed: false,
+            },
+        );
+    }
+
+    fn bin_origin(&self, bin: Bin) -> [i128; 2] {
+        [
+            i128::from(self.core.lx) + i128::from(bin[0]) * i128::from(self.bin[0]),
+            i128::from(self.core.ly) + i128::from(bin[1]) * i128::from(self.bin[1]),
+        ]
+    }
+
+    fn covered_bins(&self, p: Placed) -> Vec<(Bin, i128)> {
+        let horizontal =
+            |x: i64| ((i128::from(x) - i128::from(self.core.lx)) / i128::from(self.bin[0])) as i64;
+        let vertical =
+            ((i128::from(p.y) - i128::from(self.core.ly)) / i128::from(self.bin[1])) as i64;
+        let last = p.x + p.width;
+        (horizontal(p.x)..=horizontal(last - 1))
+            .map(|bx| {
+                let bin = [bx, vertical];
+                let [x, _] = self.bin_origin(bin);
+                let area = (i128::from(last).min(x + i128::from(self.bin[0]))
+                    - i128::from(p.x).max(x))
+                    * i128::from(p.height);
+                (bin, area)
+            })
+            .collect()
+    }
+
+    fn density_fits(&self, p: Placed, removed: Option<&Vec<(Bin, i128)>>) -> bool {
+        self.covered_bins(p).into_iter().all(|(bin, area)| {
+            let removed = removed
+                .and_then(|bins| bins.iter().find(|(b, _)| *b == bin))
+                .map_or(0, |(_, area)| *area);
+            if area <= removed {
+                return true; // An existing overfull bin can stay level or be relieved.
+            }
+            let used = self.occupancy.get(&bin).copied().unwrap_or(0) - removed + area;
+            let [x, y] = self.bin_origin(bin);
+            let top = (y + i128::from(self.bin[1]) - 1).min(i128::from(self.core.uy));
+            let right = x + i128::from(self.bin[0]);
+            let open: i128 = self
+                .rows
+                .range(y as i64..=top as i64)
+                .flat_map(|(_, r)| &r.segments)
+                .map(|&(a, b)| (right.min(i128::from(b)) - x.max(i128::from(a))).max(0))
+                .sum::<i128>()
+                * i128::from(self.site[1]);
+            used as f64 * 100.0 <= open as f64 * self.max_density_pct
+        })
+    }
+}
+
+fn collision(row: &LegalRow, p: Placed, name: &str, gap: i64) -> Option<i64> {
+    let end = p.x + p.width;
+    let before = row
+        .occupied
+        .range(..=p.x)
+        .rev()
+        .find(|(_, (n, _))| n != name);
+    if let Some((_, (_, stop))) = before
+        && p.x < stop.saturating_add(gap)
+    {
+        return Some(stop.saturating_add(gap));
+    }
+    let after = row.occupied.range(p.x..).find(|(_, (n, _))| n != name);
+    after.and_then(|(&start, (_, stop))| {
+        (end.saturating_add(gap) > start).then_some(stop.saturating_add(gap))
+    })
+}
+
+fn subtract_blockages(row: Row, site: [i64; 2], blocks: &[Rect]) -> Vec<(i64, i64)> {
+    let origin = i128::from(row.x_start);
+    let step = i128::from(site[0]);
+    let mut cuts: Vec<_> = blocks
+        .iter()
+        .filter(|b| b.ly < row.y + site[1] && row.y < b.uy)
+        .filter_map(|b| {
+            let lo = (origin + (i128::from(b.lx) - origin).div_euclid(step) * step).max(origin);
+            let hi = (origin + (i128::from(b.ux) - origin + step - 1).div_euclid(step) * step)
+                .min(i128::from(row.x_end));
+            (lo < hi).then_some((lo as i64, hi as i64))
+        })
+        .collect();
+    cuts.sort_unstable();
+    cuts.push((row.x_end, row.x_end));
+    let mut cursor = row.x_start;
+    let mut open = Vec::new();
+    for (lo, hi) in cuts {
+        if cursor < lo {
+            open.push((cursor, lo));
+        }
+        cursor = cursor.max(hi);
+    }
+    open
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn bounded_row_search_avoids_blocked_sites_and_stays_below_five_ms() {
+        let row = Row {
+            x_start: -20_000,
+            x_end: 20_000,
+            y: 0,
+            orientation: Orientation::N,
+        };
+        let block = Rect {
+            lx: 2_500,
+            ly: -100,
+            ux: 4_500,
+            uy: 1_000,
+        };
+        let segments = subtract_blockages(row, [1_000, 2_000], &[block]);
+        assert_eq!(segments, [(-20_000, 2_000), (5_000, 20_000)]);
+        let make_row = |orientation, segments| LegalRow {
+            orientation,
+            segments,
+            occupied: BTreeMap::new(),
+        };
+        let mut legal = Legalizer {
+            rows: BTreeMap::from([
+                (0, make_row(Orientation::N, segments)),
+                (2_000, make_row(Orientation::FS, vec![(-20_000, 20_000)])),
+            ]),
+            positions: BTreeMap::new(),
+            occupancy: BTreeMap::new(),
+            core: Rect {
+                lx: -20_000,
+                ly: 0,
+                ux: 20_000,
+                uy: 4_000,
+            },
+            site: [1_000, 2_000],
+            bin: [32_000, 8_000],
+            spacing: 1_000,
+            x_radius: 64_000,
+            y_radius: 4_000,
+            max_density_pct: 85.0,
+        };
+        let master = Master {
+            name: "test".into(),
+            class: Some("CORE".into()),
+            site: "s".into(),
+            size: [4_000, 2_000],
+            buses: BTreeMap::new(),
+            obstruction_spacing: BTreeMap::new(),
+            pins: Vec::new(),
+            obstructions: Vec::new(),
+            symmetry: vec!["X".to_owned()],
+        };
+        let occupied = Placed {
+            id: 1,
+            x: -3_000,
+            y: 0,
+            width: 4_000,
+            height: 2_000,
+        };
+        legal.apply(
+            "existing",
+            PlacementEdit {
+                placed: occupied,
+                orientation: Orientation::N,
+                displacement: 0,
+            },
+        );
+        let mut samples = Vec::new();
+        for _ in 0..64 {
+            let start = Instant::now();
+            let edit = legal.plan("new", &master, [2_000, 0]).unwrap();
+            samples.push(start.elapsed());
+            assert_eq!((edit.placed.x, edit.placed.y), (2_000, 2_000));
+            assert_eq!(edit.orientation, Orientation::FS);
+            assert_eq!(edit.displacement, 2_000);
+        }
+        let worst = samples.into_iter().max().unwrap();
+        eprintln!("64 local legalization batches, maximum {worst:?}");
+        assert!(
+            worst < Duration::from_millis(5),
+            "legalizer batch {worst:?}"
+        );
+    }
+}
