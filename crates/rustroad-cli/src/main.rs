@@ -4,6 +4,7 @@ use serde::Serialize;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
+mod layout_commands;
 mod steps;
 
 #[derive(Parser)]
@@ -603,6 +604,8 @@ enum Command {
     },
     #[command(flatten)]
     Step(steps::StepCommand),
+    #[command(flatten)]
+    Layout(layout_commands::LayoutCommand),
 }
 
 fn emit(value: &impl Serialize) -> Result<(), Box<dyn std::error::Error>> {
@@ -649,6 +652,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     // Flow steps are file-only and open no workspace in this process.
     let cli = match cli.command {
         Command::Step(step) => return steps::run(step),
+        Command::Layout(command) => {
+            let limits = Limits {
+                max_cells: cli.max_cells,
+                max_rows: cli.max_rows,
+                max_expansions: cli.max_expansions,
+            };
+            return command.run(cli.workspace.as_deref(), &limits);
+        }
         command => Cli { command, ..cli },
     };
     let parser_limits = rustroad_formats::verilog::VerilogLimits {
@@ -1320,7 +1331,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         | Command::ApplyEco { .. }
         | Command::AntennaEco { .. }
         | Command::Floorplan { .. }
-        | Command::Step(_) => {
+        | Command::Step(_)
+        | Command::Layout(_) => {
             unreachable!("file-only commands return before the workspace check")
         }
     }

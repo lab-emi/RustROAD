@@ -16,6 +16,8 @@ thiserror.workspace = true
 fs2.workspace = true
 memmap2.workspace = true
 rayon.workspace = true
+num-rational = "=0.4.2"
+num-traits = "=0.2.19"
 # The timing engine records source files by xxh3-64 (hold-eco provenance).
 xxhash-rust = { version = "=0.8.19", default-features = false, features = ["xxh3"] }
 

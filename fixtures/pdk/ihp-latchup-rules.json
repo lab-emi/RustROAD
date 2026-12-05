@@ -1,0 +1,14 @@
+{
+  "schema": "rustroad.latchup-rules.v1",
+  "max_distance_um": 20,
+  "layers": {
+    "active": [1, 0],
+    "psd": [14, 0],
+    "nsd": [7, 0],
+    "nsd_block": [7, 21],
+    "nwell": [31, 0],
+    "pwell_block": [46, 21],
+    "pwell_draw": [46, 0],
+    "contact": [6, 0]
+  }
+}

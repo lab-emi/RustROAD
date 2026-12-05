@@ -34,7 +34,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -193,7 +193,7 @@ pub struct GdsReport {
     pub workspace_mutated: bool,
 }
 
-fn identity(path: &Path, bytes: &[u8]) -> FileIdentity {
+pub(crate) fn identity(path: &Path, bytes: &[u8]) -> FileIdentity {
     FileIdentity {
         path: path.to_path_buf(),
         sha256: format!("{:x}", Sha256::digest(bytes)),
@@ -291,10 +291,10 @@ impl<'a, T> ByNet<'a, T> {
     }
 }
 
-/// Hashes exactly the bytes accepted by the inner writer.
-struct Hashing<W: Write> {
-    inner: W,
-    hasher: Sha256,
+/// Hashes exactly the bytes transferred through the underlying reader or writer.
+pub(crate) struct Hashing<T> {
+    pub(crate) inner: T,
+    pub(crate) hasher: Sha256,
 }
 impl<W: Write> Write for Hashing<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -304,6 +304,13 @@ impl<W: Write> Write for Hashing<W> {
     }
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()
+    }
+}
+impl<R: Read> Read for Hashing<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
     }
 }
 /// Removes an unpublished temporary output on every failure path.
@@ -336,7 +343,7 @@ fn label_text(name: &str) -> Result<&str> {
 
 /// Destination checks: never inside the workspace, never onto an input or a
 /// non-regular file. Returns the canonical destination path.
-fn destination(workspace: &Path, out: &Path, inputs: &[&Path]) -> Result<PathBuf> {
+pub(crate) fn destination(workspace: &Path, out: &Path, inputs: &[&Path]) -> Result<PathBuf> {
     let name = out
         .file_name()
         .ok_or_else(|| fail("GDS_OUTPUT", "output path needs a file name"))?;
@@ -545,7 +552,7 @@ impl<'a> Layers<'a> {
     }
 }
 
-fn rect_of(r: [i64; 4]) -> Rect {
+pub(crate) fn rect_of(r: [i64; 4]) -> Rect {
     Rect {
         lx: r[0],
         ly: r[1],

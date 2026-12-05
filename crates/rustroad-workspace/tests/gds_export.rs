@@ -24,11 +24,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const TECHNOLOGY: &str = "VERSION 5.8 ;\n\
 UNITS DATABASE MICRONS 1000 ; END UNITS\n\
 MANUFACTURINGGRID 0.01 ;\n\
-LAYER M1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.4 ; WIDTH 0.2 ; SPACING 0.2 ; END M1\n\
+LAYER M1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.4 ; WIDTH 0.2 ; SPACING 0.2 ; THICKNESS 0.2 ; END M1\n\
 LAYER V1 TYPE CUT ; WIDTH 0.06 ; SPACING 0.06 ; END V1\n\
-LAYER M2 TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 0.4 ; WIDTH 0.2 ; SPACING 0.2 ; END M2\n\
+LAYER M2 TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 0.4 ; WIDTH 0.2 ; SPACING 0.2 ; THICKNESS 0.2 ; END M2\n\
 LAYER V2 TYPE CUT ; WIDTH 0.06 ; SPACING 0.06 ; END V2\n\
-LAYER M3 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.4 ; WIDTH 0.2 ; SPACING 0.2 ; END M3\n\
+LAYER M3 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.4 ; WIDTH 0.2 ; SPACING 0.2 ; THICKNESS 0.2 ; END M3\n\
 SITE s CLASS CORE ; SYMMETRY X Y ; SIZE 1 BY 2 ; END s\n\
 VIA V12 DEFAULT\n\
 LAYER M1 ; RECT -0.05 -0.05 0.05 0.05 ;\n\
@@ -48,10 +48,10 @@ fn library(foreign: &dyn Fn(&str) -> String) -> String {
             foreign(name)
         ));
         if name == "BUF" {
-            text.push_str("PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.3 0.4 0.5 0.6 ; END END A\n");
+            text.push_str("PIN A DIRECTION INPUT ; USE SIGNAL ; ANTENNAGATEAREA 0.015 ; PORT LAYER M1 ; RECT 0.3 0.4 0.5 0.6 ; END END A\n");
         }
         if name != "FILL" {
-            text.push_str("PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.5 1.3 0.7 1.5 ; END END Y\n");
+            text.push_str("PIN Y DIRECTION OUTPUT ; USE SIGNAL ; ANTENNADIFFAREA 0.02 ; PORT LAYER M1 ; RECT 0.5 1.3 0.7 1.5 ; END END Y\n");
         }
         text.push_str("PIN VSS DIRECTION INOUT ; USE GROUND ; PORT LAYER M1 ; RECT 0 -0.1 1 0.1 ; END END VSS\n");
         text.push_str("PIN VDD DIRECTION INOUT ; USE POWER ; PORT LAYER M1 ; RECT 0 1.9 1 2.1 ; END END VDD\n");
@@ -1258,5 +1258,340 @@ fn real_pdk_routed_workspaces_stream_verbatim_cells() {
             );
         }
         fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn routed_lef_abstract_round_trips_and_routes_in_a_parent() {
+    use rustroad_core::connectivity::PinOwner;
+    use rustroad_formats::lef::{self, LefGeometry, PinAntennaKind};
+    use rustroad_workspace::geometry::{Region, ResourceLimits, area, intersection};
+    use rustroad_workspace::lef_export::{MacroAntennaRequest, check_macro_antenna, export_lef};
+
+    let f = fixture(TECHNOLOGY, &same_name, 1000);
+    let resources = ResourceLimits::default();
+    let abstract_lef = f.root.join("chip.lef");
+    let report = export_lef(&f.workspace, &abstract_lef, &limits(), &resources).unwrap();
+    assert_eq!(report.pins, 6);
+    assert!(report.obstruction_rectangles > 0);
+    assert!(report.missing_sidewall_thickness_layers.is_empty());
+    assert_eq!(
+        fs::read_to_string(f.workspace.join("HEAD")).unwrap(),
+        f.head
+    );
+
+    let text = fs::read_to_string(&abstract_lef).unwrap();
+    let doc = lef::parse_lef(&text, 1000, &Default::default()).unwrap();
+    assert!(doc.antenna.unsupported.is_empty());
+    assert_eq!(doc.source_dbu_per_micron, Some(1000));
+    let m = &doc.macros[0];
+    assert_eq!(m.class.as_deref(), Some("BLOCK"));
+    assert_eq!(m.name, "chip");
+    assert_eq!(m.foreign[0].name, "chip");
+    assert_eq!(m.size, [20_000, 20_000]);
+    assert_eq!(m.origin, [0, 0]);
+    assert_eq!(m.symmetry, ["X", "Y", "R90"]);
+    assert_eq!(
+        m.pins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        ["VDD", "VSS", "a", "h", "l", "y"]
+    );
+    let snapshot = rustroad_workspace::read(&f.workspace, &limits()).unwrap();
+    let bundle = snapshot.metadata().physical.as_ref().unwrap();
+    let state = bundle.state.as_ref().unwrap();
+    for pin in &m.pins {
+        let signal = state.io_pins.iter().find(|p| p.name == pin.name);
+        let port = if let Some(p) = signal {
+            (p.layer.as_str(), p.rect)
+        } else {
+            let supply = state
+                .supply
+                .ports
+                .iter()
+                .find(|s| {
+                    (s.polarity == rustroad_core::power::RailPolarity::Power) == (pin.name == "VDD")
+                })
+                .unwrap();
+            (supply.layer.as_str(), supply.rect)
+        };
+        let mut boxes = Vec::new();
+        for g in &pin.ports[0].geometries {
+            let LefGeometry::Rect { layer, rect } = g else {
+                panic!("non-rectangle port")
+            };
+            assert_eq!(layer, port.0);
+            boxes.push(*rect);
+            for g in &m.obstructions {
+                let LefGeometry::Rect {
+                    layer: obs,
+                    rect: bounds,
+                } = g
+                else {
+                    panic!("non-rectangle OBS")
+                };
+                assert!(obs != layer || intersection(*bounds, *rect).is_none());
+            }
+        }
+        let landing = [port.1.lx, port.1.ly, port.1.ux, port.1.uy];
+        let region = Region::from_rects(&boxes, &resources).unwrap();
+        assert_eq!(
+            region.area_in(landing, &resources, &mut 0).unwrap(),
+            area(landing)
+        );
+        assert!(region.area() > area(landing));
+    }
+    let mut exported = BTreeMap::<&str, Vec<_>>::new();
+    for g in m.obstructions.iter().chain(
+        m.pins
+            .iter()
+            .flat_map(|p| &p.ports)
+            .flat_map(|p| &p.geometries),
+    ) {
+        let LefGeometry::Rect { layer, rect } = g else {
+            panic!("non-rectangle abstract")
+        };
+        exported.entry(layer).or_default().push(*rect);
+    }
+    let exported: BTreeMap<_, _> = exported
+        .into_iter()
+        .map(|(layer, rects)| (layer, Region::from_rects(&rects, &resources).unwrap()))
+        .collect();
+    let assert_covered = |layer: &str, rect: [i64; 4]| {
+        assert_eq!(
+            exported[layer].area_in(rect, &resources, &mut 0).unwrap(),
+            area(rect),
+            "{layer} {rect:?}"
+        );
+    };
+    let route = bundle.routing.as_ref().unwrap();
+    for w in &route.routes.wires {
+        let name = &route.layers[w.layer as usize];
+        let width = bundle
+            .technology
+            .layers
+            .iter()
+            .find(|l| l.name == *name)
+            .unwrap()
+            .width
+            .unwrap();
+        let r = rustroad_core::routing::wire_rect(w, width).unwrap();
+        assert_covered(name, [r.lx, r.ly, r.ux, r.uy]);
+    }
+    for w in &state.supply.wires {
+        let line = rustroad_core::routing::Wire {
+            net: 0,
+            layer: 0,
+            start: w.start,
+            end: w.end,
+        };
+        let r = rustroad_core::routing::wire_rect(&line, w.width).unwrap();
+        assert_covered(&w.layer, [r.lx, r.ly, r.ux, r.uy]);
+    }
+    let used_vias = route
+        .routes
+        .vias
+        .iter()
+        .map(|v| (&route.via_names[v.kind as usize], v.at))
+        .chain(state.supply.vias.iter().map(|v| (&v.name, v.at)));
+    for (name, [x, y]) in used_vias {
+        let via = bundle
+            .technology
+            .vias
+            .iter()
+            .find(|v| v.name == *name)
+            .unwrap();
+        for g in &via.geometries {
+            let LefGeometry::Rect {
+                layer,
+                rect: [lx, ly, ux, uy],
+            } = g
+            else {
+                panic!("non-rectangle test VIA")
+            };
+            assert_covered(layer, [lx + x, ly + y, ux + x, uy + y]);
+        }
+    }
+    let inputs = doc.antenna.pins.iter().find(|p| p.pin == "a").unwrap();
+    let net = bundle
+        .connectivity
+        .nets
+        .iter()
+        .position(|n| n.aliases.iter().any(|a| a == "a"))
+        .unwrap() as u32;
+    let connected = bundle
+        .connectivity
+        .pins
+        .iter()
+        .filter(|p| {
+            if let PinOwner::Instance { instance, terminal } = p.owner {
+                let m = &bundle.connectivity.masters
+                    [bundle.connectivity.instance_masters[instance as usize] as usize];
+                p.net == Some(net) && m.pins[terminal as usize].name == "A"
+            } else {
+                false
+            }
+        })
+        .count();
+    assert_eq!(inputs.gate_area, 15_000 * connected as i64);
+    for kind in [
+        PinAntennaKind::PartialMetalArea,
+        PinAntennaKind::PartialMetalSideArea,
+        PinAntennaKind::PartialCutArea,
+    ] {
+        assert!(
+            inputs
+                .values
+                .iter()
+                .any(|v| v.kind == kind && v.layer.is_some() && v.value > 0)
+        );
+    }
+    let y = doc.antenna.pins.iter().find(|p| p.pin == "y").unwrap();
+    assert_eq!(y.diff_area, 20_000);
+    drop(snapshot);
+
+    let request = MacroAntennaRequest {
+        lefs: Vec::new(),
+        design_lef: Some(abstract_lef.clone()),
+    };
+    let checked = check_macro_antenna(None, &request, &limits(), &resources).unwrap();
+    assert_eq!(checked.status, "passed");
+    let mutant = f.root.join("missing-gate.lef");
+    fs::write(
+        &mutant,
+        text.lines()
+            .filter(|line| !line.contains("ANTENNAGATEAREA"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    let bad = check_macro_antenna(
+        None,
+        &MacroAntennaRequest {
+            lefs: vec![mutant],
+            design_lef: None,
+        },
+        &limits(),
+        &resources,
+    )
+    .unwrap();
+    assert_eq!(bad.status, "failed");
+    assert_eq!(bad.missing_properties.len(), 1);
+    assert_eq!(bad.missing_properties[0].pin, "a");
+
+    let sources = ImportSources {
+        technology_lef: f.root.join("technology.lef"),
+        cell_lef: f.root.join("parent-cells.lef"),
+        netlist: f.root.join("parent.v"),
+        floorplan: f.root.join("parent-floorplan.json"),
+    };
+    fs::write(
+        &sources.cell_lef,
+        library(&same_name).replace(
+            "END LIBRARY",
+            text.split_once("MACRO chip")
+                .map(|(_, rest)| format!("MACRO chip{rest}"))
+                .unwrap()
+                .as_str(),
+        ),
+    )
+    .unwrap();
+    fs::write(&sources.netlist, "module parent(input a, output y, output h, output l); chip u0(.a(a),.y(y),.h(h),.l(l)); endmodule").unwrap();
+    let floorplan = serde_json::json!({
+        "name":"parent", "units_per_micron":1000,
+        "die_area":{"lx":0,"ly":0,"ux":48000,"uy":46000},
+        "core_area":{"lx":4000,"ly":4000,"ux":44000,"uy":42000},
+        "site":{"name":"s","width":1000,"height":2000},
+        "rows":[{"x_start":4000,"x_end":44000,"y":4000,"orientation":"N"},
+                 {"x_start":4000,"x_end":44000,"y":6000,"orientation":"FS"}],
+        "macro_placements":{"u0":{"x":12000,"y":14000,"orientation":"N","halo":0}}
+    });
+    fs::write(&sources.floorplan, serde_json::to_vec(&floorplan).unwrap()).unwrap();
+    let parent = f.root.join("parent-workspace");
+    let parent_config = f.root.join("parent-physical.json");
+    let mut physical = config();
+    physical.max_added_cells = 128;
+    physical.clock = None;
+    physical.macro_supply = Some(rustroad_workspace::macro_supply::Config {
+        collection_layer: "M3".into(),
+        pin_layer: "M2".into(),
+        pin_via: "V23".into(),
+        via_stack: vec!["V23".into()],
+        wire_width: 200,
+        wire_spacing: None,
+        nearest_spine: false,
+    });
+    fs::write(&parent_config, serde_json::to_vec(&physical).unwrap()).unwrap();
+    let imported = import_pdk_with_config(
+        &parent,
+        "rev0",
+        &sources,
+        &limits(),
+        &ConnectivityLimits::default(),
+        Some(&parent_config),
+    )
+    .unwrap();
+    let placed = place(&parent, &imported.revision, &limits()).unwrap();
+    let routed = rustroad_workspace::routing::route(
+        &parent,
+        &placed.revision,
+        &f.root.join("routing.json"),
+        rustroad_workspace::routing::RouteScope::All,
+        &limits(),
+    )
+    .unwrap();
+    assert_eq!(routed.routed_nets, Some(4));
+    let parent_snapshot = rustroad_workspace::read(&parent, &limits()).unwrap();
+    let result = parent_snapshot.metadata().physical.as_ref().unwrap();
+    let routes = &result.routing.as_ref().unwrap().routes;
+    let model = &result.connectivity;
+    let macro_connections = routes
+        .access
+        .iter()
+        .filter_map(|a| {
+            let pin = model.pins[a.pin as usize];
+            let PinOwner::Instance { instance, terminal } = pin.owner else {
+                return None;
+            };
+            let m = &model.masters[model.instance_masters[instance as usize] as usize];
+            (m.name == "chip").then(|| m.pins[terminal as usize].name.as_str())
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        macro_connections,
+        ["a", "h", "l", "y"].into_iter().collect()
+    );
+    let parent_lef = f.root.join("parent.lef");
+    export_lef(&parent, &parent_lef, &limits(), &resources).unwrap();
+    let parent_lef = lef::parse_lef(
+        &fs::read_to_string(parent_lef).unwrap(),
+        1000,
+        &Default::default(),
+    )
+    .unwrap();
+    let mut parent_obs = BTreeMap::<&str, Vec<_>>::new();
+    for g in &parent_lef.macros[0].obstructions {
+        let LefGeometry::Rect { layer, rect } = g else {
+            panic!("non-rectangle parent OBS")
+        };
+        parent_obs.entry(layer).or_default().push(*rect);
+    }
+    let parent_obs: BTreeMap<_, _> = parent_obs
+        .into_iter()
+        .map(|(layer, rects)| (layer, Region::from_rects(&rects, &resources).unwrap()))
+        .collect();
+    for g in &m.obstructions {
+        let LefGeometry::Rect {
+            layer,
+            rect: [lx, ly, ux, uy],
+        } = g
+        else {
+            panic!("non-rectangle child OBS")
+        };
+        let translated = [lx + 12000, ly + 14000, ux + 12000, uy + 14000];
+        assert_eq!(
+            parent_obs[layer.as_str()]
+                .area_in(translated, &resources, &mut 0)
+                .unwrap(),
+            area(translated)
+        );
     }
 }

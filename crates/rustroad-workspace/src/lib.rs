@@ -17,8 +17,14 @@ pub mod extract;
 pub mod floorplan;
 pub mod gds;
 pub mod gds_merge;
+pub mod geometry;
 pub mod input_buffer;
+pub mod latchup_density;
+mod layout_input;
+mod layout_output;
+pub mod lef_export;
 pub mod macro_supply;
+pub mod metal_fill;
 pub mod netlist_export;
 pub mod pdk;
 pub mod physical;
@@ -706,7 +712,7 @@ fn check_base(expected: &str, actual: &str) -> Result<()> {
     }
     Ok(())
 }
-fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
+fn open_bounded(path: &Path, limit: u64) -> Result<(File, u64)> {
     // Do not block opening an ordinary named pipe supplied as an input file.
     if !fs::metadata(path)?.is_file() {
         return Err(Error::Invalid(format!(
@@ -721,7 +727,7 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let mut file = options.open(path)?;
+    let file = options.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(Error::Invalid("input is not a regular file".into()));
     }
@@ -732,6 +738,11 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
             path.display()
         )));
     }
+    Ok((file, length))
+}
+
+fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let (mut file, length) = open_bounded(path, limit)?;
     let mut bytes = Vec::with_capacity(length as usize);
     Read::by_ref(&mut file)
         .take(limit + 1)

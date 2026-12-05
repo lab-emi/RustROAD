@@ -386,7 +386,13 @@ impl<'a> Lexer<'a> {
             && bytes[self.offset] != b';'
             && bytes[self.offset] != b'#'
         {
-            self.offset += 1;
+            self.offset += if bytes[self.offset] == b'\\'
+                && bytes.get(self.offset + 1).is_some_and(u8::is_ascii_graphic)
+            {
+                2
+            } else {
+                1
+            };
             if self.offset - start > 65536 {
                 return Err(error("LEF_BUDGET", line, "token exceeds 64 KiB"));
             }
@@ -478,6 +484,34 @@ impl<'a> Parser<'a, '_> {
         self.charge(token.text.len(), token.line)?;
         Ok(token.text.to_owned())
     }
+    fn identifier(&mut self, token: Token<'a>) -> Result<String> {
+        if token.kind != Kind::Word
+            || token.text.is_empty()
+            || !token.text.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(error("LEF_SYNTAX", token.line, "expected ASCII identifier"));
+        }
+        if token.text.len() > self.limits.max_name_bytes {
+            return Err(error("LEF_BUDGET", token.line, "max_name_bytes exceeded"));
+        }
+        if !token.text.contains('\\') {
+            return self.owned(token);
+        }
+        self.charge(token.text.len(), token.line)?;
+        let mut name = String::with_capacity(token.text.len());
+        let mut chars = token.text.chars();
+        while let Some(c) = chars.next() {
+            name.push(if c == '\\' {
+                chars.next().ok_or_else(|| {
+                    error("LEF_SYNTAX", token.line, "unterminated identifier escape")
+                })?
+            } else {
+                c
+            });
+        }
+        Ok(name)
+    }
+
     fn name(&mut self) -> Result<Token<'a>> {
         let token = self.next()?;
         if token.kind != Kind::Word || token.text.is_empty() {
@@ -487,12 +521,8 @@ impl<'a> Parser<'a, '_> {
                 "expected unquoted identifier",
             ));
         }
-        if token.text.len() > self.limits.max_name_bytes || token.text.contains('\\') {
-            return Err(error(
-                "LEF_UNSUPPORTED",
-                token.line,
-                "identifier exceeds bound or uses escaping",
-            ));
+        if token.text.len() > self.limits.max_name_bytes {
+            return Err(error("LEF_BUDGET", token.line, "max_name_bytes exceeded"));
         }
         Ok(token)
     }
@@ -684,7 +714,7 @@ impl<'a> Parser<'a, '_> {
             }
         }
         Ok(LefSite {
-            name: self.owned(name)?,
+            name: self.identifier(name)?,
             class,
             size: size.ok_or_else(|| error("LEF_SYNTAX", name.line, "SITE missing SIZE"))?,
             symmetry,
@@ -697,7 +727,7 @@ impl<'a> Parser<'a, '_> {
             ..LayerAntenna::default()
         };
         let mut layer = LefLayer {
-            name: self.owned(name)?,
+            name: self.identifier(name)?,
             kind: None,
             direction: None,
             pitch: None,
@@ -1037,7 +1067,7 @@ impl<'a> Parser<'a, '_> {
                                 "OBS spacing must be nonnegative",
                             ));
                         }
-                        let name = self.owned(values[0])?;
+                        let name = self.identifier(values[0])?;
                         if result
                             .layer_spacing
                             .insert(name, spacing)
@@ -1052,7 +1082,7 @@ impl<'a> Parser<'a, '_> {
                     } else {
                         self.arity(&values, 1, key.line)?;
                     }
-                    current_layer = self.owned(values[0])?;
+                    current_layer = self.identifier(values[0])?;
                 }
                 "RECT" | "POLYGON" => {
                     result
@@ -1070,9 +1100,10 @@ impl<'a> Parser<'a, '_> {
     }
     fn pin(&mut self) -> Result<LefPin> {
         let name = self.name()?;
+        let pin_name = self.identifier(name)?;
         let mut antenna = PinAntenna {
             macro_name: String::new(),
-            pin: name.text.to_string(),
+            pin: pin_name.clone(),
             gate_area: 0,
             diff_area: 0,
             layer_qualified: false,
@@ -1081,7 +1112,7 @@ impl<'a> Parser<'a, '_> {
         let mut antenna_seen = false;
         let mut oxide_one = true;
         let mut pin = LefPin {
-            name: self.owned(name)?,
+            name: pin_name,
             direction: None,
             use_: None,
             shape: None,
@@ -1169,7 +1200,7 @@ impl<'a> Parser<'a, '_> {
                 match parsed {
                     Ok(value) => {
                         let layer = if qualified {
-                            Some(self.owned(values[2])?)
+                            Some(self.identifier(values[2])?)
                         } else {
                             None
                         };
@@ -1240,7 +1271,7 @@ impl<'a> Parser<'a, '_> {
     fn macro_(&mut self) -> Result<LefMacro> {
         let name = self.name()?;
         let mut result = LefMacro {
-            name: self.owned(name)?,
+            name: self.identifier(name)?,
             class: None,
             origin: [0, 0],
             size: [0, 0],
@@ -1290,7 +1321,7 @@ impl<'a> Parser<'a, '_> {
                 "CLASS" => { if result.class.is_some() { return Err(error("LEF_SYNTAX",key.line,"duplicate macro CLASS")); } result.class=Some(self.text_values(&values,key.line)?); }
                 "ORIGIN" => { if origin_seen { return Err(error("LEF_SYNTAX",key.line,"duplicate ORIGIN")); } origin_seen=true; result.origin=self.pair(&values,key.line)?; }
                 "SIZE" => { if size_seen { return Err(error("LEF_SYNTAX",key.line,"duplicate SIZE")); } size_seen=true; result.size=self.size(&values,key.line)?; }
-                "SITE" => { self.arity(&values,1,key.line)?; if result.site.is_some() { return Err(error("LEF_UNSUPPORTED",key.line,"multiple macro sites")); } result.site=Some(self.owned(values[0])?); }
+                "SITE" => { self.arity(&values,1,key.line)?; if result.site.is_some() { return Err(error("LEF_UNSUPPORTED",key.line,"multiple macro sites")); } result.site=Some(self.identifier(values[0])?); }
                 "SYMMETRY" => { if !result.symmetry.is_empty() { return Err(error("LEF_SYNTAX",key.line,"duplicate SYMMETRY")); } result.symmetry=self.symmetry(&values,key.line)?; }
                 "FOREIGN" => { let f = self.foreign(&values, key.line)?; if result.foreign.len() >= 16 { return Err(error("LEF_BUDGET", key.line, "more than 16 FOREIGN statements")); } result.foreign.push(f); self.warn(key,"macro","FOREIGN is retained for GDS cell binding (checked by export-gds); import uses LEF geometry only")?; }
                 "PROPERTY"|"EEQ"|"LEQ"|"SOURCE"|"POWER"|"FIXEDMASK" => self.warn(key,"macro","Macro annotation/foreign mapping is not modeled; use only retained local geometry")?,
@@ -1320,7 +1351,7 @@ impl<'a> Parser<'a, '_> {
                 "FOREIGN requires name [x y [orientation]]",
             ));
         }
-        let name = self.owned(values[0])?;
+        let name = self.identifier(values[0])?;
         let origin = if values.len() >= 3 {
             [self.coord(values[1])?, self.coord(values[2])?]
         } else {
@@ -1512,7 +1543,7 @@ impl<'a> Parser<'a, '_> {
                     }
                     let geometry = self.geometry_block(Some(name.text), "via")?;
                     let item = LefVia {
-                        name: self.owned(name)?,
+                        name: self.identifier(name)?,
                         is_default,
                         geometries: geometry.geometries,
                     };
@@ -1614,6 +1645,14 @@ pub fn parse_lef(input: &str, dbu: u32, limits: &LefLimits) -> Result<LefDocumen
         points: 0,
     }
     .parse()
+}
+
+/// Convert a decimal micron coordinate to DBU without rounding.
+pub fn parse_micron_dbu(text: &str, dbu: u32) -> Result<i64> {
+    if dbu == 0 {
+        return Err(error("LEF_GEOMETRY", 1, "DBU per micron must be positive"));
+    }
+    decimal_dbu(text, dbu, 1)
 }
 
 fn decimal_dbu(text: &str, dbu: u32, line: usize) -> Result<i64> {
@@ -2164,5 +2203,28 @@ LAYER Via9 TYPE CUT ; ENCLOSURE 0.01 0.06 ; END Via9";
         assert_eq!(count, 2157);
         assert!(max_points > 40);
         println!("GF180 real polygons={count}; largest polygon has {max_points} points");
+    }
+}
+
+#[cfg(test)]
+mod abstract_name_tests {
+    use super::*;
+
+    #[test]
+    fn escaped_abstract_identifiers_match_pin_antenna_keys_and_geometry() {
+        let input = r#"MACRO m\#ra
+          FOREIGN m\#ra 0 0 ; CLASS BLOCK ; SIZE 1 BY 1 ;
+          PIN a\;b ANTENNAGATEAREA 0.000001 LAYER m\#1 ;
+            PORT LAYER m\#1 ; RECT 0 0 1 1 ; END
+          END a\;b
+        END m\#ra END LIBRARY"#;
+        let parsed = parse_lef(input, 1000, &LefLimits::default()).unwrap();
+        assert_eq!(parsed.macros[0].name, "m#ra");
+        assert_eq!(parsed.macros[0].foreign[0].name, "m#ra");
+        assert_eq!(parsed.macros[0].pins[0].name, "a;b");
+        let p = &parsed.antenna.pins[0];
+        assert_eq!(p.pin, "a;b");
+        assert_eq!(p.gate_area, 1);
+        assert_eq!(p.values[0].layer.as_deref(), Some("m#1"));
     }
 }

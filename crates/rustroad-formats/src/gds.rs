@@ -6,8 +6,8 @@
 //! base-16 floating point values (sign bit, 7-bit exponent, 56-bit mantissa).
 //! No other implementation was consulted.
 //!
-//! Resource contract (docs/gds-budget.md): the reader borrows one input
-//! buffer, keeps one record of lookahead and enforces explicit caps on bytes,
+//! Resource contract (docs/gds-budget.md): the reader borrows an input
+//! buffer or reads one record at a time, keeps one record of lookahead and enforces explicit caps on bytes,
 //! records, structures, elements, points per element, retained points, names,
 //! strings, properties and reference depth. Malformed or hostile input fails
 //! with a coded [`GdsError`]; nothing is guessed and nothing panics. Index mode
@@ -20,7 +20,7 @@
 //! does not match the record type (including 4-byte reals) is `GDS_SYNTAX`.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::ops::Range;
 
 /// Record type codes from the public GDSII stream description.
@@ -491,51 +491,14 @@ impl<'a> RecordReader<'a> {
         if length > rest {
             return Err(error("GDS_TRUNCATED", at, "record exceeds stream"));
         }
-        let (rtype, dtype) = (self.bytes[at + 2], self.bytes[at + 3]);
-        let (expected, name) = spec(rtype).ok_or_else(|| {
-            error(
-                "GDS_UNSUPPORTED",
-                at,
-                format!(
-                    "record type 0x{rtype:02X} ({}) is not supported",
-                    record_name(rtype)
-                ),
-            )
-        })?;
-        if dtype != expected {
-            return Err(error(
-                "GDS_SYNTAX",
-                at,
-                format!("{name} has data type {dtype}, expected {expected}"),
-            ));
-        }
-        let data = &self.bytes[at + 4..at + length];
-        let size_ok = match dtype {
-            NO_DATA => data.is_empty(),
-            BIT_ARRAY => data.len() == 2,
-            INT16 => !data.is_empty(),
-            INT32 => !data.is_empty() && data.len().is_multiple_of(4),
-            REAL8 => !data.is_empty() && data.len().is_multiple_of(8),
-            _ => true,
-        };
-        if !size_ok {
-            return Err(error(
-                "GDS_SYNTAX",
-                at,
-                format!("{name} payload length {} is invalid", data.len()),
-            ));
-        }
+        let [rtype, dtype] = [self.bytes[at + 2], self.bytes[at + 3]];
+        let record = decode_record(at, rtype, dtype, &self.bytes[at + 4..at + length])?;
         self.records += 1;
         if self.records > self.max_records {
             return Err(error("GDS_BUDGET", at, "max_records exceeded"));
         }
         self.position = at + length;
-        Ok(RawRecord {
-            offset: at,
-            rtype,
-            dtype,
-            data,
-        })
+        Ok(record)
     }
     pub fn peek(&mut self) -> Result<RawRecord<'a>> {
         if let Some(record) = self.peeked {
@@ -551,13 +514,61 @@ impl<'a> RecordReader<'a> {
             None => self.frame(),
         }
     }
-    fn take(&mut self, rtype: u8) -> Result<Option<RawRecord<'a>>> {
+}
+
+fn decode_record(at: usize, rtype: u8, dtype: u8, data: &[u8]) -> Result<RawRecord<'_>> {
+    let (expected, name) = spec(rtype).ok_or_else(|| {
+        error(
+            "GDS_UNSUPPORTED",
+            at,
+            format!(
+                "record type 0x{rtype:02X} ({}) is not supported",
+                record_name(rtype)
+            ),
+        )
+    })?;
+    if dtype != expected {
+        return Err(error(
+            "GDS_SYNTAX",
+            at,
+            format!("{name} has data type {dtype}, expected {expected}"),
+        ));
+    }
+    let size_ok = match dtype {
+        NO_DATA => data.is_empty(),
+        BIT_ARRAY => data.len() == 2,
+        INT16 => !data.is_empty(),
+        INT32 => !data.is_empty() && data.len().is_multiple_of(4),
+        REAL8 => !data.is_empty() && data.len().is_multiple_of(8),
+        _ => true,
+    };
+    if !size_ok {
+        return Err(error(
+            "GDS_SYNTAX",
+            at,
+            format!("{name} payload length {} is invalid", data.len()),
+        ));
+    }
+    Ok(RawRecord {
+        offset: at,
+        rtype,
+        dtype,
+        data,
+    })
+}
+
+trait Records {
+    fn position(&self) -> usize;
+    fn peek(&mut self) -> Result<RawRecord<'_>>;
+    fn next_record(&mut self) -> Result<RawRecord<'_>>;
+
+    fn take(&mut self, rtype: u8) -> Result<Option<RawRecord<'_>>> {
         if self.peek()?.rtype == rtype {
             return self.next_record().map(Some);
         }
         Ok(None)
     }
-    fn expect(&mut self, rtype: u8, context: &str) -> Result<RawRecord<'a>> {
+    fn expect(&mut self, rtype: u8, context: &str) -> Result<RawRecord<'_>> {
         let record = self.next_record()?;
         if record.rtype != rtype {
             return Err(record.fail(
@@ -570,6 +581,131 @@ impl<'a> RecordReader<'a> {
             ));
         }
         Ok(record)
+    }
+}
+
+impl Records for RecordReader<'_> {
+    fn position(&self) -> usize {
+        self.position()
+    }
+    fn peek(&mut self) -> Result<RawRecord<'_>> {
+        self.peek()
+    }
+    fn next_record(&mut self) -> Result<RawRecord<'_>> {
+        self.next_record()
+    }
+}
+
+struct StreamRecords<R> {
+    input: R,
+    offset: usize,
+    records: usize,
+    max_bytes: usize,
+    max_records: usize,
+    header: [u8; 4],
+    data: Vec<u8>,
+    pending: bool,
+}
+
+impl<R: Read> StreamRecords<R> {
+    fn fill(&mut self) -> Result<()> {
+        if self.pending {
+            return Ok(());
+        }
+        let offset = self.offset;
+        if self.records >= self.max_records {
+            return Err(error("GDS_BUDGET", offset, "max_records exceeded"));
+        }
+        read_record_bytes(&mut self.input, &mut self.header, offset)?;
+        let length = usize::from(u16::from_be_bytes([self.header[0], self.header[1]]));
+        if length < 4 || !length.is_multiple_of(2) {
+            return Err(error(
+                "GDS_SYNTAX",
+                offset,
+                format!("invalid record length {length}"),
+            ));
+        }
+        if length > self.max_bytes.saturating_sub(offset) {
+            return Err(error("GDS_BUDGET", offset, "max_bytes exceeded"));
+        }
+        self.data.resize(length - 4, 0);
+        read_record_bytes(&mut self.input, &mut self.data, offset)?;
+        decode_record(offset, self.header[2], self.header[3], &self.data)?;
+        self.pending = true;
+        self.records += 1;
+        Ok(())
+    }
+
+    fn tail(&mut self) -> Result<()> {
+        // A tape-era GDS may contain zero padding. Validate the tail without
+        // retaining it and without consuming beyond the byte cap plus one.
+        let mut bytes = [0; 8192];
+        loop {
+            let allowable = self
+                .max_bytes
+                .saturating_sub(self.offset)
+                .saturating_add(1)
+                .min(bytes.len());
+            let n = match self.input.read(&mut bytes[..allowable]) {
+                Ok(0) => return Ok(()),
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(error("GDS_IO", self.offset, e.to_string())),
+            };
+            if n > self.max_bytes.saturating_sub(self.offset) {
+                return Err(error("GDS_BUDGET", self.offset, "max_bytes exceeded"));
+            }
+            if bytes[..n].iter().any(|b| *b != 0) {
+                return Err(error(
+                    "GDS_SYNTAX",
+                    self.offset,
+                    "non-zero bytes after ENDLIB",
+                ));
+            }
+            self.offset += n;
+        }
+    }
+
+    fn current(&self, offset: usize) -> RawRecord<'_> {
+        RawRecord {
+            offset,
+            rtype: self.header[2],
+            dtype: self.header[3],
+            data: &self.data,
+        }
+    }
+}
+
+fn read_record_bytes(input: &mut impl Read, buffer: &mut [u8], offset: usize) -> Result<()> {
+    input.read_exact(buffer).map_err(|e| {
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            error(
+                "GDS_TRUNCATED",
+                offset,
+                "stream ends inside or before a required record",
+            )
+        } else {
+            error("GDS_IO", offset, e.to_string())
+        }
+    })
+}
+
+impl<R: Read> Records for StreamRecords<R> {
+    fn position(&self) -> usize {
+        self.offset
+    }
+
+    fn peek(&mut self) -> Result<RawRecord<'_>> {
+        self.fill()?;
+        Ok(self.current(self.offset))
+    }
+
+    fn next_record(&mut self) -> Result<RawRecord<'_>> {
+        self.fill()?;
+        let offset = self.offset;
+        self.offset += 4 + self.data.len();
+        self.pending = false;
+        Ok(self.current(offset))
     }
 }
 
@@ -802,10 +938,10 @@ impl Library {
     }
 }
 
-struct Parser<'a, 'l> {
-    reader: RecordReader<'a>,
+struct Parser<'l, R, F> {
+    reader: R,
     limits: &'l GdsLimits,
-    retain: bool,
+    retain: F,
     elements: usize,
     points: usize,
 }
@@ -813,13 +949,23 @@ struct Parser<'a, 'l> {
 /// Parse a complete stream. With `retain_elements == false` every element is
 /// fully validated but only structure names, byte ranges and references stay.
 pub fn parse_library(bytes: &[u8], limits: &GdsLimits, retain_elements: bool) -> Result<Library> {
+    parse_library_filtered(bytes, limits, |_, _| retain_elements)
+}
+
+/// Validate every record but keep only the elements selected by the caller.
+/// The callback visits elements in stream order, before their storage is charged.
+pub fn parse_library_filtered(
+    bytes: &[u8],
+    limits: &GdsLimits,
+    retain: impl FnMut(&str, &Element) -> bool,
+) -> Result<Library> {
     if bytes.len() > limits.max_bytes {
         return Err(error("GDS_BUDGET", 0, "max_bytes exceeded"));
     }
     let mut parser = Parser {
         reader: RecordReader::new(bytes, limits.max_records),
         limits,
-        retain: retain_elements,
+        retain,
         elements: 0,
         points: 0,
     };
@@ -832,7 +978,35 @@ pub fn parse_library(bytes: &[u8], limits: &GdsLimits, retain_elements: bool) ->
     Ok(library)
 }
 
-impl<'a> Parser<'a, '_> {
+/// Select elements from a bounded reader while keeping one stream record in memory.
+/// Source ranges in the returned structures are byte offsets in the original stream.
+pub fn parse_library_stream(
+    input: impl Read,
+    limits: &GdsLimits,
+    retain: impl FnMut(&str, &Element) -> bool,
+) -> Result<Library> {
+    let mut parser = Parser {
+        reader: StreamRecords {
+            input,
+            offset: 0,
+            records: 0,
+            max_bytes: limits.max_bytes,
+            max_records: limits.max_records,
+            header: [0; 4],
+            data: Vec::new(),
+            pending: false,
+        },
+        limits,
+        retain,
+        elements: 0,
+        points: 0,
+    };
+    let library = parser.library()?;
+    parser.reader.tail()?;
+    Ok(library)
+}
+
+impl<R: Records, F: FnMut(&str, &Element) -> bool> Parser<'_, R, F> {
     fn library(&mut self) -> Result<Library> {
         let header = self.reader.expect(rt::HEADER, "stream start")?;
         let version = header.i16_one()?;
@@ -913,10 +1087,13 @@ impl<'a> Parser<'a, '_> {
                     if structures.len() >= self.limits.max_structures {
                         return Err(r.fail("GDS_BUDGET", "max_structures exceeded"));
                     }
-                    let s = self.structure(r)?;
+                    let at = r.offset;
+                    let dates = r.i16_array()?;
+                    let s = self.structure(at, dates)?;
                     if !names.insert(s.name.clone()) {
-                        return Err(r.fail(
+                        return Err(error(
                             "GDS_DUPLICATE_STRUCTURE",
+                            at,
                             format!("structure {} is defined twice", s.name),
                         ));
                     }
@@ -938,8 +1115,7 @@ impl<'a> Parser<'a, '_> {
             structures,
         })
     }
-    fn structure(&mut self, start: RawRecord<'a>) -> Result<Structure> {
-        let dates = start.i16_array()?;
+    fn structure(&mut self, start: usize, dates: [i16; 12]) -> Result<Structure> {
         let name = self
             .reader
             .expect(rt::STRNAME, "structure")?
@@ -950,7 +1126,7 @@ impl<'a> Parser<'a, '_> {
         loop {
             let r = self.reader.next_record()?;
             if r.rtype == rt::ENDSTR {
-                structure.source = start.offset..r.end();
+                structure.source = start..r.end();
                 return Ok(structure);
             }
             let kind = ElementKind::from_record(r.rtype).ok_or_else(|| {
@@ -967,21 +1143,26 @@ impl<'a> Parser<'a, '_> {
             if self.elements > self.limits.max_elements {
                 return Err(r.fail("GDS_BUDGET", "max_elements exceeded"));
             }
-            let element = self.element(kind, r.offset)?;
+            let at = r.offset;
+            let element = self.element(kind, at)?;
             structure.element_count += 1;
             if let Some(child) = &element.sname
                 && !references.contains(child)
             {
                 if references.len() >= self.limits.max_references_per_structure {
-                    return Err(r.fail("GDS_BUDGET", "max_references_per_structure exceeded"));
+                    return Err(error(
+                        "GDS_BUDGET",
+                        at,
+                        "max_references_per_structure exceeded",
+                    ));
                 }
                 references.insert(child.clone());
                 structure.references.push(child.clone());
             }
-            if self.retain {
+            if (self.retain)(&structure.name, &element) {
                 self.points += element.xy.len();
                 if self.points > self.limits.max_retained_points {
-                    return Err(r.fail("GDS_BUDGET", "max_retained_points exceeded"));
+                    return Err(error("GDS_BUDGET", at, "max_retained_points exceeded"));
                 }
                 structure.elements.push(element);
             }
@@ -1021,16 +1202,13 @@ impl<'a> Parser<'a, '_> {
             ElementKind::Sref | ElementKind::Aref | ElementKind::Text
         ) && let Some(r) = reader.take(rt::STRANS)?
         {
+            let (flags, at) = (r.bits(), r.offset);
             let mag = reader.take(rt::MAG)?.map(|m| m.real_one()).transpose()?;
             if mag.is_some_and(|m| m.to_f64() <= 0.0) {
-                return Err(r.fail("GDS_SYNTAX", "MAG must be positive"));
+                return Err(error("GDS_SYNTAX", at, "MAG must be positive"));
             }
             let angle = reader.take(rt::ANGLE)?.map(|a| a.real_one()).transpose()?;
-            e.strans = Some(Strans {
-                flags: r.bits(),
-                mag,
-                angle,
-            });
+            e.strans = Some(Strans { flags, mag, angle });
         }
         if kind == ElementKind::Aref {
             let colrow: [i16; 2] = reader.expect(rt::COLROW, "AREF")?.i16_array()?;
@@ -1047,8 +1225,18 @@ impl<'a> Parser<'a, '_> {
         if n > limits.max_points_per_element {
             return Err(xy.fail("GDS_BUDGET", "max_points_per_element exceeded"));
         }
-        let values: Vec<i32> = xy.i32s().collect();
-        e.xy = values.as_chunks::<2>().0.to_vec();
+        e.xy = xy
+            .data
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|p| {
+                let [x, y] = p.as_chunks::<4>().0 else {
+                    unreachable!("coordinate word pair")
+                };
+                [i32::from_be_bytes(*x), i32::from_be_bytes(*y)]
+            })
+            .collect();
         let closed = e.xy.first() == e.xy.last();
         let points_ok = match kind {
             ElementKind::Boundary => n >= 4 && closed,
@@ -1206,6 +1394,27 @@ impl<W: Write> GdsWriter<W> {
             .write_all(bytes)
             .map_err(|e| error("GDS_IO", self.bytes as usize, e.to_string()))
     }
+    /// Stream a range of framed records without changing any source bytes.
+    pub fn raw_from(&mut self, input: &mut impl Read, mut bytes: usize) -> Result<()> {
+        let mut buffer = vec![0; 4];
+        while bytes != 0 {
+            let at = self.bytes as usize;
+            if bytes < 4 {
+                return Err(error("GDS_TRUNCATED", at, "raw range has a partial header"));
+            }
+            read_record_bytes(input, &mut buffer[..4], at)?;
+            let length = usize::from(u16::from_be_bytes([buffer[0], buffer[1]]));
+            if length < 4 || !length.is_multiple_of(2) || length > bytes {
+                return Err(error("GDS_SYNTAX", at, "raw range framing is invalid"));
+            }
+            buffer.resize(length, 0);
+            read_record_bytes(input, &mut buffer[4..], at)?;
+            self.raw(&buffer)?;
+            bytes -= length;
+        }
+        Ok(())
+    }
+
     pub fn record(&mut self, record: &Record) -> Result<()> {
         let (dtype, name) = spec(record.rtype)
             .ok_or_else(|| error("GDS_UNSUPPORTED", self.bytes as usize, "record type"))?;
@@ -2123,5 +2332,56 @@ mod tests {
                 assert_eq!(&r[r.len() - 4..], &[0, 4, rt::ENDSTR, NO_DATA]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[test]
+    fn streaming_selection_matches_slice_selection_and_preserves_record_ranges() {
+        let dates = [70, 1, 1, 0, 0, 0, 70, 1, 1, 0, 0, 0];
+        let units = [0.001, 1e-9].map(|u| Real8::from_f64(u).unwrap());
+        let mut gds = GdsWriter::new(Vec::new(), 1 << 20, 1000);
+        gds.begin_library(600, &dates, "gds", units).unwrap();
+        gds.begin_structure("cell", &dates).unwrap();
+        gds.rectangle(2, 0, [0, 0, 10, 10]).unwrap();
+        gds.rectangle(3, 0, [0, 0, 20, 20]).unwrap();
+        gds.end_structure().unwrap();
+        gds.end_library().unwrap();
+        let mut bytes = gds.into_inner().unwrap();
+        bytes.extend([0; 31]);
+        let limits = GdsLimits::default();
+        let select = |_: &str, e: &Element| e.layer == Some(3);
+        let sliced = parse_library_filtered(&bytes, &limits, select).unwrap();
+        let streamed =
+            parse_library_stream(io::BufReader::with_capacity(11, &*bytes), &limits, select)
+                .unwrap();
+        assert_eq!(streamed, sliced);
+        assert_eq!(streamed.structures[0].elements.len(), 1);
+        let cell = streamed.structures[0].source.clone();
+        let mut copy = GdsWriter::new(Vec::new(), 1 << 20, 1000);
+        copy.raw_from(&mut &bytes[cell.clone()], cell.len())
+            .unwrap();
+        assert_eq!(copy.into_inner().unwrap(), bytes[cell]);
+
+        let limit = GdsLimits {
+            max_bytes: bytes.len() - 1,
+            ..limits.clone()
+        };
+        assert_eq!(
+            parse_library_stream(&*bytes, &limit, select)
+                .unwrap_err()
+                .code,
+            "GDS_BUDGET"
+        );
+        *bytes.last_mut().unwrap() = 1;
+        assert_eq!(
+            parse_library_stream(&*bytes, &limits, select)
+                .unwrap_err()
+                .code,
+            "GDS_SYNTAX"
+        );
     }
 }

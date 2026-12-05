@@ -567,7 +567,10 @@ fn pin_density_sites_milli_inflates_pin_dense_cells_only_and_defaults_off() {
         let model = super::prepare_model(&p, &config, relative, pins, 2)
             .ok()
             .unwrap();
-        (model.bodies.clone(), model.project(0, [0.0, 0.0]).ok().unwrap())
+        (
+            model.bodies.clone(),
+            model.project(0, [0.0, 0.0]).ok().unwrap(),
+        )
     };
     let (plain, plain_edge) = bodies(&mode);
     let (inflated, inflated_edge) = bodies(&enabled);

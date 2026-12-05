@@ -80,7 +80,11 @@ impl rustrcx_core::PassiveInstanceSource for ObstaclesAdapter<'_> {
     }
 
     fn bounds(&self, instance: usize) -> rustrcx_core::Result<Option<rustrcx_core::Rect>> {
-        Ok(self.0.bounds(instance).map_err(to_rcx_err)?.map(to_rcx_rect))
+        Ok(self
+            .0
+            .bounds(instance)
+            .map_err(to_rcx_err)?
+            .map(to_rcx_rect))
     }
 
     fn has_layer(&self, layer: u32) -> bool {
@@ -88,9 +92,9 @@ impl rustrcx_core::PassiveInstanceSource for ObstaclesAdapter<'_> {
     }
 
     fn instance_layer_mask(&self, instance: usize) -> u64 {
-        self.0
-            .instance_layers(instance)
-            .fold(0u64, |mask, layer| mask | rustrcx_core::ir::layer_bit(layer))
+        self.0.instance_layers(instance).fold(0u64, |mask, layer| {
+            mask | rustrcx_core::ir::layer_bit(layer)
+        })
     }
 
     fn validate(&self, layer_count: usize, max_obstacles: usize) -> rustrcx_core::Result<()> {
@@ -107,7 +111,11 @@ impl rustrcx_core::PassiveInstanceSource for ObstaclesAdapter<'_> {
         layer: u32,
         query: rustrcx_core::Rect,
         probe: &mut dyn FnMut() -> rustrcx_core::Result<()>,
-        visitor: &mut dyn FnMut(usize, rustrcx_core::ir::Blockage, Option<u32>) -> rustrcx_core::Result<bool>,
+        visitor: &mut dyn FnMut(
+            usize,
+            rustrcx_core::ir::Blockage,
+            Option<u32>,
+        ) -> rustrcx_core::Result<bool>,
     ) -> rustrcx_core::Result<bool> {
         self.0
             .visit_near(

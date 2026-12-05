@@ -7198,8 +7198,10 @@ mod tests {
         scouts.first_pass_expansions = Some(1000);
         limits.scouts = Some(scouts);
         limits.validate().unwrap();
-        assert!(serde_json::to_string(&limits.scouts)
-            .unwrap()
-            .contains("first_pass_expansions"));
+        assert!(
+            serde_json::to_string(&limits.scouts)
+                .unwrap()
+                .contains("first_pass_expansions")
+        );
     }
 }

@@ -1,0 +1,222 @@
+{
+  "schema": "rustroad.metal-fill-rules.v1",
+  "dbu_per_micron": 1000,
+  "layers": [
+    {
+      "name": "Metal2",
+      "layer": 36,
+      "drawing_datatype": 0,
+      "dummy_datatype": 4,
+      "tile_width": 2000,
+      "tile_height": 2000,
+      "pitch_x": 3200,
+      "pitch_y": 3200,
+      "row_stagger": 500,
+      "same_layer_halo": 2000,
+      "adjacent_layers": [
+        {
+          "layer": [34, 0],
+          "halo": 1000
+        },
+        {
+          "layer": [42, 0],
+          "halo": 1000
+        }
+      ],
+      "exclusion_layers": [
+        [75, 0],
+        [96, 1],
+        [220, 0],
+        [152, 5],
+        [122, 5],
+        [173, 5]
+      ],
+      "exclusion_halo": 6000,
+      "respect_macro_keepout": true,
+      "min_density_pct": 30,
+      "max_density_pct": 70,
+      "phase_offsets": [
+        [0, 0],
+        [500, 0],
+        [1000, 0],
+        [1500, 0],
+        [0, 1000],
+        [500, 1000],
+        [1000, 1000],
+        [1500, 1000]
+      ]
+    },
+    {
+      "name": "Metal3",
+      "layer": 42,
+      "drawing_datatype": 0,
+      "dummy_datatype": 4,
+      "tile_width": 2000,
+      "tile_height": 2000,
+      "pitch_x": 3200,
+      "pitch_y": 3200,
+      "row_stagger": 500,
+      "same_layer_halo": 2000,
+      "adjacent_layers": [
+        {
+          "layer": [36, 0],
+          "halo": 1000
+        },
+        {
+          "layer": [46, 0],
+          "halo": 1000
+        }
+      ],
+      "exclusion_layers": [
+        [75, 0],
+        [96, 1],
+        [220, 0],
+        [152, 5],
+        [122, 5],
+        [173, 5]
+      ],
+      "exclusion_halo": 6000,
+      "respect_macro_keepout": true,
+      "min_density_pct": 30,
+      "max_density_pct": 70,
+      "phase_offsets": [
+        [0, 0],
+        [500, 0],
+        [1000, 0],
+        [1500, 0],
+        [0, 1000],
+        [500, 1000],
+        [1000, 1000],
+        [1500, 1000]
+      ]
+    },
+    {
+      "name": "Metal4",
+      "layer": 46,
+      "drawing_datatype": 0,
+      "dummy_datatype": 4,
+      "tile_width": 2000,
+      "tile_height": 2000,
+      "pitch_x": 3200,
+      "pitch_y": 3200,
+      "row_stagger": 500,
+      "same_layer_halo": 2000,
+      "adjacent_layers": [
+        {
+          "layer": [42, 0],
+          "halo": 1000
+        },
+        {
+          "layer": [81, 0],
+          "halo": 1000
+        }
+      ],
+      "exclusion_layers": [
+        [75, 0],
+        [96, 1],
+        [220, 0],
+        [152, 5],
+        [122, 5],
+        [173, 5]
+      ],
+      "exclusion_halo": 6000,
+      "respect_macro_keepout": true,
+      "min_density_pct": 30,
+      "max_density_pct": 70,
+      "phase_offsets": [
+        [0, 0],
+        [500, 0],
+        [1000, 0],
+        [1500, 0],
+        [0, 1000],
+        [500, 1000],
+        [1000, 1000],
+        [1500, 1000]
+      ]
+    },
+    {
+      "name": "Metal5",
+      "layer": 81,
+      "drawing_datatype": 0,
+      "dummy_datatype": 4,
+      "tile_width": 2000,
+      "tile_height": 2000,
+      "pitch_x": 3200,
+      "pitch_y": 3200,
+      "row_stagger": 500,
+      "same_layer_halo": 2000,
+      "adjacent_layers": [
+        {
+          "layer": [46, 0],
+          "halo": 1000
+        },
+        {
+          "layer": [53, 0],
+          "halo": 1000
+        }
+      ],
+      "exclusion_layers": [
+        [75, 0],
+        [96, 1],
+        [220, 0],
+        [152, 5],
+        [122, 5],
+        [173, 5]
+      ],
+      "exclusion_halo": 6000,
+      "respect_macro_keepout": false,
+      "min_density_pct": 30,
+      "max_density_pct": 70,
+      "phase_offsets": [
+        [0, 0],
+        [500, 0],
+        [1000, 0],
+        [1500, 0],
+        [0, 1000],
+        [500, 1000],
+        [1000, 1000],
+        [1500, 1000]
+      ]
+    },
+    {
+      "name": "MetalTop",
+      "layer": 53,
+      "drawing_datatype": 0,
+      "dummy_datatype": 4,
+      "tile_width": 2000,
+      "tile_height": 2000,
+      "pitch_x": 3200,
+      "pitch_y": 3200,
+      "row_stagger": 500,
+      "same_layer_halo": 2000,
+      "adjacent_layers": [
+        {
+          "layer": [81, 0],
+          "halo": 1000
+        }
+      ],
+      "exclusion_layers": [
+        [75, 0],
+        [96, 1],
+        [220, 0],
+        [152, 5],
+        [122, 5],
+        [173, 5]
+      ],
+      "exclusion_halo": 6000,
+      "respect_macro_keepout": true,
+      "min_density_pct": 30,
+      "max_density_pct": 70,
+      "phase_offsets": [
+        [0, 0],
+        [500, 0],
+        [1000, 0],
+        [1500, 0],
+        [0, 1000],
+        [500, 1000],
+        [1000, 1000],
+        [1500, 1000]
+      ]
+    }
+  ]
+}
