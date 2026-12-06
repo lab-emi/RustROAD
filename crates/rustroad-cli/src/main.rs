@@ -90,12 +90,12 @@ struct Cli {
     /// Workspace directory (immutable revisioned physical-design store).
     #[arg(short = 'w', long, global = true)]
     workspace: Option<PathBuf>,
-    /// Compute accelerator backend (`cpu`, `gpu`, `auto`, `metal`, `cuda`).
+    /// Compute accelerator backend (`auto` default, `cpu`, `gpu`, `metal`, `cuda`).
     #[arg(
         long,
         global = true,
         value_enum,
-        default_value_t = DeviceArg::Cpu,
+        default_value_t = DeviceArg::Auto,
         ignore_case = true,
         env = rusteda_compute::device::DEVICE_ENV_VAR
     )]

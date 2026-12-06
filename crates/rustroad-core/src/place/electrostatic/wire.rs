@@ -243,7 +243,7 @@ pub(super) fn evaluate(
         }
         plan.cell_x[plan.fixed_slot as usize] = 0.0;
         plan.cell_y[plan.fixed_slot as usize] = 0.0;
-        let (energy, gx, gy) = rusteda_compute::linalg::wa_wirelength_eval(
+        if let Ok((energy, gx, gy)) = rusteda_compute::linalg::wa_wirelength_eval(
             &plan.net_ptr,
             &plan.pin_cell,
             &plan.pin_ox,
@@ -253,24 +253,29 @@ pub(super) fn evaluate(
             &plan.net_w,
             gamma,
             true,
-        )
-        .map_err(|_| Failure::Numerical("gpu_wa_eval_failed"))?;
-        for (idx, &cell) in plan.pin_cell.iter().enumerate() {
-            if cell != plan.fixed_slot {
-                let c = cell as usize;
-                let dx = gx[idx];
-                let dy = gy[idx];
-                if !dx.is_finite() || !dy.is_finite() {
-                    return Err(Failure::Numerical("nonfinite_wa_gradient"));
+        ) {
+            let mut finite = energy.is_finite() && energy >= -1e-6;
+            if finite {
+                for (idx, &cell) in plan.pin_cell.iter().enumerate() {
+                    if cell != plan.fixed_slot {
+                        let c = cell as usize;
+                        let dx = gx[idx];
+                        let dy = gy[idx];
+                        if !dx.is_finite() || !dy.is_finite() {
+                            finite = false;
+                            break;
+                        }
+                        gradient[c][0] += dx;
+                        gradient[c][1] += dy;
+                    }
                 }
-                gradient[c][0] += dx;
-                gradient[c][1] += dy;
             }
+            if finite {
+                return Ok(energy.max(0.0));
+            }
+            // GPU returned non-finite output; clear partial accumulation and fall back to exact CPU WA.
+            gradient.fill([0.0; 2]);
         }
-        if !energy.is_finite() || energy < -1e-6 {
-            return Err(Failure::Numerical("nonfinite_wire_objective"));
-        }
-        return Ok(energy.max(0.0));
     }
     // Independent contiguous net ranges evaluate in parallel; energies and
     // gradients are then gathered serially in stored net and pin order, so
