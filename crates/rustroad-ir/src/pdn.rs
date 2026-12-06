@@ -527,6 +527,46 @@ fn read_power_report(path: &Path, limits: &IrLimits) -> Result<ParsedPower> {
                 total_w: total,
             });
         }
+        // Case 1b: Multi-corner RustSTA `rusteda.v1` report (`corners: [{corner, total_power_w, instances}]`).
+        if let Some(corners) = obj.get("corners").and_then(|v| v.as_array()) {
+            let selected = corners
+                .iter()
+                .find(|c| c.get("corner").and_then(|v| v.as_str()) == Some("tt"))
+                .or_else(|| corners.first());
+            if let Some(corner_obj) = selected.and_then(|c| c.as_object()) {
+                let corner_total = corner_obj
+                    .get("total_power_w")
+                    .and_then(|v| v.as_f64())
+                    .filter(|w| w.is_finite() && *w >= 0.0);
+                if let Some(arr) = corner_obj.get("instances").and_then(|v| v.as_array()) {
+                    let mut map = BTreeMap::new();
+                    for item in arr {
+                        if let (Some(name), Some(w)) = (
+                            item.get("name")
+                                .or_else(|| item.get("instance"))
+                                .and_then(|v| v.as_str()),
+                            item.get("total_w")
+                                .or_else(|| item.get("power_w"))
+                                .and_then(|v| v.as_f64()),
+                        ) && w.is_finite()
+                        {
+                            map.insert(name.to_string(), w.max(0.0));
+                        }
+                    }
+                    if !map.is_empty() || corner_total.is_some() {
+                        return Ok(ParsedPower {
+                            table: (!map.is_empty()).then_some(map),
+                            total_w: corner_total,
+                        });
+                    }
+                } else if corner_total.is_some() {
+                    return Ok(ParsedPower {
+                        table: None,
+                        total_w: corner_total,
+                    });
+                }
+            }
+        }
         // Case 2: Flat map `{ "u0": 0.001, ... }`.
         let mut flat = BTreeMap::new();
         let mut all_nums = !obj.is_empty();
