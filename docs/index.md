@@ -24,7 +24,9 @@ Clean-room physical implementation in pure Rust with exact `i64` database units:
 | **Non-Ibex cores** (`picorv32`, `aes`, `sha256` IHP) | **114–292 s** | `616–1,931 s` | **5.4–8.4× faster**, 3.6–4.8× less RAM |
 | **Auto `macro-place`** (`2` / `8` / `16` macros) | **17 / 64 / 320 ms** | Hand-placed ref. | **−2.0% to −25.5% HPWL**, **+18–20% Fmax** |
 | **In-memory `resize` + `pdn` + `ir-drop`** | **3.04×–3.15×** incr. | Cold reload / oracles | **0 DRVs**, `5/5` PDN & `10/10` IR mutants |
+| **Metal GPU `ir-drop` PCG** (`250k` nodes, M6) | **92.7 ms** (Metal) | `372.6` (2T) / `305.9 ms` (12T) | **4.02× vs 2T · 3.30× vs 12T**, `1.11e-16 V` diff |
 | **106k flat / 526k hier. scale** (IHP SG13G2) | **3.24 s / 1.16 s place** | `≤ 8 GiB` gate | **540.5 / 356.4 MiB RSS**, bit-exact `1/2/4T` |
+| **Unified CLI & self-documenting schemas** | `rustroad schema <kind>` | `--device auto`, `--threads 0` | **Copy-pasteable JSON templates & guaranteed CPU fallback** |
 
 ## Technical Guides
 

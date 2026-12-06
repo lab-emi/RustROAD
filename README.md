@@ -23,9 +23,10 @@ In legacy open-source RTL-to-GDS flows (**OpenROAD** + **LibreLane**), physical 
 
 - **7.8× Faster Routing & 159× Faster Streamout**: Cuts Ibex SG13G2 global+detailed routing from **2,083.4 s → 266.7 s** (`−7.7%` wirelength, `−1.3%` vias) and GDS/DEF/netlist export from **266.3 s → 1.67 s**, powering **3.55×–8.39× faster** paired end-to-end RTL-to-GDS runs across four open-source cores.
 - **Auto Macro Placement (`rustroad macro-place`)**: Multi-level flat-CSR dataflow clustering + deterministic `SplitMix64` mixed-size SA + peripheral/IO affinity + exact-DBU legalization, automatic `cut-rows`, and halos — beating hand-placed references by **−2.0% to −25.5% HPWL** and **+18.0% to +19.9% Fmax** across 2/8/16-macro benchmarks with `0/103` live `RustDRC`.
-- **Multi-VDD Hierarchical PDN (`rustroad pdn`) & IR-Drop/EM Solver (`rustroad ir-drop`)**: Declarative `rustroad.pdn.v1` single-VDD & dual-VDD (`VDD_CORE`/`VDD_AON` + `LVLSHIFT`/`ISO`) grid generation with built-in static/transient IR-drop and electromigration solving consuming multi-corner `RustSTA` VCD power reports (`5/5` live CLI mutants + `10/10` PDN/EM fault mutants caught, `rustlayout.overlay.v1` heatmap export).
+- **Multi-VDD Hierarchical PDN (`rustroad pdn`) & Metal GPU IR-Drop/EM Solver (`rustroad ir-drop`)**: Declarative `rustroad.pdn.v1` single-VDD & dual-VDD (`VDD_CORE`/`VDD_AON` + `LVLSHIFT`/`ISO`) grid generation with built-in static/transient IR-drop and electromigration solving consuming multi-corner `RustSTA` VCD power reports (`5/5` live CLI mutants + `10/10` PDN/EM fault mutants caught, `rustlayout.overlay.v1` heatmap export). On Apple M6, mixed-precision Metal CSR-PCG with exact `f64` defect correction & ill-conditioned fallback solves a **250k-node PDN in `92.7 ms`** (**4.02×** vs 2T / **3.30×** vs 12T CPU) to **`1.11e-16 V`** (1 ULP) agreement with CPU `f64`.
 - **In-Memory Physical Resizer (`rustroad resize`)**: Couples directly to `RustSTA`'s zero-clone `Arc<TimingLib>` engine (`3.04×–3.15×` incremental speedup, `< 30 µs` local legalization) to close SS setup, hold, and max-cap/slew/fanout DRVs across all three PDKs (ABC `&cec` proven).
 - **106k–526k Cell Scale Under 0.55 GiB RAM**: Places **106,161 stdcells + 16 foundry SRAMs (`333,250` placed cells w/ fillers)** in **3.24 s @ 4T** (`540.5 MiB` max peak RSS, bit-exact `1/2/4T`) and assembles **526,080 equivalent cells** (`20×` hardened `25k`-cell `export-lef` blocks + `25.6k` top glue) in **`356.4 MiB` peak RSS** (`15×` under the 8 GiB gate).
+- **Unified Suite CLI, Self-Documenting Schemas & `--device auto`**: Exposes global `--device <auto|cpu|gpu|metal|cuda>` (default `auto`, honoring `$RUSTEDA_DEVICE`, with guaranteed CPU fallback when Metal/CUDA is absent), `--threads 0` (all logical CPUs), `--format <text|json>`, case-insensitive `--pdk` aliases, built-in `rustroad schema <floorplan|physical-config|routing-config|pdn-spec> [--json]` templates, and actionable `NO_ROUTE` diagnostics naming exact blocking instances/pins/nets.
 - **Native Signoff Helpers**: Built-in `close-antenna` (SKY130A `2 → 0` Magic-verified, `0` DRC), `export-lef`, `metal-fill`, `check-latchup`, `check-density`, `check-macro-antenna`, and parallel 2.5D RC extraction (`RustRCX`).
 
 ---
@@ -43,6 +44,7 @@ Full receipts live in [Ibex Three-PDK](https://lab-emi.github.io/RustEDA/benchma
 | **Detailed + global routing** (Ibex SG13G2 in-flow) | **266.7 s** | `2,083.4 s` | **7.8× faster**, −7.7% WL, −1.3% vias |
 | **Auto `macro-place`** (`2` / `8` / `16` macros) | **17 / 64 / 320 ms** | Hand-placed reference | **−2.0% to −25.5% HPWL**, **+18–20% Fmax** |
 | **In-memory `resize`** (3 PDKs, SS setup+hold+DRV) | **3.04×–3.15×** incr. | Cold reload / baseline | **0 DRVs, 0 overlaps, ABC `&cec` proven** |
+| **Metal GPU `ir-drop` PCG** (250k-node PDN, M6) | **92.7 ms** (Metal) | `372.6 ms` (2T) / `305.9 ms` (12T) | **4.02× vs 2T · 3.30× vs 12T**, `1.11e-16 V` diff |
 | **106k stdcells + 16 SRAMs** (`333k` w/ fillers) | **3.24 s place (4T)** | `≤ 8 GiB` scale gate | **540.5 MiB RSS**, bit-exact `1/2/4T` |
 | **526k eq. cells hierarchical** (`20× 25k` `export-lef`) | **1.16 s top place** | `≤ 8 GiB` scale gate | **356.4 MiB RSS**, `42,466` PDN vias |
 
@@ -54,23 +56,27 @@ Full receipts live in [Ibex Three-PDK](https://lab-emi.github.io/RustEDA/benchma
 # Build release binary (or via superproject: ./dev build RustROAD --release --timeout 600)
 cargo build --release --workspace
 
-# Inspect subcommands (macro-place, pdn, place, clock-tree, resize, route, close-antenna, ir-drop, extract, export-gds, export-lef, metal-fill, ...)
+# Inspect subcommands and emit ready-to-use JSON config templates
 target/release/rustroad --help
+target/release/rustroad schema floorplan --json > floorplan.json
+target/release/rustroad schema physical-config --json > physical.json
+target/release/rustroad schema routing-config --json > routing.json
+target/release/rustroad schema pdn-spec --json > pdn.json
 
-# Auto-place hard macros & generate multi-VDD PDN with IR-drop validation
+# Auto-place hard macros & generate multi-VDD PDN with IR-drop validation (--device auto default)
 target/release/rustroad macro-place --tech-lef tech.lef --cell-lef cells.lef \
-  --macro-lef sram.lef --netlist mapped.v --floorplan fp.json \
-  --physical-config phys.json --out-floorplan fp_auto.json --out-physical-config phys_auto.json
+  --macro-lef sram.lef --netlist mapped.v --floorplan floorplan.json \
+  --physical-config physical.json --out-floorplan fp_auto.json --out-physical-config phys_auto.json
 target/release/rustroad pdn --spec pdn.json --tech-lef tech.lef --cell-lef cells.lef \
   --floorplan fp_auto.json --def routed.def --power-report power.json \
-  --out-pdn pdn.json --out-def pdn.def --out-report pdn_report.json
+  --out-pdn pdn_out.json --out-def pdn.def --out-report pdn_report.json
 
 # In-memory setup/hold/DRV resizing + routing + antenna closure
-target/release/rustroad resize --workspace ./ws --base-rev rev3 --phase post-cts \
+target/release/rustroad --device auto resize --workspace ./ws --base-rev rev3 --phase post-cts \
   --sdc design.sdc --rc-profile rc-nom.json --lib tt=cells_tt.lib --lib ss=cells_ss.lib \
-  --repair-drv --repair-setup --repair-hold --json
+  --repair-drv --repair-setup --repair-hold --format json
 target/release/rustroad route --workspace ./ws --base-rev rev4 --config routing.json
-target/release/rustroad close-antenna --workspace ./ws --base-rev rev5 --pdk sky130 --routing-config routing.json --json
+target/release/rustroad close-antenna --workspace ./ws --base-rev rev5 --pdk sky130 --routing-config routing.json --format json
 ```
 
 See [RTL-to-GDS Guide](docs/rtl2gds.md), [Architecture](docs/architecture.md), [Routing Convergence](docs/routing-convergence.md), and [Extraction](docs/extraction.md).
