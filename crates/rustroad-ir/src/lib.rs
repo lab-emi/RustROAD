@@ -12,6 +12,7 @@ pub mod em;
 pub mod loads;
 pub mod mesh;
 pub mod overlay;
+pub mod pdn;
 pub mod solver;
 pub mod tech;
 

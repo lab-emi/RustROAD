@@ -1,6 +1,7 @@
 //! Framed physical side tables; large vectors never pass through a whole-file JSON buffer.
 //!
-//! Records are individually bounded to 1 MiB. Counts are checked before vector
+//! Records are individually bounded to 32 MiB (accommodating large hardened
+//! hierarchical LEF block abstracts). Counts are checked before vector
 //! growth, fixed pin records use 16 bytes, and the entire immutable file is bound
 //! to its byte count and SHA-256 before decoding through a read-only mapping.
 use crate::{Error, Metadata, Result};
@@ -17,7 +18,7 @@ const FILE: &str = "model.rbin";
 const MAGIC: &[u8; 8] = b"RROADB02";
 const LEGACY_MAGIC: &[u8; 8] = b"RROADB01";
 const MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-const MAX_RECORD_BYTES: usize = 1024 * 1024;
+const MAX_RECORD_BYTES: usize = 32 * 1024 * 1024;
 /// Absolute physical-instance ceiling, including fillers, taps and clock cells.
 pub(crate) const MAX_CELLS: usize = rustroad_core::MAX_PHYSICAL_INSTANCES;
 

@@ -23,6 +23,7 @@ pub mod latchup_density;
 mod layout_input;
 mod layout_output;
 pub mod lef_export;
+pub mod macro_place;
 pub mod macro_supply;
 pub mod metal_fill;
 pub mod netlist_export;

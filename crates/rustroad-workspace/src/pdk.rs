@@ -88,21 +88,27 @@ pub struct PhysicalBundle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement_seed: Option<crate::physical::PlacementSeed>,
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Floorplan {
-    pub(crate) name: String,
-    pub(crate) units_per_micron: u32,
-    pub(crate) die_area: Rect,
-    pub(crate) core_area: Rect,
-    pub(crate) site: Site,
-    pub(crate) rows: Vec<Row>,
+pub struct Floorplan {
+    pub name: String,
+    pub units_per_micron: u32,
+    pub die_area: Rect,
+    pub core_area: Rect,
+    pub site: Site,
+    pub rows: Vec<Row>,
     /// Fixed hard macros in DBU; independent of power-grid configuration.
     #[serde(default)]
-    pub(crate) macro_placements: BTreeMap<String, rustroad_core::fixed::FixedPlacement>,
+    pub macro_placements: BTreeMap<String, rustroad_core::fixed::FixedPlacement>,
     /// Per-master Verilog ranges, bound to the original macro interface by the caller.
     #[serde(default)]
-    pub(crate) pin_buses: BTreeMap<String, BTreeMap<String, [i64; 2]>>,
+    pub pin_buses: BTreeMap<String, BTreeMap<String, [i64; 2]>>,
+    /// Automatic cut-row segments around fixed macro halos (`macro-place`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut_rows: Vec<Row>,
+    /// Macro-ring halo and routing-blockage metadata (`macro-place`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub macro_ring_halos: Vec<rustroad_core::macro_place::MacroHaloMetadata>,
 }
 pub(crate) type FloorplanSpec = Floorplan;
 /// `select_technology` for the file-only floorplan command.

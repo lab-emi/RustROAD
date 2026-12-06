@@ -541,11 +541,12 @@ impl Spread<'_> {
     fn capacity(&self, r0: usize, r1: usize, x0: i64, x1: i64) -> i64 {
         let mut c = 0i64;
         for (_, ivs) in &self.rows[r0..r1] {
-            for &(a, b) in ivs {
-                let (a, b) = (a.max(x0), b.min(x1));
-                if b > a {
-                    c += b - a;
+            let start = ivs.partition_point(|&(_, b)| b <= x0);
+            for &(a, b) in &ivs[start..] {
+                if a >= x1 {
+                    break;
                 }
+                c += b.min(x1) - a.max(x0);
             }
         }
         c
@@ -650,11 +651,12 @@ impl Spread<'_> {
         x1: i64,
     ) -> Result<()> {
         cells.sort_by(|a, b| pos[*a][0].total_cmp(&pos[*b][0]).then(a.cmp(b)));
-        let ivs: Vec<(i64, i64)> = self.rows[r]
-            .1
+        let row_ivs = &self.rows[r].1;
+        let start = row_ivs.partition_point(|&(_, b)| b <= x0);
+        let ivs: Vec<(i64, i64)> = row_ivs[start..]
             .iter()
+            .take_while(|&&(a, _)| a < x1)
             .map(|&(a, b)| (a.max(x0), b.min(x1)))
-            .filter(|(a, b)| b > a)
             .collect();
         let cap: i64 = ivs.iter().map(|(a, b)| b - a).sum();
         let need: i64 = cells.iter().map(|c| self.width(*c)).sum();

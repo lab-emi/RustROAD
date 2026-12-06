@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 mod ir_drop;
 mod layout_commands;
+mod pdn;
 mod resize;
 mod steps;
 
@@ -70,6 +71,8 @@ impl EcoBudgetArgs {
 enum Command {
     /// Extract a supply grid and analyze static IR drop, transient drop, and EM.
     IrDrop(ir_drop::Args),
+    /// Generate and validate a declarative multi-VDD / hierarchical PDN (`rustroad.pdn.v1`).
+    Pdn(pdn::Args),
     /// Repair physical timing in memory and publish a legalized revision.
     Resize(resize::Args),
     /// Import the strict JSON physical-design subset into a new workspace.
@@ -577,6 +580,37 @@ enum Command {
         #[arg(long)]
         max_planner_work: Option<usize>,
     },
+    /// Hierarchical dataflow-aware auto macro placement (files only).
+    MacroPlace {
+        #[arg(long)]
+        tech_lef: PathBuf,
+        #[arg(long)]
+        cell_lef: PathBuf,
+        #[arg(long = "macro-lef")]
+        macro_lefs: Vec<PathBuf>,
+        #[arg(long)]
+        netlist: PathBuf,
+        #[arg(long)]
+        floorplan: PathBuf,
+        #[arg(long)]
+        physical_config: Option<PathBuf>,
+        #[arg(long, default_value_t = 10.0)]
+        halo_um: f64,
+        #[arg(long, default_value_t = 20.0)]
+        channel_um: f64,
+        #[arg(long, default_value_t = 0.35)]
+        peripheral_weight: f64,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, default_value_t = 256)]
+        max_clusters: usize,
+        #[arg(long)]
+        out_floorplan: PathBuf,
+        #[arg(long)]
+        out_physical_config: Option<PathBuf>,
+        #[arg(long)]
+        out_report: Option<PathBuf>,
+    },
     /// Derive die/core/rows and a connectivity-aware I/O plan from cell area,
     /// utilization and aspect (files only; writes a floorplan and a physical
     /// configuration for import-pdk).
@@ -692,6 +726,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
             return args.run(cli.workspace.as_deref(), &limits);
         }
+        Command::Pdn(args) => return args.run(),
         Command::Step(step) => return steps::run(step),
         Command::Layout(command) => {
             let limits = Limits {
@@ -788,6 +823,52 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     max_group_sinks: *max_group_sinks,
                 },
                 &budget.limits(&parser_limits),
+            )?);
+        }
+        Command::MacroPlace {
+            tech_lef,
+            cell_lef,
+            macro_lefs,
+            netlist,
+            floorplan,
+            physical_config,
+            halo_um,
+            channel_um,
+            peripheral_weight,
+            seed,
+            max_clusters,
+            out_floorplan,
+            out_physical_config,
+            out_report,
+        } => {
+            let mp_limits = rustroad_workspace::macro_place::MacroPlaceWorkspaceLimits {
+                verilog: parser_limits.clone(),
+                connectivity: connectivity_limits.clone(),
+                macro_place: rustroad_core::macro_place::MacroPlaceLimits {
+                    max_cells: cli.max_cells.max(1_000_000),
+                    max_nets: cli.max_nets.max(2_000_000),
+                    max_pins: cli.max_pins.max(8_000_000),
+                    ..Default::default()
+                },
+            };
+            return emit(&rustroad_workspace::macro_place::macro_place(
+                &rustroad_workspace::macro_place::MacroPlaceRequest {
+                    tech_lef: tech_lef.clone(),
+                    cell_lef: cell_lef.clone(),
+                    macro_lefs: macro_lefs.clone(),
+                    netlist: netlist.clone(),
+                    floorplan: floorplan.clone(),
+                    physical_config: physical_config.clone(),
+                    halo_um: *halo_um,
+                    channel_um: *channel_um,
+                    peripheral_weight: *peripheral_weight,
+                    seed: *seed,
+                    max_clusters: *max_clusters,
+                    out_floorplan: out_floorplan.clone(),
+                    out_physical_config: out_physical_config.clone(),
+                    out_report: out_report.clone(),
+                },
+                &mp_limits,
             )?);
         }
         Command::Floorplan {
@@ -1418,6 +1499,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         | Command::ApplyEco { .. }
         | Command::AntennaEco { .. }
         | Command::Floorplan { .. }
+        | Command::MacroPlace { .. }
+        | Command::Pdn(_)
         | Command::IrDrop(_)
         | Command::Step(_)
         | Command::Layout(_) => {

@@ -11,8 +11,10 @@ mod hole_sweep;
 mod instance_obstacles;
 pub mod io;
 pub mod jumper;
+pub mod macro_place;
 pub mod memory;
 mod own_pins;
+pub mod pdn;
 pub mod place;
 pub mod power;
 pub mod route_batches;
@@ -109,7 +111,7 @@ impl Default for Limits {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rect {
     pub lx: i64,
@@ -125,7 +127,7 @@ impl Rect {
         self.lx <= other.lx && self.ly <= other.ly && self.ux >= other.ux && self.uy >= other.uy
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Site {
     #[serde(default = "default_site_name")]
@@ -136,7 +138,7 @@ pub struct Site {
 fn default_site_name() -> String {
     "rustroad_site".into()
 }
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Row {
     pub x_start: i64,
