@@ -69,11 +69,75 @@ struct Chunk {
     scratch: Vec<f64>,
     failure: Option<(usize, Failure)>,
 }
+struct GpuWaPlan {
+    net_ptr: Vec<u32>,
+    pin_cell: Vec<u32>,
+    pin_ox: Vec<f64>,
+    pin_oy: Vec<f64>,
+    net_w: Vec<f64>,
+    cell_x: Vec<f64>,
+    cell_y: Vec<f64>,
+    fixed_slot: u32,
+}
+
+impl GpuWaPlan {
+    fn build(model: &Model<'_>) -> Result<Self, Failure> {
+        let fixed_slot =
+            u32::try_from(model.real).map_err(|_| Failure::Numerical("gpu_wa_cell_range"))?;
+        let scale = model.domain.scale as f64;
+        let mut net_ptr = Vec::with_capacity(model.problem.nets.len() + 1);
+        let mut pin_cell = Vec::with_capacity(model.modeled_pins);
+        let mut pin_ox = Vec::with_capacity(model.modeled_pins);
+        let mut pin_oy = Vec::with_capacity(model.modeled_pins);
+        let mut net_w = Vec::with_capacity(model.problem.nets.len());
+        net_ptr.push(0u32);
+        for (k, net) in model.problem.nets.iter().enumerate() {
+            if net.len() < 2 || net.len() > model.max_net_pins {
+                continue;
+            }
+            for pin in net {
+                match *pin {
+                    super::super::PinRef::Cell(c) => {
+                        if (c as usize) >= model.real {
+                            return Err(Failure::Numerical("pin_index"));
+                        }
+                        pin_cell.push(c);
+                        pin_ox.push(0.0);
+                        pin_oy.push(0.0);
+                    }
+                    super::super::PinRef::Fixed(p) => {
+                        let rel = model.domain.relative(p)?;
+                        pin_cell.push(fixed_slot);
+                        pin_ox.push(rel[0] as f64 / scale);
+                        pin_oy.push(rel[1] as f64 / scale);
+                    }
+                }
+            }
+            let end = u32::try_from(pin_cell.len())
+                .map_err(|_| Failure::Numerical("gpu_wa_pin_range"))?;
+            net_ptr.push(end);
+            net_w.push(f64::from(model.problem.weight(k)) / 1000.0);
+        }
+        let n_slots = model.real.saturating_add(1);
+        Ok(Self {
+            net_ptr,
+            pin_cell,
+            pin_ox,
+            pin_oy,
+            net_w,
+            cell_x: vec![0.0; n_slots],
+            cell_y: vec![0.0; n_slots],
+            fixed_slot,
+        })
+    }
+}
+
 /// Per-job wire buffers, sized once in the calling thread: numerical workers
 /// never allocate, so no allocator state is created on pool threads.
 #[derive(Default)]
 pub(super) struct Scratch {
     chunks: Vec<Chunk>,
+    gpu: Option<GpuWaPlan>,
 }
 impl Scratch {
     fn prepare(&mut self, model: &Model<'_>, workers: usize) {
@@ -159,6 +223,55 @@ pub(super) fn evaluate(
 ) -> Result<f64, Failure> {
     gradient.fill([0.0; 2]);
     meter.pins(model.modeled_pins as u64)?;
+    if model.use_gpu_wa {
+        if !gamma.is_finite() || gamma <= 0.0 {
+            return Err(Failure::Numerical("invalid_wa_input"));
+        }
+        if scratch.gpu.is_none() {
+            scratch.gpu = Some(GpuWaPlan::build(model)?);
+        }
+        let plan = scratch.gpu.as_mut().expect("gpu WA plan initialized above");
+        if plan.net_w.is_empty() {
+            return Ok(0.0);
+        }
+        for (i, pos) in positions[..model.real].iter().enumerate() {
+            if !pos[0].is_finite() || !pos[1].is_finite() {
+                return Err(Failure::Numerical("invalid_wa_input"));
+            }
+            plan.cell_x[i] = pos[0];
+            plan.cell_y[i] = pos[1];
+        }
+        plan.cell_x[plan.fixed_slot as usize] = 0.0;
+        plan.cell_y[plan.fixed_slot as usize] = 0.0;
+        let (energy, gx, gy) = rusteda_compute::linalg::wa_wirelength_eval(
+            &plan.net_ptr,
+            &plan.pin_cell,
+            &plan.pin_ox,
+            &plan.pin_oy,
+            &plan.cell_x,
+            &plan.cell_y,
+            &plan.net_w,
+            gamma,
+            true,
+        )
+        .map_err(|_| Failure::Numerical("gpu_wa_eval_failed"))?;
+        for (idx, &cell) in plan.pin_cell.iter().enumerate() {
+            if cell != plan.fixed_slot {
+                let c = cell as usize;
+                let dx = gx[idx];
+                let dy = gy[idx];
+                if !dx.is_finite() || !dy.is_finite() {
+                    return Err(Failure::Numerical("nonfinite_wa_gradient"));
+                }
+                gradient[c][0] += dx;
+                gradient[c][1] += dy;
+            }
+        }
+        if !energy.is_finite() || energy < -1e-6 {
+            return Err(Failure::Numerical("nonfinite_wire_objective"));
+        }
+        return Ok(energy.max(0.0));
+    }
     // Independent contiguous net ranges evaluate in parallel; energies and
     // gradients are then gathered serially in stored net and pin order, so
     // every sum has the same operands in the same order for any worker count.

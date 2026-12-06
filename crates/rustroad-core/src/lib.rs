@@ -79,7 +79,9 @@ pub enum Error {
     #[error("INVALID_DESIGN: {0}")]
     Invalid(String),
     /// A pin cannot escape the current fixed geometry; includes consumed search work.
-    #[error("INVALID_DESIGN: NO_ROUTE: pin {pin} net {net} has no legal access")]
+    #[error(
+        "INVALID_DESIGN: NO_ROUTE: pin {pin} net {net} has no legal access (hint: check pin clearance, increase floorplan utilization margin, expand routing layers, or adjust --config search limits)"
+    )]
     PinAccess {
         pin: u32,
         net: u32,

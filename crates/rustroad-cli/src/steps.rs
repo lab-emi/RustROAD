@@ -1,6 +1,7 @@
 //! File-only flow steps (`rustroad_flow::steps`): no RustROAD workspace is
 //! opened by this process; a step that needs engine work runs the pinned
 //! executables named in its inputs.
+use crate::pdk::PdkChoice;
 use clap::Subcommand;
 use rustroad_flow::steps;
 use rustroad_pyjson::{Dict, Layout, Value, dumps};
@@ -85,9 +86,9 @@ pub enum StepCommand {
     },
     /// Build a `rustroad.rc-profile.v1` extraction profile from PDK data files.
     RcProfile {
-        /// The table entry: which PDK's files, layers and Magic names.
-        #[arg(long, value_parser = steps::rc_profile::PDKS, default_value = "ihp")]
-        pdk: String,
+        /// Target PDK (`ihp-sg13g2`, `sky130A`, `gf180mcuD`, or aliases `ihp`, `sg13g2`, `sky130`, `gf180`).
+        #[arg(long, default_value_t = PdkChoice::IhpSg13g2)]
+        pdk: PdkChoice,
         #[arg(long, value_parser = ["min", "nom", "max"])]
         corner: String,
         /// Directory that holds the PDK tree of the entry (`ihp-sg13g2/`,
@@ -206,12 +207,13 @@ pub fn run(command: StepCommand) -> Result<(), Box<dyn std::error::Error>> {
             magic_extract,
             out,
         } => {
+            let pdk_key = pdk.rc_profile_key();
             let rules = rules.as_deref().map(text).transpose()?;
             let technology_lef = technology_lef.as_deref().map(text).transpose()?;
             let magic = magic.as_deref().map(text).transpose()?;
             let magic_extract = magic_extract.as_deref().map(text).transpose()?;
             let profile = steps::rc_profile::build(&steps::rc_profile::Request {
-                pdk: &pdk,
+                pdk: pdk_key,
                 corner: &corner,
                 pdk_root: text(&pdk_root)?,
                 model: steps::rc_profile::ResistanceModel::parse(&resistance_model)?,
@@ -224,7 +226,7 @@ pub fn run(command: StepCommand) -> Result<(), Box<dyn std::error::Error>> {
             pretty(&Value::Dict(
                 Dict::new()
                     .with("schema", "rustroad.rc-profile-result.v1")
-                    .with("pdk", pdk)
+                    .with("pdk", pdk_key)
                     .with("corner", corner)
                     .with("output", output_id(&out)?)
                     .with("sources", profile.get("sources").cloned()),

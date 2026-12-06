@@ -228,6 +228,8 @@ pub struct ElectrostaticReport {
     pub maximum_poisson_residual: Option<f64>,
     pub counts: Counters,
     pub stages: Vec<StageReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_device: Option<String>,
 }
 #[derive(Clone, Copy, Debug)]
 enum Failure {
@@ -381,6 +383,7 @@ struct Model<'a> {
     total_pins: usize,
     target_density: f64,
     workers: usize,
+    use_gpu_wa: bool,
 }
 impl Model<'_> {
     fn objects(&self) -> usize {
@@ -669,6 +672,7 @@ fn prepare_model<'a>(
         total_pins: pins,
         target_density: f64::from(cfg.target_density_milli) / 1000.0,
         workers,
+        use_gpu_wa: false,
     })
 }
 fn initial_positions(
@@ -805,14 +809,15 @@ fn legal_error(error: Error) -> Failure {
         _ => Failure::NoStep("candidate_legalizer"),
     }
 }
-pub(super) fn refine(
+pub(super) fn refine_with_device(
     problem: &PlaceProblem,
     config: &PlaceConfig,
     limits: &PlaceLimits,
     baseline: PlaceResult,
     region: Option<Rect>,
+    device: rusteda_compute::device::DeviceChoice,
 ) -> Result<PlaceResult> {
-    refine_observed(problem, config, limits, baseline, region, None)
+    refine_observed(problem, config, limits, baseline, region, device, None)
 }
 
 fn refine_observed(
@@ -821,8 +826,12 @@ fn refine_observed(
     limits: &PlaceLimits,
     mut baseline: PlaceResult,
     region: Option<Rect>,
+    device: rusteda_compute::device::DeviceChoice,
     mut capture: Option<&mut diagnostics::Capture<'_>>,
 ) -> Result<PlaceResult> {
+    use rusteda_compute::device::{DeviceChoice, WorkloadProfile, select_device};
+    use rusteda_compute::{BackendKind, GpuRuntime, InputOrigin};
+
     let cfg = config
         .electrostatic
         .as_ref()
@@ -847,6 +856,7 @@ fn refine_observed(
         maximum_poisson_residual: None,
         counts: Counters::default(),
         stages: Vec::new(),
+        compute_device: None,
     };
     if problem.widths.is_empty() {
         report.status = "not_applied_empty".into();
@@ -854,6 +864,33 @@ fn refine_observed(
         report.termination = "empty".into();
         baseline.electrostatic = Some(report);
         return Ok(baseline);
+    }
+    // Resolve accelerator choice up front so an explicit unavailable GPU (e.g. `--device cuda`)
+    // fails cleanly rather than being swallowed into an electrostatic fallback.
+    let approx_pins: usize = problem
+        .nets
+        .iter()
+        .filter(|net| (2..=config.max_net_pins).contains(&net.len()))
+        .map(Vec::len)
+        .sum();
+    let gpu_wa_available = GpuRuntime::Metal.compiled()
+        && approx_pins > 0
+        && u32::try_from(problem.widths.len().saturating_add(1)).is_ok()
+        && u32::try_from(approx_pins).is_ok();
+    let eff_workers = cfg.workers.min(rayon::current_num_threads());
+    let profile = WorkloadProfile::electrostatic_place(
+        problem.widths.len(),
+        approx_pins,
+        cfg.max_evaluations,
+        eff_workers,
+        gpu_wa_available,
+    );
+    let decision = select_device(device, &profile)
+        .map_err(|e| Error::Invalid(format!("{}: {e}", e.envelope_code(InputOrigin::Lowered))))?;
+    let use_gpu_wa =
+        decision.uses_gpu() && matches!(decision.selected, BackendKind::Metal | BackendKind::Gpu);
+    if device != DeviceChoice::Cpu {
+        report.compute_device = Some(decision.summary_line());
     }
     let mut counts = Counters::default();
     let mut work = Work {
@@ -898,6 +935,7 @@ fn refine_observed(
         meter.pins(pins as u64)?;
         meter.work((problem.widths.len() + problem.nets.len()) as u64)?;
         let mut model = prepare_model(&shifted, config, relative_domain, pins, workers)?;
+        model.use_gpu_wa = use_gpu_wa;
         meter.pins(pins as u64)?;
         let base_cost = exact_objective(&shifted, &local_baseline)?;
         report.baseline_hpwl_dbu = base_cost.0;
@@ -1122,6 +1160,7 @@ pub(super) fn skipped_seeded(
         maximum_poisson_residual: None,
         counts: Counters::default(),
         stages: Vec::new(),
+        compute_device: None,
     }
 }
 

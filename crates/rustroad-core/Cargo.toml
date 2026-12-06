@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+rusteda-compute.workspace = true
 rustrcx-core.workspace = true
 rayon.workspace = true
 serde.workspace = true

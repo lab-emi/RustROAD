@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+use crate::RunContext;
+use crate::pdk::PdkChoice;
+use rusteda_compute::device::DeviceDecision;
 use rustroad_ir::em::{EmViolation, check_em};
 use rustroad_ir::loads::{
     PowerInput, Waveform, attach_power, read_power_rbin, read_voltage_sources,
@@ -7,7 +10,7 @@ use rustroad_ir::mesh::{
     MeshSpec, PdnMesh, Point, PowerGridViolations, extract_mesh, extract_workspace_pdn,
 };
 use rustroad_ir::overlay::build_overlay;
-use rustroad_ir::solver::{IrSolverKind, TransientSolution, solve};
+use rustroad_ir::solver::{IrSolverKind, TransientSolution, solve_with_device};
 use rustroad_ir::tech::IrTech;
 use rustroad_ir::{IrError, IrLimits, Result};
 use serde::Serialize;
@@ -16,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
 #[command(group(clap::ArgGroup::new("power").args(["power_rbin", "power_json", "uniform_power_w"])))]
+#[command(group(clap::ArgGroup::new("tech_source").required(true).args(["tech", "pdk"])))]
 pub(crate) struct Args {
     /// Standalone rustroad.pdn-mesh.v1 input, or use the placed workspace HEAD.
     #[arg(long)]
@@ -26,9 +30,12 @@ pub(crate) struct Args {
     /// Nominal supply voltage used to convert watts to amps.
     #[arg(long)]
     vdd: Option<f64>,
-    /// PDK layer and cut resistance and EM rules.
-    #[arg(long)]
-    tech: PathBuf,
+    /// PDK layer and cut resistance and EM rules JSON (`rustroad.ir-tech.v1`).
+    #[arg(long, conflicts_with = "pdk")]
+    tech: Option<PathBuf>,
+    /// Built-in PDK IR-drop rules preset (`ihp-sg13g2`, `sky130A`, `gf180mcuD`, or aliases).
+    #[arg(long, conflicts_with = "tech")]
+    pdk: Option<PdkChoice>,
     /// RustSTA binary per-instance power table.
     #[arg(long)]
     power_rbin: Option<PathBuf>,
@@ -120,6 +127,25 @@ struct TransientReport {
 }
 
 #[derive(Serialize)]
+struct DeviceTelemetry {
+    requested: &'static str,
+    selected: &'static str,
+    reason: String,
+    hardware: String,
+}
+
+impl From<&DeviceDecision> for DeviceTelemetry {
+    fn from(decision: &DeviceDecision) -> Self {
+        Self {
+            requested: decision.requested.name(),
+            selected: decision.selected.name(),
+            reason: decision.reason.clone(),
+            hardware: decision.hardware.clone(),
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct Report<'a> {
     schema: &'static str,
     ok: bool,
@@ -137,6 +163,8 @@ struct Report<'a> {
     hotspot_layer: Option<String>,
     solver: Option<IrSolverKind>,
     linear_backend: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device: Option<DeviceTelemetry>,
     node_count: Option<usize>,
     branch_count: Option<usize>,
     solve_ms: Option<f64>,
@@ -152,6 +180,7 @@ impl Args {
         self,
         workspace: Option<&Path>,
         placement_limits: &rustroad_core::Limits,
+        ctx: RunContext,
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let mut report = Report {
             schema: "rusteda.v1",
@@ -175,6 +204,7 @@ impl Args {
             hotspot_layer: None,
             solver: None,
             linear_backend: None,
+            device: None,
             node_count: None,
             branch_count: None,
             solve_ms: None,
@@ -183,7 +213,7 @@ impl Args {
             error: None,
             next_actions: [],
         };
-        let outcome = self.analyze(&mut report, placement_limits, &IrLimits::default());
+        let outcome = self.analyze(&mut report, placement_limits, &IrLimits::default(), ctx);
         match &outcome {
             Ok(()) => report.ok = true,
             Err(error) => {
@@ -194,9 +224,9 @@ impl Args {
                 });
             }
         }
-        if self.json {
+        if ctx.is_json(self.json) {
             crate::emit(&report)?;
-        } else {
+        } else if !ctx.quiet || outcome.is_err() {
             report.write_text(&mut io::stdout().lock())?;
         }
         outcome.map_err(Into::into)
@@ -207,6 +237,7 @@ impl Args {
         report: &mut Report<'_>,
         placement_limits: &rustroad_core::Limits,
         limits: &IrLimits,
+        ctx: RunContext,
     ) -> Result<()> {
         let invalid = |message| IrError::new("INVALID_PDN", message);
         if self.vdd.is_some_and(|v| !v.is_finite() || v <= 0.0) {
@@ -220,7 +251,11 @@ impl Args {
                 "--ir-drop-limit-pct must be finite and nonnegative",
             ));
         }
-        let tech = IrTech::read(&self.tech, limits)?;
+        let tech = match (&self.tech, self.pdk) {
+            (Some(path), None) => IrTech::read(path, limits)?,
+            (None, Some(pdk)) => IrTech::builtin_pdk(pdk.canonical_name(), limits)?,
+            _ => return Err(invalid("pass one of --tech or --pdk")),
+        };
         let mesh = self.mesh(report, &tech, placement_limits, limits)?;
         report.scope.net = mesh.net().into();
         report.node_count = Some(mesh.nodes().len());
@@ -241,14 +276,26 @@ impl Args {
             .map(|path| Waveform::read(path, limits))
             .transpose()?;
         let loads = attach_power(&mesh, &power, vdd, limits)?;
-        let mut solution = solve(
+        let mut solution = solve_with_device(
             &mesh,
             &loads,
             vdd,
             self.solver.into(),
             wave.as_ref(),
             limits,
+            ctx.device,
         )?;
+        if let Some(decision) = &solution.device_decision {
+            if ctx.is_verbose() {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "[rustroad ir-drop] {} (backend={})",
+                    decision.summary_line(),
+                    solution.linear_backend
+                );
+            }
+            report.device = Some(DeviceTelemetry::from(decision));
+        }
         let worst = solution.drops_v[solution.worst_node];
         let static_pct = (worst / vdd) * 100.0;
         let peak_pct = solution

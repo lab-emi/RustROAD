@@ -349,3 +349,51 @@ fn vss_package_bounce_and_transient_threshold() {
     assert_eq!(failed["transient"]["hotspot_dbu"], json!([4000, 0]));
     assert_eq!(failed["em_violations"][0]["kind"], "metal");
 }
+
+#[test]
+#[cfg(target_os = "macos")]
+fn ir_drop_cli_supports_builtin_pdk_format_json_and_metal_device() {
+    let f = Scratch::new();
+    let mesh = f.json(
+        "mesh.json",
+        json!({
+            "schema":"rustroad.pdn-mesh.v1","net":"VDD","dbu_per_micron":1000,
+            "segments":[
+                {"layer":"Metal1","start":[0,0],"end":[4000,0],"width_dbu":1000},
+                {"layer":"Metal1","start":[0,2000],"end":[4000,2000],"width_dbu":1000},
+                {"layer":"Metal2","start":[0,0],"end":[0,2000],"width_dbu":1000},
+                {"layer":"Metal2","start":[4000,0],"end":[4000,2000],"width_dbu":1000}
+            ],
+            "vias":[
+                {"lower":"Metal1","upper":"Metal2","cut":"Via1","at_dbu":[0,0],"cuts":1},
+                {"lower":"Metal1","upper":"Metal2","cut":"Via1","at_dbu":[4000,0],"cuts":1},
+                {"lower":"Metal1","upper":"Metal2","cut":"Via1","at_dbu":[0,2000],"cuts":1},
+                {"lower":"Metal1","upper":"Metal2","cut":"Via1","at_dbu":[4000,2000],"cuts":1}
+            ],
+            "pads":[{"layer":"Metal2","at_dbu":[0,0]}]
+        }),
+    );
+    let out = output(
+        cli()
+            .args(["--device", "metal", "--format", "json", "-v", "ir-drop"])
+            .arg("--mesh")
+            .arg(&mesh)
+            .args([
+                "--pdk",
+                "sg13g2",
+                "--vdd",
+                "1.2",
+                "--uniform-power-w",
+                "0.002",
+            ]),
+        true,
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["solver"], "pcg");
+    assert_eq!(json["linear_backend"], "metal-pcg");
+    assert_eq!(json["device"]["selected"], "metal");
+    assert!(json["metrics"]["ir__drop__worst_v"].as_f64().unwrap() > 0.0);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("device=metal"), "stderr: {stderr}");
+}

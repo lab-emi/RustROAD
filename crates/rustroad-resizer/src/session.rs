@@ -76,6 +76,10 @@ impl Candidate {
 }
 
 impl Timing {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by integration test support")
+    )]
     pub fn new(
         netlist: GateNetlist,
         libs: Vec<(String, Vec<Library>)>,
@@ -83,7 +87,36 @@ impl Timing {
         rc: &mut RcTable,
         limits: &ResizerLimits,
     ) -> Result<Self> {
+        Self::new_with_device(
+            netlist,
+            libs,
+            sdc,
+            rc,
+            limits,
+            rusteda_compute::device::DeviceChoice::Cpu,
+        )
+    }
+
+    pub fn new_with_device(
+        netlist: GateNetlist,
+        libs: Vec<(String, Vec<Library>)>,
+        sdc: Sdc,
+        rc: &mut RcTable,
+        limits: &ResizerLimits,
+        device: rusteda_compute::device::DeviceChoice,
+    ) -> Result<Self> {
+        use rusteda_compute::device::DeviceChoice;
+        use ruststa::engine::prop::lower::BackendKind as StaBackendKind;
+
+        let backend = match device {
+            DeviceChoice::Cpu | DeviceChoice::Auto => StaBackendKind::Cpu,
+            DeviceChoice::Gpu => StaBackendKind::Gpu,
+            DeviceChoice::Metal => StaBackendKind::Metal,
+            DeviceChoice::Cuda => StaBackendKind::Cuda,
+        };
         let options = AnalysisOptions {
+            backend,
+            device: Some(device),
             max_limit_rows: limits.max_drv_rows,
             max_state_bytes: limits.max_timing_bytes,
             ..AnalysisOptions::ideal()

@@ -8,6 +8,8 @@ use crate::loads::{CurrentLoads, Waveform, WaveformPlan};
 use crate::mesh::PdnMesh;
 use crate::{IrError, IrLimits, Result, check_limit, invalid, nonnegative, positive};
 use rayon::prelude::*;
+use rusteda_compute::device::{DeviceChoice, DeviceDecision, WorkloadProfile, select_device};
+use rusteda_compute::{BackendKind, GpuRuntime, InputOrigin};
 use rustspice_core::CscMatrix;
 use rustspice_solver::{AdaptiveSparseSolver, LinearSolverKind};
 use serde::Serialize;
@@ -18,6 +20,7 @@ const DIRICHLET: usize = usize::MAX;
 const DIRECT_THRESHOLD: usize = 50_000;
 const NARROW_BANDWIDTH: usize = 512;
 const PCG_TOLERANCE: f64 = 1e-12;
+const METAL_PCG_TOLERANCE: f64 = 1e-10;
 const VECTOR_CHUNK: usize = 2_048;
 const PARALLEL_MIN: usize = 8_192;
 
@@ -43,6 +46,7 @@ pub struct Solution {
     pub iterations: usize,
     pub solve_ms: f64,
     pub transient: Option<TransientSolution>,
+    pub device_decision: Option<DeviceDecision>,
 }
 
 #[derive(Debug, Serialize)]
@@ -216,6 +220,10 @@ impl Conductance {
 
 /// Check reachability before solving and, when requested, integrate all
 /// waveform steps with a single cached factorization of the BE matrix.
+///
+/// Defaults to [`DeviceChoice::Cpu`] for deterministic CPU execution. Use
+/// [`solve_with_device`] to select GPU (`Metal`, `Gpu`, or `Auto`) acceleration
+/// for sparse Laplacian PCG solves.
 pub fn solve(
     mesh: &PdnMesh,
     loads: &CurrentLoads,
@@ -223,6 +231,32 @@ pub fn solve(
     requested: IrSolverKind,
     waveform: Option<&Waveform>,
     limits: &IrLimits,
+) -> Result<Solution> {
+    solve_with_device(
+        mesh,
+        loads,
+        vdd,
+        requested,
+        waveform,
+        limits,
+        DeviceChoice::Cpu,
+    )
+}
+
+/// Like [`solve`], with explicit accelerator selection (`--device cpu|gpu|auto|metal|cuda`).
+///
+/// When GPU execution is selected for sparse Laplacian PCG, the symmetric conductance
+/// matrix is solved via [`rusteda_compute::linalg::csr_pcg_solve`] using mixed-precision
+/// Metal FP32 PCG with exact `f64` defect-correction restarts, verified to a relative
+/// residual of at most `1e-10`.
+pub fn solve_with_device(
+    mesh: &PdnMesh,
+    loads: &CurrentLoads,
+    vdd: f64,
+    requested: IrSolverKind,
+    waveform: Option<&Waveform>,
+    limits: &IrLimits,
+    device: DeviceChoice,
 ) -> Result<Solution> {
     mesh.violations.require_connected()?;
     check_limit(mesh.nodes.len(), limits.max_nodes, "PDN nodes")?;
@@ -240,15 +274,50 @@ pub fn solve(
         .transpose()?;
     let start = Instant::now();
     let mut network = Conductance::build(mesh, loads, vdd)?;
-    let kind = match requested {
-        IrSolverKind::Auto if network.g.nrows > limits.max_direct_nodes => IrSolverKind::Pcg,
-        IrSolverKind::Auto
-            if mesh.nodes.len() <= DIRECT_THRESHOLD || network.bandwidth <= NARROW_BANDWIDTH =>
-        {
-            IrSolverKind::Klu
+    let dim = network.g.nrows;
+    let nnz = network.g.values.len();
+    let threads = rayon::current_num_threads();
+    let est_iters = (((dim as f64).sqrt() * 2.0).round() as usize)
+        .clamp(100, limits.max_pcg_iterations.max(100));
+    let gpu_pcg_available =
+        GpuRuntime::Metal.compiled() && u32::try_from(dim).is_ok() && u32::try_from(nnz).is_ok();
+    let pcg_profile = WorkloadProfile::ir_drop_pcg(dim, nnz, est_iters, threads, gpu_pcg_available);
+
+    let (kind, device_decision) = match requested {
+        IrSolverKind::Klu => {
+            let decision = select_device(device, &WorkloadProfile::serial_or_io(threads))
+                .map_err(|e| IrError::new(e.envelope_code(InputOrigin::Lowered), e.to_string()))?;
+            (IrSolverKind::Klu, Some(decision))
         }
-        IrSolverKind::Auto => IrSolverKind::Pcg,
-        kind => kind,
+        IrSolverKind::Pcg => {
+            let decision = select_device(device, &pcg_profile)
+                .map_err(|e| IrError::new(e.envelope_code(InputOrigin::Lowered), e.to_string()))?;
+            (IrSolverKind::Pcg, Some(decision))
+        }
+        IrSolverKind::Auto => {
+            let decision = select_device(device, &pcg_profile)
+                .map_err(|e| IrError::new(e.envelope_code(InputOrigin::Lowered), e.to_string()))?;
+            let explicit_gpu = matches!(
+                device,
+                DeviceChoice::Gpu | DeviceChoice::Metal | DeviceChoice::Cuda
+            );
+            let kind = if dim > limits.max_direct_nodes
+                || (decision.uses_gpu() && (explicit_gpu || mesh.nodes.len() > DIRECT_THRESHOLD))
+            {
+                IrSolverKind::Pcg
+            } else if mesh.nodes.len() <= DIRECT_THRESHOLD || network.bandwidth <= NARROW_BANDWIDTH
+            {
+                IrSolverKind::Klu
+            } else {
+                IrSolverKind::Pcg
+            };
+            let decision = if kind == IrSolverKind::Klu {
+                select_device(DeviceChoice::Cpu, &WorkloadProfile::serial_or_io(threads)).ok()
+            } else {
+                Some(decision)
+            };
+            (kind, decision)
+        }
     };
     if kind == IrSolverKind::Klu || waveform_plan.is_some() {
         check_limit(
@@ -261,8 +330,30 @@ pub fn solve(
     let (linear_backend, iterations, relative_residual) = if x.is_empty() {
         ("fixed_voltage_sources", 0, 0.0)
     } else if kind == IrSolverKind::Pcg {
-        let (iterations, residual) = pcg(&network, &mut x, limits.max_pcg_iterations)?;
-        ("jacobi_pcg", iterations, residual)
+        let use_metal = device_decision.as_ref().is_some_and(|d| {
+            d.uses_gpu() && matches!(d.selected, BackendKind::Metal | BackendKind::Gpu)
+        });
+        if use_metal {
+            match pcg_metal(&network, &mut x, limits.max_pcg_iterations) {
+                Ok((iterations, residual)) => ("metal-pcg", iterations, residual),
+                Err(_) => {
+                    // Mixed-precision f32 SpMV can stagnate on high-condition-number PDNs
+                    // (κ > 10^7 from short high-conductance via stubs). Finish accurately in f64.
+                    x.fill(0.0);
+                    if requested == IrSolverKind::Auto && dim <= limits.max_direct_nodes {
+                        let direct = factor_and_solve(&network.g, &network.rhs, &mut x)?;
+                        (solver_name(direct.kind), 0, residual(&network, &x))
+                    } else {
+                        let (iterations, residual) =
+                            pcg(&network, &mut x, limits.max_pcg_iterations)?;
+                        ("cpu-pcg", iterations, residual)
+                    }
+                }
+            }
+        } else {
+            let (iterations, residual) = pcg(&network, &mut x, limits.max_pcg_iterations)?;
+            ("cpu-pcg", iterations, residual)
+        }
     } else {
         let direct = factor_and_solve(&network.g, &network.rhs, &mut x)?;
         (solver_name(direct.kind), 0, residual(&network, &x))
@@ -294,6 +385,7 @@ pub fn solve(
         iterations,
         solve_ms,
         transient,
+        device_decision,
     })
 }
 
@@ -320,7 +412,7 @@ fn solver_name(kind: LinearSolverKind) -> &'static str {
         LinearSolverKind::CraneliftJit => "cranelift_jit",
         LinearSolverKind::UnrolledSymbolic => "unrolled_symbolic",
         LinearSolverKind::DensePartialPivotLu => "dense_lu",
-        LinearSolverKind::PreconditionedCg => "jacobi_pcg",
+        LinearSolverKind::PreconditionedCg => "cpu-pcg",
     }
 }
 
@@ -459,6 +551,101 @@ fn pcg(network: &Conductance, x: &mut [f64], max_iterations: usize) -> Result<(u
     Err(numerical(format!(
         "PCG did not reach {PCG_TOLERANCE:e} after {max_iterations} iterations (relative residual {:e})",
         (residual_sq / norm_b_squared).sqrt()
+    )))
+}
+
+fn pcg_metal(network: &Conductance, x: &mut [f64], max_iterations: usize) -> Result<(usize, f64)> {
+    let scale = network
+        .rhs
+        .iter()
+        .map(|value| value.abs())
+        .fold(0.0, f64::max);
+    if scale == 0.0 {
+        return Ok((0, 0.0));
+    }
+    // Conductance::g is symmetric, so CSC (col_ptr, row_idx, values) is identical to CSR.
+    let row_ptr: Vec<u32> = network
+        .g
+        .col_ptr
+        .iter()
+        .map(|&idx| u32::try_from(idx).map_err(|_| numerical("PDN matrix exceeds u32 CSR index")))
+        .collect::<Result<_>>()?;
+    let col_idx: Vec<u32> = network
+        .g
+        .row_idx
+        .iter()
+        .map(|&idx| u32::try_from(idx).map_err(|_| numerical("PDN matrix exceeds u32 CSR index")))
+        .collect::<Result<_>>()?;
+    let inv_diag: Vec<f64> = network
+        .g
+        .diag_idx
+        .iter()
+        .map(|&i| network.g.values[i].recip())
+        .collect();
+    let scaled_rhs: Vec<f64> = network.rhs.iter().map(|&b| b / scale).collect();
+    let b_norm_sq: f64 = scaled_rhs.iter().map(|v| v * v).sum();
+    if !positive(b_norm_sq) {
+        return Ok((0, 0.0));
+    }
+
+    let mut x_scaled = vec![0.0; x.len()];
+    let mut defect = scaled_rhs.clone();
+    let mut ax = vec![0.0; x.len()];
+    let mut total_iters = 0usize;
+    let mut relative = 1.0_f64;
+
+    while total_iters < max_iterations {
+        let remaining = max_iterations - total_iters;
+        let round_tol = if total_iters == 0 {
+            PCG_TOLERANCE
+        } else {
+            (PCG_TOLERANCE / relative.max(1e-15)).clamp(PCG_TOLERANCE, 1e-3)
+        };
+        let res = rusteda_compute::linalg::csr_pcg_solve(
+            &row_ptr,
+            &col_idx,
+            &network.g.values,
+            &inv_diag,
+            &defect,
+            round_tol,
+            remaining,
+            true,
+        )
+        .map_err(|e| IrError::new(e.envelope_code(InputOrigin::Lowered), e.to_string()))?;
+
+        for (dst, &dx) in x_scaled.iter_mut().zip(&res.x) {
+            *dst += dx;
+        }
+        total_iters = total_iters.saturating_add(res.iters);
+
+        // Verify the exact f64 residual using the edge-difference Laplacian.
+        network.multiply(&x_scaled, &mut ax);
+        let mut err_sq = 0.0_f64;
+        for ((d, &b), &a) in defect.iter_mut().zip(&scaled_rhs).zip(&ax) {
+            let diff = b - a;
+            *d = diff;
+            err_sq += diff * diff;
+        }
+        relative = (err_sq / b_norm_sq).sqrt();
+        if !relative.is_finite() {
+            return Err(numerical("Metal PCG produced non-finite residual"));
+        }
+        if relative <= METAL_PCG_TOLERANCE {
+            for (dst, &v) in x.iter_mut().zip(&x_scaled) {
+                *dst = v * scale;
+            }
+            let verified = residual(network, x);
+            if verified <= METAL_PCG_TOLERANCE {
+                return Ok((total_iters, verified));
+            }
+            relative = verified;
+        }
+        if res.iters == 0 {
+            break;
+        }
+    }
+    Err(numerical(format!(
+        "Metal PCG did not reach {METAL_PCG_TOLERANCE:e} after {total_iters} iterations (relative residual {relative:e})"
     )))
 }
 

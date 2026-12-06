@@ -531,6 +531,7 @@ pub fn diagnose_cpu_ref(
         &limits,
         baseline,
         Some(context.core),
+        rusteda_compute::device::DeviceChoice::Cpu,
         Some(&mut capture),
     )?;
     Ok(DiagnosticResult {

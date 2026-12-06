@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #![deny(unsafe_code)]
 
-use rustroad_ir::pdn::{PdnReport, PdnRequest, run_pdn};
+use crate::RunContext;
+use rustroad_ir::pdn::{PdnReport, PdnRequest, run_pdn_with_device};
 use rustroad_ir::{IrError, IrLimits};
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 #[derive(clap::Args)]
@@ -31,8 +33,15 @@ pub(crate) struct Args {
 }
 
 impl Args {
-    pub(crate) fn run(self) -> Result<(), Box<dyn std::error::Error>> {
-        let report: PdnReport = run_pdn(
+    pub(crate) fn run(self, ctx: RunContext) -> Result<(), Box<dyn std::error::Error>> {
+        if ctx.is_verbose() {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "[rustroad pdn] compute device requested={}",
+                ctx.device.name()
+            );
+        }
+        let report: PdnReport = run_pdn_with_device(
             &PdnRequest {
                 spec: self.spec,
                 tech_lef: self.tech_lef,
@@ -46,6 +55,7 @@ impl Args {
                 out_report: self.out_report,
             },
             &IrLimits::default(),
+            ctx.device,
         )?;
         crate::emit(&report)?;
         if !report.ok {

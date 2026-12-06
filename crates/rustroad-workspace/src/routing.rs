@@ -2181,14 +2181,16 @@ pub fn route_eco_with_options(
         None => None,
     };
     let routes = if let (Some((prior, _)), None) = (&eco, config.batch_terminals) {
-        routing::route_cpu_ref_with_prior(&input, &config.limits, prior)?
+        routing::route_cpu_ref_with_prior(&input, &config.limits, prior)
+            .map_err(|err| enrich_route_error(err, &metadata.design, &bundle.connectivity))?
     } else if let Some(batch) = config.batch_terminals {
         let (routes, report) = rustroad_core::route_batches::route_with_prior(
             &input,
             &config.limits,
             batch,
             eco.as_ref().map(|(prior, _)| prior),
-        )?;
+        )
+        .map_err(|err| enrich_route_error(err, &metadata.design, &bundle.connectivity))?;
         let estimate = report.peak_estimate;
         memory = Some(RouteMemory {
             estimate_mib: mib(estimate.total().max(report.final_validation_bytes)),
@@ -2208,7 +2210,8 @@ pub fn route_eco_with_options(
         });
         routes
     } else {
-        routing::route_cpu_ref(&input, &config.limits)?
+        routing::route_cpu_ref(&input, &config.limits)
+            .map_err(|err| enrich_route_error(err, &metadata.design, &bundle.connectivity))?
     };
     rustroad_core::memory::trace("routed");
     bundle.routing = Some(RoutingState {
@@ -2231,6 +2234,103 @@ pub fn route_eco_with_options(
     summary.eco_prior = eco.map(|(_, report)| report);
     Ok(summary)
 }
+const NO_ROUTE_HINT: &str = "hint: check pin clearance or placement congestion, increase die utilization margin, expand routing layers, or raise --config search/rip-up limits";
+
+fn describe_pin(design: &Design, model: &ConnectedDesign, pin_id: u32) -> Option<String> {
+    let conn = model.pins.get(pin_id as usize)?;
+    match conn.owner {
+        PinOwner::Instance { instance, terminal } => {
+            let cell = design.cells.get(instance as usize)?;
+            let master_idx = *model.instance_masters.get(instance as usize)? as usize;
+            let master = model.masters.get(master_idx)?;
+            let pin = master.pins.get(terminal as usize)?;
+            Some(format!("{}.{} [{}]", cell.name, pin.name, master.name))
+        }
+        PinOwner::Port { port, bit } => {
+            let port = model.ports.get(port as usize)?;
+            let bit_name = port
+                .bits
+                .get(bit as usize)
+                .map(String::as_str)
+                .unwrap_or(port.name.as_str());
+            Some(format!("port {bit_name}"))
+        }
+    }
+}
+
+fn describe_net(model: &ConnectedDesign, net_id: u32) -> Option<String> {
+    if let Some(net) = model.nets.get(net_id as usize) {
+        Some(net.name.clone())
+    } else if (net_id as usize) >= model.nets.len() {
+        Some("rail-tie".to_owned())
+    } else {
+        None
+    }
+}
+
+fn parse_prefixed_u32(message: &str, keyword: &str) -> Option<u32> {
+    let mut words = message.split_whitespace();
+    while let Some(word) = words.next() {
+        if word.trim_matches(|c: char| !c.is_ascii_alphanumeric()) == keyword {
+            let next = words.next()?;
+            let digits = next.trim_matches(|c: char| !c.is_ascii_digit());
+            if !digits.is_empty()
+                && let Ok(value) = digits.parse::<u32>()
+            {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn enrich_route_error(
+    err: rustroad_core::Error,
+    design: &Design,
+    model: &ConnectedDesign,
+) -> Error {
+    match err {
+        rustroad_core::Error::PinAccess {
+            pin, net, region, ..
+        } => {
+            let pin_ctx = describe_pin(design, model, pin)
+                .map_or_else(String::new, |name| format!(" ('{name}')"));
+            let net_ctx =
+                describe_net(model, net).map_or_else(String::new, |name| format!(" ('{name}')"));
+            Error::Design(rustroad_core::Error::Invalid(format!(
+                "NO_ROUTE: pin {pin}{pin_ctx} net {net}{net_ctx} has no legal access near DBU ({}, {})..({}, {}); {NO_ROUTE_HINT}",
+                region.lx, region.ly, region.ux, region.uy
+            )))
+        }
+        rustroad_core::Error::Invalid(message) if message.starts_with("NO_ROUTE:") => {
+            let mut details = Vec::new();
+            if let Some(pin) = parse_prefixed_u32(&message, "pin")
+                && let Some(name) = describe_pin(design, model, pin)
+            {
+                details.push(format!("pin={name}"));
+                if parse_prefixed_u32(&message, "net").is_none()
+                    && let Some(net_id) = model.pins.get(pin as usize).and_then(|c| c.net)
+                    && let Some(net_name) = describe_net(model, net_id)
+                {
+                    details.push(format!("net={net_name}"));
+                }
+            }
+            if let Some(net) = parse_prefixed_u32(&message, "net")
+                && let Some(name) = describe_net(model, net)
+            {
+                details.push(format!("net={name}"));
+            }
+            let enriched = if details.is_empty() {
+                format!("{message}; {NO_ROUTE_HINT}")
+            } else {
+                format!("{message} ({}); {NO_ROUTE_HINT}", details.join(", "))
+            };
+            Error::Design(rustroad_core::Error::Invalid(enriched))
+        }
+        other => Error::Design(other),
+    }
+}
+
 /// On-disk bytes of one workspace revision (metadata and binary tables).
 pub(crate) fn revision_bytes(path: &Path, revision: &str) -> Result<u64> {
     let mut total = 0u64;
@@ -3144,5 +3244,126 @@ mod def_path_tests {
             at: [0, 0],
         }];
         assert!(emit(&[], &invalid, &RouteLimits::default()).is_err());
+    }
+
+    #[test]
+    fn enrich_route_error_adds_human_names_and_actionable_hint() {
+        use rustroad_core::connectivity::{
+            Connection, Direction, Master, MasterPin, Net, PinUse, Port,
+        };
+        use rustroad_core::{Cell, Rect, Row, Site};
+
+        let design = Design {
+            name: "demo".into(),
+            units_per_micron: 1000,
+            die_area: Rect {
+                lx: 0,
+                ly: 0,
+                ux: 10_000,
+                uy: 10_000,
+            },
+            core_area: Rect {
+                lx: 0,
+                ly: 0,
+                ux: 10_000,
+                uy: 10_000,
+            },
+            site: Site {
+                name: "s".into(),
+                width: 1000,
+                height: 2000,
+            },
+            rows: vec![Row {
+                x_start: 0,
+                x_end: 10_000,
+                y: 0,
+                orientation: rustroad_core::Orientation::N,
+            }],
+            cells: vec![Cell {
+                name: "u_alu_0".into(),
+                master: "BUF_X1".into(),
+                width: 1000,
+                height: 2000,
+                fixed: None,
+            }],
+        };
+        let model = ConnectedDesign {
+            layers: vec!["M1".into()],
+            masters: vec![Master {
+                buses: Default::default(),
+                obstruction_spacing: Default::default(),
+                name: "BUF_X1".into(),
+                class: None,
+                symmetry: Vec::new(),
+                site: "s".into(),
+                size: [1000, 2000],
+                pins: vec![MasterPin {
+                    name: "A".into(),
+                    direction: Some(Direction::Input),
+                    use_: PinUse::Signal,
+                    shape: None,
+                    ports: Vec::new(),
+                }],
+                obstructions: Vec::new(),
+            }],
+            instance_masters: vec![0],
+            ports: vec![Port {
+                name: "clk".into(),
+                direction: Direction::Input,
+                bits: vec!["clk".into()],
+                use_: PinUse::Clock,
+            }],
+            nets: vec![Net {
+                name: "clk_buf_n3".into(),
+                aliases: Vec::new(),
+                use_: PinUse::Signal,
+            }],
+            pins: vec![
+                Connection {
+                    owner: PinOwner::Instance {
+                        instance: 0,
+                        terminal: 0,
+                    },
+                    net: Some(0),
+                },
+                Connection {
+                    owner: PinOwner::Port { port: 0, bit: 0 },
+                    net: Some(0),
+                },
+            ],
+        };
+
+        let pin_err = enrich_route_error(
+            rustroad_core::Error::PinAccess {
+                pin: 0,
+                net: 0,
+                region: Rect {
+                    lx: 100,
+                    ly: 200,
+                    ux: 300,
+                    uy: 400,
+                },
+                comparisons: 0,
+                expansions: 0,
+            },
+            &design,
+            &model,
+        )
+        .to_string();
+        assert!(pin_err.contains("NO_ROUTE:"), "{pin_err}");
+        assert!(pin_err.contains("u_alu_0.A [BUF_X1]"), "{pin_err}");
+        assert!(pin_err.contains("clk_buf_n3"), "{pin_err}");
+        assert!(pin_err.contains("hint:"), "{pin_err}");
+
+        let msg_err = enrich_route_error(
+            rustroad_core::Error::Invalid("NO_ROUTE: pin 0 exhausted finite lattice".into()),
+            &design,
+            &model,
+        )
+        .to_string();
+        assert!(msg_err.contains("NO_ROUTE:"), "{msg_err}");
+        assert!(msg_err.contains("pin=u_alu_0.A [BUF_X1]"), "{msg_err}");
+        assert!(msg_err.contains("net=clk_buf_n3"), "{msg_err}");
+        assert!(msg_err.contains("hint:"), "{msg_err}");
     }
 }

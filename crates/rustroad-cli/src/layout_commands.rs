@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #![deny(unsafe_code)]
 
+use crate::RunContext;
+use crate::pdk::PdkChoice;
 use clap::{Args, Subcommand, ValueEnum};
 use rustroad_core::Limits;
 use rustroad_workspace::geometry::ResourceLimits;
@@ -72,8 +74,9 @@ enum TargetMode {
 pub(crate) struct LatchupArgs {
     #[arg(long)]
     gds: PathBuf,
-    #[arg(long, value_enum, conflicts_with = "rules")]
-    pdk: Option<Pdk>,
+    /// Built-in PDK latchup rules (`ihp-sg13g2`, `sky130A`, `gf180mcuD`, or aliases).
+    #[arg(long, conflicts_with = "rules")]
+    pdk: Option<PdkChoice>,
     #[arg(long)]
     rules: Option<PathBuf>,
     #[arg(long)]
@@ -84,15 +87,6 @@ pub(crate) struct LatchupArgs {
     max_distance_dbu: Option<i64>,
     #[arg(long)]
     json: bool,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Pdk {
-    #[value(name = "ihp-sg13g2")]
-    IhpSg13g2,
-    Sky130a,
-    #[value(name = "gf180mcu-d")]
-    Gf180mcuD,
 }
 
 #[derive(Args)]
@@ -142,10 +136,13 @@ impl LayoutCommand {
         self,
         workspace: Option<&Path>,
         ws_limits: &Limits,
+        ctx: RunContext,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let limits = ResourceLimits::default();
+        let force_json = ctx.is_json(false);
         match self {
             Self::ExportLef { out, json } => {
+                let json = json || force_json;
                 let workspace =
                     workspace.ok_or("MISSING_WORKSPACE: --workspace <dir> is required")?;
                 let report = export_lef(workspace, &out, ws_limits, &limits)?;
@@ -178,6 +175,7 @@ impl LayoutCommand {
                 design_lef,
                 json,
             } => {
+                let json = json || force_json;
                 let report = check_macro_antenna(
                     workspace,
                     &MacroAntennaRequest { lefs, design_lef },
@@ -209,6 +207,7 @@ impl LayoutCommand {
                 )
             }
             Self::MetalFill(args) => {
+                let json = args.json || force_json;
                 let report = metal_fill(
                     &FillRequest {
                         input_gds: args.input_gds,
@@ -225,7 +224,7 @@ impl LayoutCommand {
                     },
                     &limits,
                 )?;
-                if args.json {
+                if json {
                     crate::emit(&report)
                 } else {
                     let mut stdout = io::stdout().lock();
@@ -251,23 +250,22 @@ impl LayoutCommand {
                 }
             }
             Self::CheckLatchup(args) => {
+                let json = args.json || force_json;
                 let report = check_latchup(
                     &LatchupRequest {
                         gds: args.gds,
                         rules: args.rules,
                         top: args.top,
-                        pdk: match args.pdk {
-                            None | Some(Pdk::IhpSg13g2) => LatchupPdk::IhpSg13g2,
-                            Some(Pdk::Sky130a) => LatchupPdk::Sky130a,
-                            Some(Pdk::Gf180mcuD) => LatchupPdk::Gf180mcuD,
-                        },
+                        pdk: args
+                            .pdk
+                            .map_or(LatchupPdk::IhpSg13g2, PdkChoice::into_latchup),
                         exclude_cells: args.exclude_cells.into_iter().collect(),
                         max_distance_dbu: args.max_distance_dbu,
                     },
                     &limits,
                 )?;
                 output(
-                    args.json,
+                    json,
                     &report,
                     &format!(
                         "LU.a {} and LU.b {} at {} DBU",
@@ -281,13 +279,18 @@ impl LayoutCommand {
                     "LATCHUP_UNVERIFIED: contacted-tie coverage could not be certified",
                 )
             }
-            Self::CheckDensity(args) => args.run(&limits),
+            Self::CheckDensity(args) => args.run(&limits, force_json),
         }
     }
 }
 
 impl DensityArgs {
-    fn run(self, limits: &ResourceLimits) -> Result<(), Box<dyn std::error::Error>> {
+    fn run(
+        self,
+        limits: &ResourceLimits,
+        force_json: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let json = self.json || force_json;
         let status = match self.mode {
             DensityMode::Utilization => {
                 if self.gds.is_some()
@@ -311,7 +314,7 @@ impl DensityArgs {
                     limits,
                 )?;
                 output(
-                    self.json,
+                    json,
                     &report,
                     &format!(
                         "Utilization {:.6}% with {}% maximum ({})",
@@ -340,7 +343,7 @@ impl DensityArgs {
                     },
                     limits,
                 )?;
-                if self.json {
+                if json {
                     crate::emit(&report)?;
                 } else {
                     let mut stdout = io::stdout().lock();

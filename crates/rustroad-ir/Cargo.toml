@@ -8,6 +8,7 @@ description = "Resistive PDN extraction, IR-drop analysis, and electromigration 
 
 [dependencies]
 rayon.workspace = true
+rusteda-compute.workspace = true
 rustroad-core.workspace = true
 rustroad-formats.workspace = true
 rustroad-workspace.workspace = true

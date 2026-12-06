@@ -1,4 +1,5 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use rusteda_compute::device::DeviceChoice;
 use rustroad_core::Limits;
 use serde::Serialize;
 use std::io::{self, Read, Write};
@@ -6,31 +7,155 @@ use std::path::PathBuf;
 
 mod ir_drop;
 mod layout_commands;
+mod pdk;
 mod pdn;
 mod resize;
+mod schema;
 mod steps;
 
+const QUICK_START_HELP: &str = "\
+Quick Start (RTL-to-GDS workflow):
+  1. Print config templates:    rustroad schema floorplan --json > floorplan.json
+                                rustroad schema physical-config --json > physical.json
+                                rustroad schema routing-config --json > route.json
+  2. Import LEF + netlist:      rustroad -w ws import-pdk --base-rev rev0 --tech-lef tech.lef --cell-lef cells.lef --netlist top.v --floorplan floorplan.json --physical-config physical.json
+  3. Global place & legalize:   rustroad -w ws --device auto place --base-rev rev1
+  4. Clock tree synthesis:      rustroad -w ws clock-tree --base-rev rev2 --sdc top.sdc
+  5. Detailed routing:          rustroad -w ws route --base-rev rev3 --scope all --config route.json
+  6. Timing repair / resize:    rustroad -w ws --device auto resize --base-rev rev4 --lib tt=std.lib --sdc top.sdc
+  7. PDN & IR-drop analysis:    rustroad -w ws --device auto ir-drop --pdk ihp-sg13g2 --vdd 1.2 --uniform-power-w 0.05
+                                rustroad pdn --spec pdn.json --tech-lef tech.lef --cell-lef cells.lef --floorplan floorplan.json
+  8. Export GDSII stream:       rustroad -w ws export-gds --cell-gds cells.gds --layer-map map.json --out top.gds";
+
+/// Shared global execution preferences propagated to subcommands.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RunContext {
+    pub(crate) device: DeviceChoice,
+    pub(crate) format: OutputFormat,
+    pub(crate) quiet: bool,
+    pub(crate) verbose: bool,
+}
+
+impl RunContext {
+    pub(crate) const fn is_json(self, subcommand_json: bool) -> bool {
+        subcommand_json || matches!(self.format, OutputFormat::Json)
+    }
+
+    pub(crate) const fn is_verbose(self) -> bool {
+        self.verbose && !self.quiet
+    }
+}
+
+/// Global output format preference (`text` or `json`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum OutputFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+/// Global compute accelerator selector (`--device` / `RUSTEDA_DEVICE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum DeviceArg {
+    #[default]
+    Cpu,
+    Gpu,
+    Auto,
+    #[value(alias = "mps")]
+    Metal,
+    #[value(alias = "cuda-native")]
+    Cuda,
+}
+
+impl From<DeviceArg> for DeviceChoice {
+    fn from(arg: DeviceArg) -> Self {
+        match arg {
+            DeviceArg::Cpu => Self::Cpu,
+            DeviceArg::Gpu => Self::Gpu,
+            DeviceArg::Auto => Self::Auto,
+            DeviceArg::Metal => Self::Metal,
+            DeviceArg::Cuda => Self::Cuda,
+        }
+    }
+}
+
 #[derive(Parser)]
-#[command(version, about = "Bounded clean-room physical-design workspace")]
+#[command(
+    name = "rustroad",
+    version,
+    about = "Bounded clean-room physical-design workspace",
+    after_help = QUICK_START_HELP
+)]
 struct Cli {
-    #[arg(long, global = true)]
+    /// Workspace directory (immutable revisioned physical-design store).
+    #[arg(short = 'w', long, global = true)]
     workspace: Option<PathBuf>,
-    #[arg(long, global = true, default_value_t = 2, value_parser = clap::value_parser!(u16).range(1..=64))]
+    /// Compute accelerator backend (`cpu`, `gpu`, `auto`, `metal`, `cuda`).
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        default_value_t = DeviceArg::Cpu,
+        ignore_case = true,
+        env = rusteda_compute::device::DEVICE_ENV_VAR
+    )]
+    device: DeviceArg,
+    /// Output format (`text` or `json`; subcommand `--json` flags remain supported).
+    #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Text, ignore_case = true)]
+    format: OutputFormat,
+    /// Suppress non-essential human-readable output.
+    #[arg(short = 'q', long, global = true, conflicts_with = "verbose")]
+    quiet: bool,
+    /// Emit diagnostic progress and device-selection telemetry on stderr.
+    #[arg(short = 'v', long, global = true, conflicts_with = "quiet")]
+    verbose: bool,
+    /// Worker threads for parallel CPU passes (`0` = all logical CPUs, default: 0).
+    #[arg(long, global = true, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=64))]
     threads: u16,
-    #[arg(long, global = true, default_value_t = 250_000)]
+    #[arg(
+        long,
+        global = true,
+        default_value_t = 250_000,
+        help_heading = "Resource Limits"
+    )]
     max_cells: usize,
     /// Maximum mapped-Verilog input size; storage/parser scratch stays bounded.
-    #[arg(long, global = true, default_value_t = 16, value_parser = clap::value_parser!(u64).range(1..=2048))]
+    #[arg(long, global = true, default_value_t = 16, value_parser = clap::value_parser!(u64).range(1..=2048), help_heading = "Resource Limits")]
     max_input_mib: u64,
-    #[arg(long, global = true, default_value_t = 100_000)]
+    #[arg(
+        long,
+        global = true,
+        default_value_t = 100_000,
+        help_heading = "Resource Limits"
+    )]
     max_rows: usize,
-    #[arg(long, global = true, default_value_t = 350_000)]
+    #[arg(
+        long,
+        global = true,
+        default_value_t = 350_000,
+        help_heading = "Resource Limits"
+    )]
     max_expansions: usize,
-    #[arg(long, global = true, default_value_t = 250_000)]
+    #[arg(
+        long,
+        global = true,
+        default_value_t = 250_000,
+        help_heading = "Resource Limits"
+    )]
     max_nets: usize,
-    #[arg(long, global = true, default_value_t = 1_000_000)]
+    #[arg(
+        long,
+        global = true,
+        default_value_t = 1_000_000,
+        help_heading = "Resource Limits"
+    )]
     max_pins: usize,
-    #[arg(long, global = true, default_value_t = 500_000)]
+    #[arg(
+        long,
+        global = true,
+        default_value_t = 500_000,
+        help_heading = "Resource Limits"
+    )]
     max_aliases: usize,
     /// Ignore commit-time validation receipts: every workspace load re-runs
     /// the full validation (also `RUSTROAD_FORCE_VALIDATE=1`).
@@ -69,6 +194,8 @@ impl EcoBudgetArgs {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print documented JSON schemas and copy-pasteable examples for config files.
+    Schema(schema::Args),
     /// Extract a supply grid and analyze static IR drop, transient drop, and EM.
     IrDrop(ir_drop::Args),
     /// Generate and validate a declarative multi-VDD / hierarchical PDN (`rustroad.pdn.v1`).
@@ -97,7 +224,7 @@ enum Command {
         #[arg(long)]
         physical_config: Option<PathBuf>,
     },
-    /// Deterministic, single-height fixed-order row placement (not global optimization).
+    /// Place standard cells with analytic/electrostatic global placement and row legalization.
     Place {
         #[arg(long)]
         base_rev: String,
@@ -109,7 +236,8 @@ enum Command {
         #[arg(long)]
         seed: Option<PathBuf>,
     },
-    /// Research-only stage-current observations; writes no physical design revision.
+    /// [diagnostic] Research-only stage-current observations; writes no physical design revision.
+    #[command(hide = true)]
     PlaceP1Diagnose {
         #[arg(long)]
         base_rev: String,
@@ -149,14 +277,16 @@ enum Command {
         #[arg(long, requires = "prior_diode_plan")]
         preserve_prior_escapes: bool,
     },
-    /// Read-only diagnostic: geometric cleanup on a `RUSTROAD_RULE_DUMP` file.
+    /// [diagnostic] Read-only geometric cleanup on a `RUSTROAD_RULE_DUMP` file.
+    #[command(hide = true)]
     CleanupReplay {
         #[arg(long)]
         config: PathBuf,
         #[arg(long)]
         dump: PathBuf,
     },
-    /// Read-only local replay; does not publish a routing revision or signoff verdict.
+    /// [diagnostic] Read-only local route replay; does not publish a revision or signoff verdict.
+    #[command(hide = true)]
     ReplayRoute {
         #[arg(long)]
         config: PathBuf,
@@ -200,7 +330,7 @@ enum Command {
     },
     /// Write checked routed geometry and scope as JSON.
     ExportRoutes,
-    /// Explicit routed logical-net names, including no-geometry members.
+    /// [internal] Explicit routed logical-net names, including no-geometry members.
     AntennaInventory {
         #[arg(long, default_value_t = 250_000)]
         max_inventory_nets: usize,
@@ -217,8 +347,7 @@ enum Command {
         #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u64).range(1..=128))]
         inventory_memory_mib: u64,
     },
-    /// Write a read-only pin-access test DEF (each used master, orientation
-    /// and signal pin routed by this profile) for external DRC decks.
+    /// [diagnostic] Write a read-only pin-access test DEF for external DRC decks.
     ExportAccessTest {
         #[arg(long)]
         config: PathBuf,
@@ -456,9 +585,9 @@ enum Command {
     },
     /// Read-only native process-antenna check of the routed HEAD (JSON report).
     CheckAntenna {
-        /// Apply the built-in antenna rules for sky130, ihp or gf180.
+        /// Apply built-in antenna rules (`ihp-sg13g2`, `sky130A`, `gf180mcuD`, or aliases).
         #[arg(long)]
-        pdk: Option<rustroad_workspace::antenna::AntennaPdk>,
+        pdk: Option<pdk::PdkChoice>,
         /// What-if shapes `[{net, layer, rect:[lx,ly,ux,uy]}]` in DBU merged into nets.
         #[arg(long)]
         extra_shapes: Option<PathBuf>,
@@ -493,7 +622,7 @@ enum Command {
         #[arg(long)]
         whole_net: bool,
     },
-    /// Stream ordered selected checks while decoding and preparing HEAD once.
+    /// [internal] Stream ordered selected checks while decoding and preparing HEAD once.
     CheckAntennaBatch {
         /// Bounded rustroad.antenna-check-batch.v1 plan, pinned to one revision.
         #[arg(long)]
@@ -503,9 +632,9 @@ enum Command {
     CloseAntenna {
         #[arg(long)]
         base_rev: String,
-        /// PDK antenna profile: sky130, ihp or gf180. Inferred from the LEF if omitted.
+        /// PDK antenna profile (`ihp-sg13g2`, `sky130A`, `gf180mcuD`, or aliases). Inferred from the LEF if omitted.
         #[arg(long)]
-        pdk: Option<rustroad_workspace::antenna::AntennaPdk>,
+        pdk: Option<pdk::PdkChoice>,
         #[arg(long)]
         routing_config: Option<PathBuf>,
         /// Override the built-in cut and sidewall calibration with a pinned JSON model.
@@ -523,14 +652,14 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Repair canonical antenna groups in one bounded, exclusively locked process.
+    /// [internal] Repair canonical antenna groups in one bounded, exclusively locked process.
     RepairAntennaGroups {
         #[arg(long)]
         base_rev: String,
         #[arg(long)]
         plan: PathBuf,
     },
-    /// Try ranked short offsets for contacts of the pinned antenna cut model.
+    /// [internal] Try ranked short offsets for contacts of the pinned antenna cut model.
     RepairViaOffsets {
         #[arg(long)]
         base_rev: String,
@@ -716,17 +845,24 @@ fn emit_diagnostic(value: &impl Serialize) -> Result<(), Box<dyn std::error::Err
 }
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let ctx = RunContext {
+        device: cli.device.into(),
+        format: cli.format,
+        quiet: cli.quiet,
+        verbose: cli.verbose,
+    };
     // Flow steps are file-only and open no workspace in this process.
     let cli = match cli.command {
+        Command::Schema(args) => return args.run(ctx),
         Command::IrDrop(args) => {
             let limits = Limits {
                 max_cells: cli.max_cells,
                 max_rows: cli.max_rows,
                 max_expansions: cli.max_expansions,
             };
-            return args.run(cli.workspace.as_deref(), &limits);
+            return args.run(cli.workspace.as_deref(), &limits, ctx);
         }
-        Command::Pdn(args) => return args.run(),
+        Command::Pdn(args) => return args.run(ctx),
         Command::Step(step) => return steps::run(step),
         Command::Layout(command) => {
             let limits = Limits {
@@ -734,7 +870,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 max_rows: cli.max_rows,
                 max_expansions: cli.max_expansions,
             };
-            return command.run(cli.workspace.as_deref(), &limits);
+            return command.run(cli.workspace.as_deref(), &limits, ctx);
         }
         command => Cli { command, ..cli },
     };
@@ -977,7 +1113,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
     match cli.command {
-        Command::Resize(args) => args.run(&workspace, &limits, &connection_limits),
+        Command::Resize(args) => args.run(&workspace, &limits, &connection_limits, ctx),
         Command::Init { base_rev, input } => {
             let design = rustroad_workspace::read_design(&input, &limits)?;
             emit(&rustroad_workspace::init(
@@ -1012,13 +1148,36 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             base_rev,
             net_weights,
             seed,
-        } => emit(&rustroad_workspace::place_with(
-            &workspace,
-            &base_rev,
-            &limits,
-            net_weights.as_deref(),
-            seed.as_deref(),
-        )?),
+        } => {
+            let summary = rustroad_workspace::place_with_device(
+                &workspace,
+                &base_rev,
+                &limits,
+                net_weights.as_deref(),
+                seed.as_deref(),
+                ctx.device,
+            )?;
+            if ctx.is_verbose() {
+                let device_note = summary
+                    .placement
+                    .as_ref()
+                    .and_then(|p| p.electrostatic.as_ref())
+                    .and_then(|e| e.compute_device.as_deref());
+                match device_note {
+                    Some(info) => {
+                        let _ = writeln!(io::stderr().lock(), "[rustroad place] {info}");
+                    }
+                    None => {
+                        let _ = writeln!(
+                            io::stderr().lock(),
+                            "[rustroad place] device=cpu (requested={})",
+                            ctx.device.name()
+                        );
+                    }
+                }
+            }
+            emit(&summary)
+        }
         Command::PlaceP1Diagnose {
             base_rev,
             out_workspace,
@@ -1368,7 +1527,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         } => emit(&rustroad_workspace::antenna::check_antenna(
             &workspace,
             &rustroad_workspace::antenna::AntennaRequest {
-                pdk,
+                pdk: pdk.map(pdk::PdkChoice::into_antenna),
                 extra_shapes,
                 cut_area_model,
                 selected_nets: selected_nets
@@ -1412,7 +1571,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 &workspace,
                 &base_rev,
                 &rustroad_workspace::antenna::CloseAntennaRequest {
-                    pdk,
+                    pdk: pdk.map(pdk::PdkChoice::into_antenna),
                     routing_config,
                     model,
                     diode_cell,
@@ -1423,8 +1582,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 },
                 &limits,
             )?;
-            if json {
+            if ctx.is_json(json) {
                 emit(&report)
+            } else if ctx.quiet {
+                Ok(())
             } else {
                 writeln!(
                     io::stdout().lock(),
@@ -1500,6 +1661,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         | Command::AntennaEco { .. }
         | Command::Floorplan { .. }
         | Command::MacroPlace { .. }
+        | Command::Schema(_)
         | Command::Pdn(_)
         | Command::IrDrop(_)
         | Command::Step(_)
@@ -1521,7 +1683,20 @@ fn finish(snapshot: rustroad_workspace::Snapshot) -> Result<(), Box<dyn std::err
 fn main() {
     let cli = Cli::parse();
     rustroad_workspace::set_force_validate(cli.verify_workspace);
-    if matches!(&cli.command, Command::PlaceP1Diagnose { .. }) && cli.threads > 4 {
+    let num_threads = if cli.threads == 0 {
+        let avail = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(2)
+            .min(64);
+        if matches!(&cli.command, Command::PlaceP1Diagnose { .. }) {
+            avail.min(4)
+        } else {
+            avail
+        }
+    } else {
+        usize::from(cli.threads)
+    };
+    if matches!(&cli.command, Command::PlaceP1Diagnose { .. }) && num_threads > 4 {
         let _ = writeln!(
             io::stderr().lock(),
             "{}",
@@ -1530,7 +1705,7 @@ fn main() {
         std::process::exit(2);
     }
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(usize::from(cli.threads))
+        .num_threads(num_threads)
         .build();
     let outcome = match pool {
         Ok(pool) => pool.install(|| run(cli).map_err(|e| e.to_string())),
@@ -1726,6 +1901,164 @@ mod tests {
         ] {
             let message = run(export(&extra)).unwrap_err().to_string();
             assert!(message.starts_with(code), "{message}");
+        }
+    }
+
+    #[test]
+    fn cli_version_name_global_flags_and_help_organization() {
+        let mut cmd = Cli::command();
+        assert_eq!(cmd.get_name(), "rustroad");
+        let version = cmd.render_version();
+        assert!(
+            version.starts_with("rustroad "),
+            "unexpected version string: {version}"
+        );
+        assert!(
+            !version.starts_with("rustroad-cli"),
+            "binary name leaked crate name: {version}"
+        );
+
+        let help = cmd.render_long_help().to_string();
+        assert!(help.contains("Resource Limits"), "{help}");
+        assert!(help.contains("Quick Start"), "{help}");
+        assert!(help.contains("schema"), "{help}");
+        assert!(help.contains("--device"), "{help}");
+        assert!(help.contains("--format"), "{help}");
+        assert!(help.contains("-w, --workspace"), "{help}");
+        assert!(help.contains("-q, --quiet"), "{help}");
+        assert!(help.contains("-v, --verbose"), "{help}");
+        assert!(
+            !help.contains("(not global optimization)"),
+            "outdated place description still present:\n{help}"
+        );
+        assert!(!help.contains("place-p1-diagnose"), "{help}");
+        assert!(!help.contains("cleanup-replay"), "{help}");
+        assert!(!help.contains("replay-route"), "{help}");
+
+        // Global short/long flags work before or after subcommands.
+        let parsed = Cli::try_parse_from([
+            "rustroad",
+            "-w",
+            "demo_ws",
+            "--device",
+            "METAL",
+            "--format",
+            "json",
+            "-v",
+            "--threads",
+            "0",
+            "inspect",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.workspace.as_deref(),
+            Some(std::path::Path::new("demo_ws"))
+        );
+        assert_eq!(DeviceChoice::from(parsed.device), DeviceChoice::Metal);
+        assert_eq!(parsed.format, OutputFormat::Json);
+        assert!(parsed.verbose);
+        assert!(!parsed.quiet);
+        assert_eq!(parsed.threads, 0);
+
+        // -q and -v conflict.
+        assert!(Cli::try_parse_from(["rustroad", "-q", "-v", "inspect"]).is_err());
+
+        // All device values parse.
+        for (raw, expected) in [
+            ("cpu", DeviceChoice::Cpu),
+            ("gpu", DeviceChoice::Gpu),
+            ("auto", DeviceChoice::Auto),
+            ("metal", DeviceChoice::Metal),
+            ("cuda", DeviceChoice::Cuda),
+        ] {
+            let cli = Cli::try_parse_from(["rustroad", "--device", raw, "inspect"]).unwrap();
+            assert_eq!(DeviceChoice::from(cli.device), expected);
+        }
+
+        // Schema subcommand parses all four kinds without --workspace.
+        for kind in ["floorplan", "physical-config", "routing-config", "pdn-spec"] {
+            assert!(Cli::try_parse_from(["rustroad", "schema", kind]).is_ok());
+            assert!(Cli::try_parse_from(["rustroad", "schema", kind, "--json"]).is_ok());
+        }
+    }
+
+    #[test]
+    fn unified_pdk_aliases_parse_across_subcommands() {
+        for alias in [
+            "ihp-sg13g2",
+            "sg13g2",
+            "ihp",
+            "sky130A",
+            "sky130",
+            "sky130a",
+            "gf180mcuD",
+            "gf180",
+            "gf180mcud",
+            "gf180mcu-d",
+        ] {
+            assert!(
+                Cli::try_parse_from([
+                    "rustroad",
+                    "-w",
+                    "ws",
+                    "ir-drop",
+                    "--pdk",
+                    alias,
+                    "--vdd",
+                    "1.2",
+                    "--uniform-power-w",
+                    "0.01"
+                ])
+                .is_ok(),
+                "ir-drop failed on --pdk {alias}"
+            );
+            assert!(
+                Cli::try_parse_from(["rustroad", "-w", "ws", "check-antenna", "--pdk", alias])
+                    .is_ok(),
+                "check-antenna failed on --pdk {alias}"
+            );
+            assert!(
+                Cli::try_parse_from([
+                    "rustroad",
+                    "-w",
+                    "ws",
+                    "close-antenna",
+                    "--base-rev",
+                    "rev1",
+                    "--pdk",
+                    alias
+                ])
+                .is_ok(),
+                "close-antenna failed on --pdk {alias}"
+            );
+            assert!(
+                Cli::try_parse_from([
+                    "rustroad",
+                    "check-latchup",
+                    "--gds",
+                    "a.gds",
+                    "--pdk",
+                    alias
+                ])
+                .is_ok(),
+                "check-latchup failed on --pdk {alias}"
+            );
+            assert!(
+                Cli::try_parse_from([
+                    "rustroad",
+                    "rc-profile",
+                    "--pdk",
+                    alias,
+                    "--corner",
+                    "nom",
+                    "--pdk-root",
+                    "root",
+                    "--out",
+                    "rc.json"
+                ])
+                .is_ok(),
+                "rc-profile failed on --pdk {alias}"
+            );
         }
     }
 }

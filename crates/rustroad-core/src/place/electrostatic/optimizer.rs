@@ -306,7 +306,8 @@ pub(super) fn run(
                     let fy = at_y_value.total(weight);
                     let ft = value.total(weight);
                     let current = current_value.total(weight);
-                    let tolerance = 1e-12 * (1.0 + fy.abs().max(current.abs()));
+                    let rel_tol = if model.use_gpu_wa { 1e-5 } else { 1e-12 };
+                    let tolerance = rel_tol * (1.0 + fy.abs().max(current.abs()));
                     if !fy.is_finite()
                         || !ft.is_finite()
                         || !linear.is_finite()

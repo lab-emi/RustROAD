@@ -32,11 +32,14 @@ impl FromStr for AntennaPdk {
     type Err = crate::Error;
 
     fn from_str(pdk: &str) -> Result<Self> {
-        match pdk {
-            "sky130" | "sky130A" => Ok(Self::Sky130),
-            "ihp" | "ihp-sg13g2" => Ok(Self::Ihp),
-            "gf180" | "gf180mcuD" => Ok(Self::Gf180),
-            _ => Err(fail("ANTENNA_PDK", format!("unknown PDK preset {pdk}"))),
+        match pdk.trim().to_ascii_lowercase().as_str() {
+            "sky130" | "sky130a" | "sky130-a" | "sky130_a" => Ok(Self::Sky130),
+            "ihp" | "ihp-sg13g2" | "ihp_sg13g2" | "sg13g2" => Ok(Self::Ihp),
+            "gf180" | "gf180mcu" | "gf180mcud" | "gf180mcu-d" | "gf180mcu_d" => Ok(Self::Gf180),
+            _ => Err(fail(
+                "ANTENNA_PDK",
+                format!("unknown PDK preset '{pdk}' (expected ihp-sg13g2, sky130A, or gf180mcuD)"),
+            )),
         }
     }
 }

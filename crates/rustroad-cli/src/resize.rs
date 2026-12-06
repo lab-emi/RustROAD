@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+use crate::RunContext;
 use rustroad_core::Limits;
 use rustroad_core::connectivity::ConnectivityLimits;
 use rustroad_resizer::{Operations, Phase, Request, ResizerLimits, WireRates};
@@ -72,7 +73,15 @@ impl Args {
         workspace: &Path,
         placement: &Limits,
         connectivity: &ConnectivityLimits,
+        ctx: RunContext,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        if ctx.is_verbose() {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "[rustroad resize] compute device requested={}",
+                ctx.device.name()
+            );
+        }
         let mut liberty: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (corner, path) in self.libraries {
             liberty.entry(corner).or_default().push(path);
@@ -93,7 +102,7 @@ impl Args {
         } else {
             Operations::default()
         };
-        let report = rustroad_resizer::resize(
+        let report = rustroad_resizer::resize_with_device(
             workspace,
             &Request {
                 base_rev: self.base_rev,
@@ -122,9 +131,13 @@ impl Args {
             },
             placement,
             connectivity,
+            ctx.device,
         )?;
-        if self.json {
+        if ctx.is_json(self.json) {
             return crate::emit(&report);
+        }
+        if ctx.quiet {
+            return Ok(());
         }
         let mut output = io::stdout().lock();
         writeln!(

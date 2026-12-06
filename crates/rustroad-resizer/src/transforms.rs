@@ -36,6 +36,7 @@ pub(crate) struct Problem<'a> {
     pub limits: &'a ResizerLimits,
     pub operations: Operations,
     pub long_wire_dbu: u64,
+    pub device: rusteda_compute::device::DeviceChoice,
 }
 
 pub(crate) struct Outcome {
@@ -103,8 +104,9 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
         limits,
         operations,
         long_wire_dbu,
+        device,
     } = problem;
-    let mut timing = Timing::new(netlist, libs, sdc, &mut rc, limits)?;
+    let mut timing = Timing::new_with_device(netlist, libs, sdc, &mut rc, limits, device)?;
     let mut checks = {
         let v = timing.view();
         Checks::new(v.keys, v.corners)?

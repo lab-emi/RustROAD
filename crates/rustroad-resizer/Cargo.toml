@@ -9,11 +9,11 @@ license.workspace = true
 rustroad-core.workspace = true
 rustroad-formats.workspace = true
 rustroad-workspace.workspace = true
-ruststa = { path = "../../../RustSTA/crates/engines/ruststa" }
-rusteda-core = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "a7de83cec7cf0f44ce84f3d9ee31a7fbad947c5c" }
-rusteda-formats = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "a7de83cec7cf0f44ce84f3d9ee31a7fbad947c5c" }
-rusteda-workspace = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "a7de83cec7cf0f44ce84f3d9ee31a7fbad947c5c" }
-rusteda-compute = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "a7de83cec7cf0f44ce84f3d9ee31a7fbad947c5c" }
+ruststa = { path = "../../../RustSTA/crates/engines/ruststa", features = ["metal"] }
+rusteda-core.workspace = true
+rusteda-formats.workspace = true
+rusteda-workspace.workspace = true
+rusteda-compute.workspace = true
 rustc-hash = "=2.1.2"
 serde.workspace = true
 thiserror.workspace = true

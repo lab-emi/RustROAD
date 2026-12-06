@@ -1386,8 +1386,24 @@ pub(super) fn relink(bundle: &mut PhysicalBundle) -> Result<()> {
 pub(super) fn prepare(
     design: &mut Design,
     bundle: &mut PhysicalBundle,
+    placed: Vec<Placed>,
+    limits: &Limits,
+) -> Result<(Vec<Placed>, usize)> {
+    prepare_with_device(
+        design,
+        bundle,
+        placed,
+        limits,
+        rusteda_compute::device::DeviceChoice::Cpu,
+    )
+}
+
+pub(super) fn prepare_with_device(
+    design: &mut Design,
+    bundle: &mut PhysicalBundle,
     mut placed: Vec<Placed>,
     limits: &Limits,
+    device: rusteda_compute::device::DeviceChoice,
 ) -> Result<(Vec<Placed>, usize)> {
     let cfg = bundle
         .config
@@ -1400,7 +1416,14 @@ pub(super) fn prepare(
         .checked_mul(design.site.width)
         .ok_or_else(|| Error::Budget("cell spacing overflow".into()))?;
     bundle.placement = if cfg.placer.is_some() {
-        Some(analytic(design, bundle, &mut placed, gap, limits)?)
+        Some(analytic_with_device(
+            design,
+            bundle,
+            &mut placed,
+            gap,
+            limits,
+            device,
+        )?)
     } else {
         None
     };
@@ -2386,12 +2409,13 @@ fn analytic_problem<'config>(
 }
 
 /// Analytic placement precedes physical tap/filler insertion, as before.
-fn analytic(
+fn analytic_with_device(
     design: &Design,
     bundle: &PhysicalBundle,
     placed: &mut [Placed],
     gap: i64,
     limits: &Limits,
+    device: rusteda_compute::device::DeviceChoice,
 ) -> Result<PlacementReport> {
     let AnalyticProblem {
         moving,
@@ -2419,10 +2443,14 @@ fn analytic(
             });
             rustroad_core::place::place_seeded(&problem, &seeds, pc, &place_limits)?
         }
-        None if pc.electrostatic.is_some() => {
-            rustroad_core::place::place_in_region(&problem, pc, &place_limits, design.core_area)?
-        }
-        None => rustroad_core::place::place(&problem, pc, &place_limits)?,
+        None if pc.electrostatic.is_some() => rustroad_core::place::place_in_region_with_device(
+            &problem,
+            pc,
+            &place_limits,
+            design.core_area,
+            device,
+        )?,
+        None => rustroad_core::place::place_with_device(&problem, pc, &place_limits, device)?,
     };
     if let Some(u) = &mut seed_use {
         for (s, p) in seeds.iter().zip(&result.positions) {

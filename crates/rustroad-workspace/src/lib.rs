@@ -468,6 +468,25 @@ pub fn place_with(
     weights: Option<&Path>,
     seed: Option<&Path>,
 ) -> Result<Summary> {
+    place_with_device(
+        path,
+        base_rev,
+        limits,
+        weights,
+        seed,
+        rusteda_compute::device::DeviceChoice::Cpu,
+    )
+}
+
+/// Like [`place_with`], with explicit accelerator selection (`--device`) for electrostatic placement.
+pub fn place_with_device(
+    path: &Path,
+    base_rev: &str,
+    limits: &Limits,
+    weights: Option<&Path>,
+    seed: Option<&Path>,
+    device: rusteda_compute::device::DeviceChoice,
+) -> Result<Summary> {
     let seed = match seed {
         Some(file) => {
             let bytes = read_bounded(file, 64 << 20)?;
@@ -526,7 +545,13 @@ pub fn place_with(
     if let Some(bundle) = &mut metadata.physical
         && bundle.config.is_some()
     {
-        let (p, e) = crate::physical::prepare(&mut metadata.design, bundle, records, limits)?;
+        let (p, e) = crate::physical::prepare_with_device(
+            &mut metadata.design,
+            bundle,
+            records,
+            limits,
+            device,
+        )?;
         records = p;
         expansions = expansions
             .checked_add(e)

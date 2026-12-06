@@ -1028,3 +1028,46 @@ fn parallel_ranges_report_the_serial_first_failure_and_meter_state() {
         );
     }
 }
+
+#[test]
+#[cfg(target_os = "macos")]
+fn metal_wa_electrostatic_placement_produces_legal_placement() {
+    let p = problem();
+    let limits = PlaceLimits::default();
+    let cfg = PlaceConfig {
+        global_iterations: 2,
+        cg_iterations: 20,
+        detailed_passes: 1,
+        electrostatic: Some(ElectrostaticConfig {
+            max_iterations: 12,
+            max_evaluations: 64,
+            workers: 2,
+            ..ElectrostaticConfig::default()
+        }),
+        ..PlaceConfig::default()
+    };
+    let cpu = super::super::place_with_device(
+        &p,
+        &cfg,
+        &limits,
+        rusteda_compute::device::DeviceChoice::Cpu,
+    )
+    .unwrap();
+    assert!(cpu.electrostatic.as_ref().unwrap().compute_device.is_none());
+    let metal = super::super::place_with_device(
+        &p,
+        &cfg,
+        &limits,
+        rusteda_compute::device::DeviceChoice::Metal,
+    )
+    .unwrap();
+    super::super::check_legal(&p, &metal.positions).unwrap();
+    let report = metal.electrostatic.as_ref().unwrap();
+    assert!(
+        report
+            .compute_device
+            .as_deref()
+            .is_some_and(|s| s.contains("device=metal")),
+        "{report:?}"
+    );
+}

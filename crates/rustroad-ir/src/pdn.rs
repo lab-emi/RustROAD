@@ -9,9 +9,10 @@ use crate::mesh::{
     Bounds, InstanceSpec, MESH_SCHEMA, MeshSpec, MetalRect, PadSpec, PinTap, Point,
     PowerGridViolations, SegmentSpec, SupplyPinSpec, ViaSpec, extract_mesh,
 };
-use crate::solver::{IrSolverKind, solve};
+use crate::solver::{IrSolverKind, solve_with_device};
 use crate::tech::{IrTech, LayerRule, ViaRule};
 use crate::{IrError, IrLimits, Result, read_input, read_json};
+use rusteda_compute::device::DeviceChoice;
 use rustroad_core::fixed::FixedPlacement;
 use rustroad_core::pdn::{
     GeneratedPdn, PdnContext, PdnMacroInstance, PdnMacroPin, PdnSpec, PdnStructuralViolation,
@@ -738,6 +739,15 @@ fn splice_def_specialnets(
 /// Execute `rustroad pdn`: generate multi-VDD PDN geometry, run built-in structural +
 /// `rustroad-ir` electrical verification, and write requested outputs.
 pub fn run_pdn(req: &PdnRequest, ir_limits: &IrLimits) -> Result<PdnReport> {
+    run_pdn_with_device(req, ir_limits, DeviceChoice::Cpu)
+}
+
+/// Like [`run_pdn`], forwarding `device` to the internal IR-drop solver.
+pub fn run_pdn_with_device(
+    req: &PdnRequest,
+    ir_limits: &IrLimits,
+    device: DeviceChoice,
+) -> Result<PdnReport> {
     let started = Instant::now();
 
     // Refuse overwriting any input file.
@@ -1169,18 +1179,21 @@ pub fn run_pdn(req: &PdnRequest, ir_limits: &IrLimits) -> Result<PdnReport> {
                     };
                     let loads =
                         attach_power(&mesh, &power_input, dom.nominal_voltage_v, ir_limits)?;
-                    let solver_kind = if mesh.nodes().len() <= ir_limits.max_direct_nodes {
+                    let solver_kind = if device != DeviceChoice::Cpu {
+                        IrSolverKind::Auto
+                    } else if mesh.nodes().len() <= ir_limits.max_direct_nodes {
                         IrSolverKind::Klu
                     } else {
                         IrSolverKind::Auto
                     };
-                    let sol = solve(
+                    let sol = solve_with_device(
                         &mesh,
                         &loads,
                         dom.nominal_voltage_v,
                         solver_kind,
                         None,
                         ir_limits,
+                        device,
                     )?;
                     let worst_v = sol.drops_v[sol.worst_node];
                     let worst_pct = (worst_v / dom.nominal_voltage_v) * 100.0;

@@ -7,6 +7,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 const SCHEMA: &str = "rustroad.ir-tech.v1";
+const IHP_IR_TECH: &str = include_str!("../../../fixtures/pdk/ihp-ir-tech.json");
+const SKY130_IR_TECH: &str = include_str!("../../../fixtures/pdk/sky130-ir-tech.json");
+const GF180_IR_TECH: &str = include_str!("../../../fixtures/pdk/gf180-ir-tech.json");
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -52,6 +55,27 @@ fn default_corner_squares() -> f64 {
 impl IrTech {
     pub fn read(path: &Path, limits: &IrLimits) -> Result<Self> {
         let tech: Self = read_json(path, limits)?;
+        tech.validate(limits)?;
+        Ok(tech)
+    }
+
+    /// Load a built-in PDK IR-drop technology table by canonical name or common alias
+    /// (case-insensitive): `ihp-sg13g2` / `sg13g2` / `ihp`, `sky130A` / `sky130`,
+    /// `gf180mcuD` / `gf180` / `gf180mcu-d`.
+    pub fn builtin_pdk(pdk: &str, limits: &IrLimits) -> Result<Self> {
+        let normalized = pdk.trim().to_ascii_lowercase();
+        let raw = match normalized.as_str() {
+            "ihp" | "ihp-sg13g2" | "ihp_sg13g2" | "sg13g2" => IHP_IR_TECH,
+            "sky130" | "sky130a" | "sky130-a" | "sky130_a" => SKY130_IR_TECH,
+            "gf180" | "gf180mcu" | "gf180mcud" | "gf180mcu-d" | "gf180mcu_d" => GF180_IR_TECH,
+            _ => {
+                return Err(invalid(format!(
+                    "unknown built-in IR tech PDK '{pdk}': expected ihp-sg13g2, sky130A, or gf180mcuD"
+                )));
+            }
+        };
+        let tech: Self = serde_json::from_str(raw)
+            .map_err(|e| invalid(format!("built-in IR tech {pdk}: {e}")))?;
         tech.validate(limits)?;
         Ok(tech)
     }

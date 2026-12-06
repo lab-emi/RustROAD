@@ -1562,7 +1562,21 @@ pub fn place(
     config: &PlaceConfig,
     limits: &PlaceLimits,
 ) -> Result<PlaceResult> {
-    place_dispatch(problem, config, limits, None)
+    place_with_device(
+        problem,
+        config,
+        limits,
+        rusteda_compute::device::DeviceChoice::Cpu,
+    )
+}
+/// Like [`place`], with explicit accelerator selection for electrostatic placement.
+pub fn place_with_device(
+    problem: &PlaceProblem,
+    config: &PlaceConfig,
+    limits: &PlaceLimits,
+    device: rusteda_compute::device::DeviceChoice,
+) -> Result<PlaceResult> {
+    place_dispatch(problem, config, limits, None, device)
 }
 /// Use an explicit integer core rectangle for the numerical density domain.
 /// With no numerical mode, this calls the unchanged legacy backend.
@@ -1572,13 +1586,30 @@ pub fn place_in_region(
     limits: &PlaceLimits,
     core: crate::Rect,
 ) -> Result<PlaceResult> {
-    place_dispatch(problem, config, limits, Some(core))
+    place_in_region_with_device(
+        problem,
+        config,
+        limits,
+        core,
+        rusteda_compute::device::DeviceChoice::Cpu,
+    )
+}
+/// Like [`place_in_region`], with explicit accelerator selection for electrostatic placement.
+pub fn place_in_region_with_device(
+    problem: &PlaceProblem,
+    config: &PlaceConfig,
+    limits: &PlaceLimits,
+    core: crate::Rect,
+    device: rusteda_compute::device::DeviceChoice,
+) -> Result<PlaceResult> {
+    place_dispatch(problem, config, limits, Some(core), device)
 }
 fn place_dispatch(
     problem: &PlaceProblem,
     config: &PlaceConfig,
     limits: &PlaceLimits,
     core: Option<crate::Rect>,
+    device: rusteda_compute::device::DeviceChoice,
 ) -> Result<PlaceResult> {
     if config.electrostatic.is_none() {
         return place_legacy(problem, config, limits);
@@ -1588,7 +1619,7 @@ fn place_dispatch(
     let mut legacy = config.clone();
     legacy.electrostatic = None;
     let baseline = place_legacy(problem, &legacy, &limits)?;
-    electrostatic::refine(problem, config, &limits, baseline, core)
+    electrostatic::refine_with_device(problem, config, &limits, baseline, core, device)
 }
 fn place_legacy(
     problem: &PlaceProblem,

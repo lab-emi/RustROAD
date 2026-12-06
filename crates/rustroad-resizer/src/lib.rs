@@ -218,6 +218,8 @@ pub struct Report {
     pub routed_nets_used: usize,
     pub routing_invalidated: bool,
     pub wall_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_device: Option<String>,
 }
 
 pub fn resize(
@@ -225,6 +227,23 @@ pub fn resize(
     request: &Request,
     placement: &Limits,
     connectivity: &ConnectivityLimits,
+) -> Result<Report> {
+    resize_with_device(
+        path,
+        request,
+        placement,
+        connectivity,
+        rusteda_compute::device::DeviceChoice::Cpu,
+    )
+}
+
+/// Like [`resize`], propagating `device` into the embedded RustSTA timing engine.
+pub fn resize_with_device(
+    path: &Path,
+    request: &Request,
+    placement: &Limits,
+    connectivity: &ConnectivityLimits,
+    device: rusteda_compute::device::DeviceChoice,
 ) -> Result<Report> {
     let start = Instant::now();
     request.limits.validate()?;
@@ -291,6 +310,7 @@ pub fn resize(
         limits: &limits,
         operations: request.operations,
         long_wire_dbu,
+        device,
     })?;
     let routing_invalidated = out.changes.is_some() && has_routes;
     drop(snapshot);
@@ -301,6 +321,8 @@ pub fn resize(
         placement,
         connectivity,
     )?;
+    let compute_device =
+        (device != rusteda_compute::device::DeviceChoice::Cpu).then(|| device.name().to_owned());
     Ok(Report {
         schema: "rusteda.v1",
         engine: "rustroad",
@@ -318,6 +340,7 @@ pub fn resize(
         routed_nets_used,
         routing_invalidated,
         wall_ms: start.elapsed().as_secs_f64() * 1000.0,
+        compute_device,
     })
 }
 
