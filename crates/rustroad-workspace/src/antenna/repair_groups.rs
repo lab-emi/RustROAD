@@ -329,6 +329,10 @@ struct Session {
     number: u64,
     /// Logical revisions created so far.
     logical: u64,
+    source_dirty: bool,
+    /// True when the current in-memory routes were just validated in full by
+    /// `route_cpu_ref_with_prior` with no subsequent unvalidated edits.
+    route_validated: bool,
     paranoid: bool,
 }
 #[derive(Default)]
@@ -427,6 +431,8 @@ impl Session {
                 base_revision: base_rev.to_owned(),
                 number,
                 logical: 0,
+                source_dirty: false,
+                route_validated: false,
                 paranoid,
             },
             prep,
@@ -460,6 +466,53 @@ impl Session {
         )?;
         self.source = self.digest.fingerprint(&state.routes)?;
         self.index = NetIndex::new(prep, &state.routes)?;
+        self.source_dirty = false;
+        self.route_validated = false;
+        Ok(())
+    }
+
+    fn accept_diode_trial(
+        &mut self,
+        metadata: Metadata,
+        placed: Vec<Placed>,
+        index: NetIndex,
+    ) -> Result<()> {
+        self.metadata = metadata;
+        self.placed = placed;
+        self.index = index;
+        self.source_dirty = true;
+        self.route_validated = true;
+        self.logical += 1;
+        self.number = crate::next_free_revision(&self.path, self.number)?;
+        self.metadata
+            .parent_revision
+            .clone_from(&self.metadata.revision);
+        self.metadata.revision = format!("rev{}", self.number);
+        Ok(())
+    }
+
+    fn ensure_source(&mut self, prep: &Prepared) -> Result<()> {
+        if !self.source_dirty {
+            return Ok(());
+        }
+        let bundle = self
+            .metadata
+            .physical
+            .as_ref()
+            .ok_or_else(|| super::fail("NO_PHYSICAL", "missing physical state"))?;
+        let state = bundle
+            .routing
+            .as_ref()
+            .ok_or_else(|| super::fail("NO_ROUTING", "missing routing state"))?;
+        self.digest = SourceDigest::new(
+            &self.metadata.design,
+            &bundle.connectivity,
+            &self.placed,
+            state,
+            &prep.sources,
+        )?;
+        self.source = self.digest.fingerprint(&state.routes)?;
+        self.source_dirty = false;
         Ok(())
     }
 
@@ -471,6 +524,8 @@ impl Session {
             .clone_from(&self.metadata.revision);
         self.metadata.revision = format!("rev{}", self.number);
         self.source = self.digest.fingerprint(self.routes()?)?;
+        self.source_dirty = false;
+        self.route_validated = false;
         Ok(())
     }
     fn inventory(&self, prep: &Prepared) -> Result<InventoryReport> {
@@ -547,35 +602,23 @@ impl Session {
         }
         Ok(result)
     }
-    /// Check the final routes once (the repair's own validation, on its
-    /// explicit-geometry input under the antenna work cap) and commit them as
-    /// the last logical revision, whose parent is the materialized base. The
-    /// commit then runs every check a full read runs, so the receipt it
-    /// writes certifies exactly what a later read would verify.
-    fn commit(&mut self, prep: &Prepared) -> Result<Option<String>> {
+    /// Commit the final routes as the last logical revision, whose parent is
+    /// the materialized base. `commit_as` runs full routing validation
+    /// (`validate_state`) and placed-stage checks before publishing, so the
+    /// receipt it writes certifies exactly what a later read would verify.
+    fn commit(&mut self, _prep: &Prepared) -> Result<Option<String>> {
         if self.logical == 0 {
             return Ok(None);
         }
-        let routes = self.routes()?;
-        let limits = &self
-            .metadata
-            .physical
-            .as_ref()
-            .and_then(|p| p.routing.as_ref())
-            .ok_or_else(|| super::fail("NO_ROUTING", "missing routing state"))?
-            .config
-            .limits;
-        rustroad_core::routing::validate_with_work_limit(
-            &prep.input,
-            routes,
-            limits,
-            AntennaRequest::default().max_work,
-        )?;
         let logical = self.metadata.revision.clone();
         self.metadata
             .parent_revision
             .clone_from(&self.base_revision);
-        let summary = crate::commit_as(&self.path, &mut self.metadata, &self.placed, self.number)?;
+        let summary = if self.route_validated && !self.paranoid {
+            crate::commit_as_validated(&self.path, &mut self.metadata, &self.placed, self.number)?
+        } else {
+            crate::commit_as(&self.path, &mut self.metadata, &self.placed, self.number)?
+        };
         if summary.revision != logical {
             return Err(super::fail(
                 "ANTENNA_GROUP_REPAIR",

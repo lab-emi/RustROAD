@@ -338,9 +338,11 @@ impl PhysicalConfig {
         if let Some(macro_supply) = &self.macro_supply {
             macro_supply.validate()?;
         }
-        if self.cell_spacing_sites > 64 || (self.cell_spacing_sites > 0 && self.tap.is_none()) {
+        if self.cell_spacing_sites > 64
+            || (self.cell_spacing_sites > 0 && self.tap.is_none() && self.placer.is_none())
+        {
             return Err(Error::Invalid(
-                "cell spacing needs tap-reserved rows and <=64 sites".into(),
+                "cell spacing needs tap-reserved rows or analytic placer and <=64 sites".into(),
             ));
         }
         // Only the analytic placer reads the blocked intervals; the
@@ -1415,6 +1417,13 @@ pub(super) fn prepare_with_device(
     let gap = i64::from(cfg.cell_spacing_sites)
         .checked_mul(design.site.width)
         .ok_or_else(|| Error::Budget("cell spacing overflow".into()))?;
+    if cfg.placer.as_ref().is_some_and(|p| p.optimize_io)
+        && cfg.io_plan.is_none()
+        && bundle.placement_seed.is_none()
+        && let Some(plan) = optimize_io_plan(design, bundle, &placed, gap, limits)?
+    {
+        bundle.config.as_mut().unwrap().io_plan = Some(plan);
+    }
     bundle.placement = if cfg.placer.is_some() {
         Some(analytic_with_device(
             design,
@@ -1427,6 +1436,13 @@ pub(super) fn prepare_with_device(
     } else {
         None
     };
+    if cfg.placer.as_ref().is_some_and(|p| p.optimize_io)
+        && cfg.io_plan.is_none()
+        && bundle.placement_seed.is_none()
+        && let Some(plan) = reoptimize_io_plan_from_placed(design, bundle, &placed)?
+    {
+        bundle.config.as_mut().unwrap().io_plan = Some(plan);
+    }
     if let Some(tap) = &cfg.tap {
         let m = bundle
             .connectivity
@@ -1822,8 +1838,10 @@ pub(super) fn layout(
     })
 }
 
-/// Signal I/O pin geometry (round-robin, or the explicit `io_plan`).
-pub(crate) fn io_pins(design: &Design, bundle: &PhysicalBundle) -> Result<Vec<IoPin>> {
+fn io_constraints_and_names(
+    design: &Design,
+    bundle: &PhysicalBundle,
+) -> Result<(IoConstraints, Vec<String>)> {
     let cfg = bundle
         .config
         .as_ref()
@@ -1876,6 +1894,16 @@ pub(crate) fn io_pins(design: &Design, bundle: &PhysicalBundle) -> Result<Vec<Io
         .filter(|p| !p.use_.is_supply())
         .flat_map(|p| p.bits.iter().cloned())
         .collect::<Vec<_>>();
+    Ok((io_constraints, names))
+}
+
+/// Signal I/O pin geometry (round-robin, or the explicit `io_plan`).
+pub(crate) fn io_pins(design: &Design, bundle: &PhysicalBundle) -> Result<Vec<IoPin>> {
+    let cfg = bundle
+        .config
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("physical config absent".into()))?;
+    let (io_constraints, names) = io_constraints_and_names(design, bundle)?;
     match &cfg.io_plan {
         Some(plan) => {
             rustroad_core::io::place_planned_io(&names, plan, &io_constraints, &IoLimits::default())
@@ -1883,6 +1911,498 @@ pub(crate) fn io_pins(design: &Design, bundle: &PhysicalBundle) -> Result<Vec<Io
         None => place_boundary_io(&names, &io_constraints, &IoLimits::default()),
     }
     .map_err(|e| Error::Invalid(e.to_string()))
+}
+
+/// Infer a connectivity-centroid nearest-side `IoPlan` via a fast bus-grouped
+/// initial global placement pass. Returns `None` if there are no signal I/Os.
+fn optimize_io_plan(
+    design: &Design,
+    bundle: &PhysicalBundle,
+    placed: &[Placed],
+    gap: i64,
+    limits: &Limits,
+) -> Result<Option<rustroad_core::io::IoPlan>> {
+    let (constraints, names) = io_constraints_and_names(design, bundle)?;
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let cfg = bundle.config.as_ref().unwrap();
+    let io_layer = layer(&bundle.technology, &cfg.io_layer)?;
+    let (x_track, y_track) = {
+        let o = io_layer.offset.unwrap_or([0, 0]);
+        let xt = io_layer
+            .pitch
+            .map(|p| p[0])
+            .filter(|&p| p > 0 && p % constraints.grid == 0 && o[0] % constraints.grid == 0)
+            .map(|p| [p, o[0]]);
+        let yt = io_layer
+            .pitch
+            .map(|p| p[1])
+            .filter(|&p| p > 0 && p % constraints.grid == 0 && o[1] % constraints.grid == 0)
+            .map(|p| [p, o[1]]);
+        let probe = rustroad_core::io::IoPlan {
+            west: Vec::new(),
+            east: Vec::new(),
+            south: Vec::new(),
+            north: Vec::new(),
+            x_track: xt,
+            y_track: yt,
+            targets: Default::default(),
+        };
+        let cap: usize =
+            rustroad_core::io::planned_capacity(&constraints, &probe, &IoLimits::default())
+                .map_or(0, |c| c.iter().sum());
+        if cap >= names.len() {
+            (xt, yt)
+        } else {
+            (None, None)
+        }
+    };
+    let probe = rustroad_core::io::IoPlan {
+        west: Vec::new(),
+        east: Vec::new(),
+        south: Vec::new(),
+        north: Vec::new(),
+        x_track,
+        y_track,
+        targets: Default::default(),
+    };
+    let caps = rustroad_core::io::planned_capacity(&constraints, &probe, &IoLimits::default())
+        .map_err(|e| Error::Invalid(e.to_string()))?;
+    let total_cap: usize = caps.iter().sum();
+    if total_cap < names.len() {
+        return Ok(None);
+    }
+
+    // 1. Bus-grouped initial I/O assignment (contiguous port bits stay together).
+    let mut init_sides: [Vec<String>; 4] = Default::default();
+    let target_per_side: [usize; 4] = std::array::from_fn(|s| {
+        ((names.len() as u128 * caps[s] as u128) / (total_cap as u128).max(1)) as usize
+    });
+    let mut cur_side = 0usize;
+    for name in &names {
+        while cur_side < 3
+            && (init_sides[cur_side].len() >= caps[cur_side]
+                || (init_sides[cur_side].len() >= target_per_side[cur_side]
+                    && init_sides[cur_side + 1..]
+                        .iter()
+                        .enumerate()
+                        .any(|(k, v)| v.len() < caps[cur_side + 1 + k])))
+        {
+            cur_side += 1;
+        }
+        if init_sides[cur_side].len() >= caps[cur_side] {
+            cur_side = (0..4)
+                .find(|&s| init_sides[s].len() < caps[s])
+                .ok_or_else(|| Error::Invalid("I/O capacity exhausted".into()))?;
+        }
+        init_sides[cur_side].push(name.clone());
+    }
+    let [west, east, south, north] = init_sides;
+    let init_plan = rustroad_core::io::IoPlan {
+        west,
+        east,
+        south,
+        north,
+        x_track,
+        y_track,
+        targets: Default::default(),
+    };
+    let init_io =
+        rustroad_core::io::place_planned_io(&names, &init_plan, &constraints, &IoLimits::default())
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+
+    // 2. Build a fast B2B placement problem using the bus-grouped initial I/Os.
+    let moving: Vec<usize> = design
+        .cells
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| c.fixed.is_none().then_some(i))
+        .collect();
+    if moving.is_empty() {
+        return Ok(Some(init_plan));
+    }
+    let mut variable = vec![None; placed.len()];
+    for (j, &i) in moving.iter().enumerate() {
+        variable[i] = Some(j as u32);
+    }
+    let model = &bundle.connectivity;
+    let bit_index: HashMap<&str, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+    let centre: HashMap<&str, [i64; 2]> = init_io
+        .iter()
+        .map(|p| {
+            (
+                p.name.as_str(),
+                [(p.rect.lx + p.rect.ux) / 2, (p.rect.ly + p.rect.uy) / 2],
+            )
+        })
+        .collect();
+    let mut nets: Vec<Vec<rustroad_core::place::PinRef>> = vec![Vec::new(); model.nets.len()];
+    let mut io_net_bits: Vec<Vec<usize>> = vec![Vec::new(); model.nets.len()];
+    let mut io_net_cells: Vec<Vec<usize>> = vec![Vec::new(); model.nets.len()];
+    let mut io_net_fixed: Vec<Vec<[i64; 2]>> = vec![Vec::new(); model.nets.len()];
+    for pin in &model.pins {
+        let Some(n) = pin.net else { continue };
+        let ni = n as usize;
+        if model.nets[ni].use_.is_supply() {
+            continue;
+        }
+        match pin.owner {
+            PinOwner::Instance { instance, terminal } => {
+                let m = &model.masters[model.instance_masters[instance as usize] as usize];
+                if m.pins[terminal as usize].use_.is_supply() {
+                    continue;
+                }
+                if (instance as usize) < placed.len() {
+                    if let Some(v) = variable[instance as usize] {
+                        nets[ni].push(rustroad_core::place::PinRef::Cell(v));
+                        io_net_cells[ni].push(v as usize);
+                    } else {
+                        let p = &placed[instance as usize];
+                        let at = fixed_pin_centre(
+                            design,
+                            &design.cells[instance as usize],
+                            p,
+                            &m.pins[terminal as usize],
+                        )?;
+                        nets[ni].push(rustroad_core::place::PinRef::Fixed(at));
+                        io_net_fixed[ni].push(at);
+                    }
+                }
+            }
+            PinOwner::Port { port, bit } => {
+                let name = &model.ports[port as usize].bits[bit as usize];
+                if let Some(&b) = bit_index.get(name.as_str()) {
+                    io_net_bits[ni].push(b);
+                }
+                if let Some(c) = centre.get(name.as_str()) {
+                    nets[ni].push(rustroad_core::place::PinRef::Fixed(*c));
+                }
+            }
+        }
+    }
+    nets.retain(|n| n.len() >= 2);
+    let widths: Vec<i64> = moving.iter().map(|&i| placed[i].width).collect();
+    let problem = rustroad_core::place::PlaceProblem {
+        weights: Vec::new(),
+        widths: widths.clone(),
+        row_height: design.site.height,
+        site: design.site.width,
+        gap,
+        nets,
+        intervals: free_intervals(design, bundle)?,
+    };
+    let fast_cfg = rustroad_core::place::PlaceConfig {
+        global_iterations: 6,
+        cg_iterations: 40,
+        detailed_passes: 0,
+        max_net_pins: 256,
+        electrostatic: None,
+        anchor_isolated: false,
+        retarget_isolated: false,
+        new_cells_first: false,
+        local_detail: false,
+        optimize_io: false,
+    };
+    let place_limits = rustroad_core::place::PlaceLimits {
+        max_cells: limits.max_cells,
+        max_pins: model
+            .pins
+            .len()
+            .max(rustroad_core::place::PlaceLimits::default().max_pins),
+        max_work: (design.cells.len() as u64)
+            .saturating_mul(20_000)
+            .max(5_000_000_000),
+    };
+    let Ok(seed_res) = rustroad_core::place::place(&problem, &fast_cfg, &place_limits) else {
+        return Ok(Some(init_plan));
+    };
+
+    // 3. Compute connected-cell centroids per signal I/O bit and assign nearest side
+    //    ordered by regret (second_best - best), with along-edge centroid targets.
+    let mut sum = vec![[0i128; 2]; names.len()];
+    let mut count = vec![0i128; names.len()];
+    for ni in 0..model.nets.len() {
+        if io_net_bits[ni].is_empty() {
+            continue;
+        }
+        for &c in &io_net_cells[ni] {
+            let cx = seed_res.positions[c][0] + widths[c] / 2;
+            let cy = seed_res.positions[c][1] + design.site.height / 2;
+            for &b in &io_net_bits[ni] {
+                sum[b][0] += i128::from(cx);
+                sum[b][1] += i128::from(cy);
+                count[b] += 1;
+            }
+        }
+        for &f in &io_net_fixed[ni] {
+            for &b in &io_net_bits[ni] {
+                sum[b][0] += i128::from(f[0]);
+                sum[b][1] += i128::from(f[1]);
+                count[b] += 1;
+            }
+        }
+    }
+    let core = design.core_area;
+    let middle = [(core.lx + core.ux) / 2, (core.ly + core.uy) / 2];
+    let centroid: Vec<[i64; 2]> = (0..names.len())
+        .map(|b| {
+            if count[b] == 0 {
+                middle
+            } else {
+                [(sum[b][0] / count[b]) as i64, (sum[b][1] / count[b]) as i64]
+            }
+        })
+        .collect();
+    let dist = |p: [i64; 2]| -> [i64; 4] {
+        [
+            p[0] - core.lx,
+            core.ux - p[0],
+            p[1] - core.ly,
+            core.uy - p[1],
+        ]
+    };
+    let mut order: Vec<usize> = (0..names.len()).collect();
+    order.sort_by_key(|&b| {
+        let mut v = dist(centroid[b]);
+        v.sort_unstable();
+        (std::cmp::Reverse(v[1] - v[0]), b)
+    });
+    let balanced_cap: [usize; 4] = std::array::from_fn(|s| {
+        let share = ((names.len() as u128 * caps[s] as u128) / (total_cap as u128).max(1)) as usize;
+        (share + share / 5 + 4).min(caps[s])
+    });
+    let mut sides: [Vec<usize>; 4] = Default::default();
+    for b in order {
+        let dv = dist(centroid[b]);
+        let mut ranked = [0usize, 1, 2, 3];
+        ranked.sort_by_key(|&s| (dv[s], s));
+        let Some(s) = ranked
+            .into_iter()
+            .find(|&s| sides[s].len() < balanced_cap[s])
+            .or_else(|| ranked.into_iter().find(|&s| sides[s].len() < caps[s]))
+        else {
+            return Ok(Some(init_plan));
+        };
+        sides[s].push(b);
+    }
+    let mut targets = std::collections::BTreeMap::new();
+    let mut lists: [Vec<String>; 4] = Default::default();
+    for (s, list) in sides.iter_mut().enumerate() {
+        let axis = usize::from(s < 2); // y for West/East, x for South/North
+        list.sort_by_key(|&b| (centroid[b][axis], b));
+        for &b in list.iter() {
+            targets.insert(names[b].clone(), centroid[b][axis]);
+            lists[s].push(names[b].clone());
+        }
+    }
+    let [west, east, south, north] = lists;
+    let plan = rustroad_core::io::IoPlan {
+        west,
+        east,
+        south,
+        north,
+        x_track,
+        y_track,
+        targets,
+    };
+    if rustroad_core::io::place_planned_io(&names, &plan, &constraints, &IoLimits::default())
+        .is_ok()
+    {
+        Ok(Some(plan))
+    } else {
+        Ok(Some(init_plan))
+    }
+}
+
+/// Re-optimize perimeter I/O pin assignments directly from final legalized cell positions.
+fn reoptimize_io_plan_from_placed(
+    design: &Design,
+    bundle: &PhysicalBundle,
+    placed: &[Placed],
+) -> Result<Option<rustroad_core::io::IoPlan>> {
+    let (constraints, names) = io_constraints_and_names(design, bundle)?;
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let cfg = bundle.config.as_ref().unwrap();
+    let io_layer = layer(&bundle.technology, &cfg.io_layer)?;
+    let (x_track, y_track) = {
+        let o = io_layer.offset.unwrap_or([0, 0]);
+        let xt = io_layer
+            .pitch
+            .map(|p| p[0])
+            .filter(|&p| p > 0 && p % constraints.grid == 0 && o[0] % constraints.grid == 0)
+            .map(|p| [p, o[0]]);
+        let yt = io_layer
+            .pitch
+            .map(|p| p[1])
+            .filter(|&p| p > 0 && p % constraints.grid == 0 && o[1] % constraints.grid == 0)
+            .map(|p| [p, o[1]]);
+        let probe = rustroad_core::io::IoPlan {
+            west: Vec::new(),
+            east: Vec::new(),
+            south: Vec::new(),
+            north: Vec::new(),
+            x_track: xt,
+            y_track: yt,
+            targets: Default::default(),
+        };
+        let cap: usize =
+            rustroad_core::io::planned_capacity(&constraints, &probe, &IoLimits::default())
+                .map_or(0, |c| c.iter().sum());
+        if cap >= names.len() {
+            (xt, yt)
+        } else {
+            (None, None)
+        }
+    };
+    let probe = rustroad_core::io::IoPlan {
+        west: Vec::new(),
+        east: Vec::new(),
+        south: Vec::new(),
+        north: Vec::new(),
+        x_track,
+        y_track,
+        targets: Default::default(),
+    };
+    let caps = rustroad_core::io::planned_capacity(&constraints, &probe, &IoLimits::default())
+        .map_err(|e| Error::Invalid(e.to_string()))?;
+    let total_cap: usize = caps.iter().sum();
+    if total_cap < names.len() {
+        return Ok(None);
+    }
+    let model = &bundle.connectivity;
+    let bit_index: HashMap<&str, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+    let mut io_net_bits: Vec<Vec<usize>> = vec![Vec::new(); model.nets.len()];
+    let mut io_net_pts: Vec<Vec<[i64; 2]>> = vec![Vec::new(); model.nets.len()];
+    for pin in &model.pins {
+        let Some(n) = pin.net else { continue };
+        let ni = n as usize;
+        if model.nets[ni].use_.is_supply() {
+            continue;
+        }
+        match pin.owner {
+            PinOwner::Instance { instance, terminal } => {
+                let m = &model.masters[model.instance_masters[instance as usize] as usize];
+                if m.pins[terminal as usize].use_.is_supply() {
+                    continue;
+                }
+                if (instance as usize) < placed.len() {
+                    let p = &placed[instance as usize];
+                    let at = if design.cells[instance as usize].fixed.is_some() {
+                        fixed_pin_centre(
+                            design,
+                            &design.cells[instance as usize],
+                            p,
+                            &m.pins[terminal as usize],
+                        )?
+                    } else {
+                        [p.x + p.width / 2, p.y + p.height / 2]
+                    };
+                    io_net_pts[ni].push(at);
+                }
+            }
+            PinOwner::Port { port, bit } => {
+                let name = &model.ports[port as usize].bits[bit as usize];
+                if let Some(&b) = bit_index.get(name.as_str()) {
+                    io_net_bits[ni].push(b);
+                }
+            }
+        }
+    }
+    let mut sum = vec![[0i128; 2]; names.len()];
+    let mut count = vec![0i128; names.len()];
+    for ni in 0..model.nets.len() {
+        if io_net_bits[ni].is_empty() {
+            continue;
+        }
+        for &pt in &io_net_pts[ni] {
+            for &b in &io_net_bits[ni] {
+                sum[b][0] += i128::from(pt[0]);
+                sum[b][1] += i128::from(pt[1]);
+                count[b] += 1;
+            }
+        }
+    }
+    let core = design.core_area;
+    let middle = [(core.lx + core.ux) / 2, (core.ly + core.uy) / 2];
+    let centroid: Vec<[i64; 2]> = (0..names.len())
+        .map(|b| {
+            if count[b] == 0 {
+                middle
+            } else {
+                [(sum[b][0] / count[b]) as i64, (sum[b][1] / count[b]) as i64]
+            }
+        })
+        .collect();
+    let dist = |p: [i64; 2]| -> [i64; 4] {
+        [
+            p[0] - core.lx,
+            core.ux - p[0],
+            p[1] - core.ly,
+            core.uy - p[1],
+        ]
+    };
+    let mut order: Vec<usize> = (0..names.len()).collect();
+    order.sort_by_key(|&b| {
+        let mut v = dist(centroid[b]);
+        v.sort_unstable();
+        (std::cmp::Reverse(v[1] - v[0]), b)
+    });
+    let balanced_cap: [usize; 4] = std::array::from_fn(|s| {
+        let share = ((names.len() as u128 * caps[s] as u128) / (total_cap as u128).max(1)) as usize;
+        (share + share / 5 + 4).min(caps[s])
+    });
+    let mut sides: [Vec<usize>; 4] = Default::default();
+    for b in order {
+        let dv = dist(centroid[b]);
+        let mut ranked = [0usize, 1, 2, 3];
+        ranked.sort_by_key(|&s| (dv[s], s));
+        let Some(s) = ranked
+            .into_iter()
+            .find(|&s| sides[s].len() < balanced_cap[s])
+            .or_else(|| ranked.into_iter().find(|&s| sides[s].len() < caps[s]))
+        else {
+            return Ok(None);
+        };
+        sides[s].push(b);
+    }
+    let mut targets = std::collections::BTreeMap::new();
+    let mut lists: [Vec<String>; 4] = Default::default();
+    for (s, list) in sides.iter_mut().enumerate() {
+        let axis = usize::from(s < 2);
+        list.sort_by_key(|&b| (centroid[b][axis], b));
+        for &b in list.iter() {
+            targets.insert(names[b].clone(), centroid[b][axis]);
+            lists[s].push(names[b].clone());
+        }
+    }
+    let [west, east, south, north] = lists;
+    let plan = rustroad_core::io::IoPlan {
+        west,
+        east,
+        south,
+        north,
+        x_track,
+        y_track,
+        targets,
+    };
+    if rustroad_core::io::place_planned_io(&names, &plan, &constraints, &IoLimits::default())
+        .is_ok()
+    {
+        Ok(Some(plan))
+    } else {
+        Ok(None)
+    }
 }
 
 fn tap_limits(design: &Design, cfg: &PhysicalConfig) -> rustroad_core::tap::TapLimits {

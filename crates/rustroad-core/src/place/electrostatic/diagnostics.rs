@@ -509,8 +509,7 @@ pub fn diagnose_cpu_ref(
     let preparation = admit_native_arithmetic(problem, context.core)?
         .checked_add(context.preparation_work)
         .ok_or_else(|| Error::Budget("diagnostic accumulated preparation work".into()))?;
-    let mut legacy = config.clone();
-    legacy.electrostatic = None;
+    let legacy = super::super::baseline_legacy_config(config);
     let legacy_limits = PlaceLimits {
         max_work: limits
             .max_work

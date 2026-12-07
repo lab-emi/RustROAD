@@ -11,7 +11,8 @@ pub struct Variant {
     pub leakage: Option<f64>,
     pub drive: Option<f64>,
     pub delay_ns: Option<f64>,
-    max_cap: Option<f64>,
+    pub(crate) max_cap: Option<f64>,
+    pub(crate) max_fanout: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -241,6 +242,12 @@ fn variant(cell: &Cell, lib: &Library, master: &Master) -> Variant {
         .filter(|c| *c > 0.0)
         .map(|c| c * lib.cap_unit_pf)
         .reduce(f64::min);
+    let max_fanout = cell
+        .outputs()
+        .filter_map(|p| p.max_fanout)
+        .filter(|f| *f > 0.0)
+        .reduce(f64::min)
+        .or(lib.default_max_fanout);
     Variant {
         name: cell.name.clone(),
         area: master.size[0] as f64 * master.size[1] as f64,
@@ -250,6 +257,7 @@ fn variant(cell: &Cell, lib: &Library, master: &Master) -> Variant {
         drive,
         delay_ns,
         max_cap,
+        max_fanout,
     }
 }
 

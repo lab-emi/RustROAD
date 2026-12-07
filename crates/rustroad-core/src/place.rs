@@ -126,6 +126,11 @@ pub struct PlaceConfig {
     /// legacy placer bit for bit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_detail: bool,
+    /// Unseeded placement without an explicit `io_plan`: run a fast initial
+    /// global pass with bus-grouped I/O to infer a connectivity-centroid
+    /// nearest-side `IoPlan` before the main placement.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optimize_io: bool,
 }
 fn default_global() -> usize {
     12
@@ -151,6 +156,7 @@ impl Default for PlaceConfig {
             retarget_isolated: false,
             new_cells_first: false,
             local_detail: false,
+            optimize_io: false,
         }
     }
 }
@@ -940,7 +946,8 @@ fn detailed(
         for v in &mut occ {
             v.sort_unstable();
         }
-        // 1. Swap neighbouring cells of equal width.
+        // 1. Swap neighbouring cells of equal width and reorder adjacent 3-cell
+        // windows (including unequal widths) for exact local HPWL reduction.
         for v in occ.iter_mut() {
             for j in 1..v.len() {
                 work.add(4)?;
@@ -961,8 +968,67 @@ fn detailed(
                     pos[b] = pb;
                 }
             }
+            if anchor.is_none() && v.len() >= 3 {
+                for j in 2..v.len() {
+                    let (a, b, c) = (v[j - 2].2, v[j - 1].2, v[j].2);
+                    let x0 = v[j - 2].0;
+                    let right_edge = v[j].0 + v[j].1;
+                    let packed =
+                        problem.widths[a] + problem.widths[b] + problem.widths[c] + 2 * gap;
+                    if x0 + packed > right_edge {
+                        continue;
+                    }
+                    // Only permute nearly adjacent triples and preserve all
+                    // existing inter-cell whitespace so pin congestion is never
+                    // artificially clumped.
+                    let extra = right_edge - (x0 + packed);
+                    if extra > 2 * problem.row_height {
+                        continue;
+                    }
+                    let pad1 = (extra / 2).div_euclid(problem.site) * problem.site;
+                    let pad2 = extra - pad1;
+                    work.add(12)?;
+                    let y = pos[a][1];
+                    let orig = [pos[a], pos[b], pos[c]];
+                    let orig_items = [v[j - 2], v[j - 1], v[j]];
+                    let mut best_cost = cost(pos, &[a, b, c], work)?;
+                    let mut best_perm: Option<[usize; 3]> = None;
+                    let perms = [[a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]];
+                    for perm in perms {
+                        let x1 = x0 + problem.widths[perm[0]] + gap + pad1;
+                        let x2 = x1 + problem.widths[perm[1]] + gap + pad2;
+                        pos[perm[0]] = [x0, y];
+                        pos[perm[1]] = [x1, y];
+                        pos[perm[2]] = [x2, y];
+                        let cand = cost(pos, &perm, work)?;
+                        if cand < best_cost {
+                            best_cost = cand;
+                            best_perm = Some(perm);
+                        }
+                    }
+                    if let Some(perm) = best_perm {
+                        let x1 = x0 + problem.widths[perm[0]] + gap + pad1;
+                        let x2 = x1 + problem.widths[perm[1]] + gap + pad2;
+                        pos[perm[0]] = [x0, y];
+                        pos[perm[1]] = [x1, y];
+                        pos[perm[2]] = [x2, y];
+                        v[j - 2] = (x0, problem.widths[perm[0]], perm[0]);
+                        v[j - 1] = (x1, problem.widths[perm[1]], perm[1]);
+                        v[j] = (x2, problem.widths[perm[2]], perm[2]);
+                        improved = true;
+                    } else {
+                        pos[a] = orig[0];
+                        pos[b] = orig[1];
+                        pos[c] = orig[2];
+                        v[j - 2] = orig_items[0];
+                        v[j - 1] = orig_items[1];
+                        v[j] = orig_items[2];
+                    }
+                }
+            }
         }
-        // 2. Move a cell to a free gap near the median of its nets.
+        // 2. Move a cell to a free gap or swap with an equal-width cell inside
+        // its optimal HPWL median window.
         for c in 0..n {
             work.add(nets_of[c].len() as u64 + 1)?;
             let mut xs = Vec::new();
@@ -997,8 +1063,10 @@ fn detailed(
             let (mx, my) = (xs[xs.len() / 2], ys[ys.len() / 2]);
             let w = problem.widths[c];
             let cur = find(pos[c]).unwrap();
-            // Candidate gaps in rows near my.
-            let mut best: Option<(u64, usize, i64)> = None;
+            // Best action ranked by strictly positive weighted-HPWL reduction `gain`.
+            let mut best_gap: Option<(u64, usize, i64)> = None;
+            let mut best_swap: Option<(u64, usize, usize, usize)> = None;
+            let mut swap_probes = 0usize;
             let before = cost(pos, &[c], work)?;
             let height = i128::from(problem.row_height);
             // How far a cell centre lies outside the move window of the
@@ -1083,8 +1151,34 @@ fn detailed(
                                 pos[c] = [x, v.y];
                                 let after = cost(pos, &[c], work)?;
                                 pos[c] = old;
-                                if after < before && best.is_none_or(|b| after < b.0) {
-                                    best = Some((after, i, x));
+                                if after < before {
+                                    let gain = before - after;
+                                    if best_gap.is_none_or(|b| gain > b.0) {
+                                        best_gap = Some((gain, i, x));
+                                    }
+                                }
+                            }
+                        }
+                        // Also evaluate equal-width global swaps inside the optimal window.
+                        if anchor.is_none()
+                            && swap_probes < 12
+                            && k < items.len()
+                            && items[k].1 == w
+                            && items[k].2 != c
+                        {
+                            let other = items[k].2;
+                            swap_probes += 1;
+                            let pair_before = cost(pos, &[c, other], work)?;
+                            let (pc, po) = (pos[c], pos[other]);
+                            pos[c] = po;
+                            pos[other] = pc;
+                            let pair_after = cost(pos, &[c, other], work)?;
+                            pos[c] = pc;
+                            pos[other] = po;
+                            if pair_after < pair_before {
+                                let gain = pair_before - pair_after;
+                                if best_swap.is_none_or(|b| gain > b.0) {
+                                    best_swap = Some((gain, i, k, other));
                                 }
                             }
                         }
@@ -1095,11 +1189,24 @@ fn detailed(
                 }
                 row_start = row_end;
             }
-            if let Some((_, i, x)) = best {
+            let gap_gain = best_gap.map_or(0, |b| b.0);
+            let swap_gain = best_swap.map_or(0, |b| b.0);
+            if gap_gain > 0 && gap_gain >= swap_gain {
+                let (_, i, x) = best_gap.unwrap();
                 occ[cur].retain(|e| e.2 != c);
                 pos[c] = [x, problem.intervals[i].y];
                 let at = occ[i].partition_point(|e| e.0 < x);
                 occ[i].insert(at, (x, w, c));
+                improved = true;
+            } else if swap_gain > 0 {
+                let (_, i, k, other) = best_swap.unwrap();
+                let (pc, po) = (pos[c], pos[other]);
+                pos[c] = po;
+                pos[other] = pc;
+                occ[i][k].2 = c;
+                if let Some(entry) = occ[cur].iter_mut().find(|e| e.2 == c && e.0 == pc[0]) {
+                    entry.2 = other;
+                }
                 improved = true;
             }
         }
@@ -1604,6 +1711,16 @@ pub fn place_in_region_with_device(
 ) -> Result<PlaceResult> {
     place_dispatch(problem, config, limits, Some(core), device)
 }
+pub(crate) fn baseline_legacy_config(config: &PlaceConfig) -> PlaceConfig {
+    let mut legacy = config.clone();
+    legacy.electrostatic = None;
+    if config.optimize_io {
+        legacy.detailed_passes = 0;
+        legacy.global_iterations = legacy.global_iterations.min(6);
+        legacy.cg_iterations = legacy.cg_iterations.min(60);
+    }
+    legacy
+}
 fn place_dispatch(
     problem: &PlaceProblem,
     config: &PlaceConfig,
@@ -1616,8 +1733,7 @@ fn place_dispatch(
     }
     let limits = electrostatic::bounded_limits(limits);
     validate(problem, config, &limits)?;
-    let mut legacy = config.clone();
-    legacy.electrostatic = None;
+    let legacy = baseline_legacy_config(config);
     let baseline = place_legacy(problem, &legacy, &limits)?;
     electrostatic::refine_with_device(problem, config, &limits, baseline, core, device)
 }
@@ -2187,6 +2303,7 @@ mod tests {
             retarget_isolated: false,
             new_cells_first: false,
             local_detail: false,
+            optimize_io: false,
         };
         let caps = PlaceLimits {
             max_work: 10_000_000,

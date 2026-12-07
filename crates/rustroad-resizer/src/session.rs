@@ -18,8 +18,8 @@ use ruststa::engine::analysis::{
 use ruststa::engine::delay::spef::ParasiticInput;
 use ruststa::engine::graph::TimingGraph;
 use ruststa::engine::incr::{
-    CornerBackwardState, NodeMapping, PriorAnalysis, PriorCorner, SessionNodeKey, SessionOptions,
-    TimingSession, propagate_backward_cone, session_node_keys,
+    CornerBackwardState, NodeMapping, PriorAnalysis, PriorCorner, SessionNodeKey,
+    propagate_backward_all, propagate_backward_cone, session_node_keys,
 };
 use ruststa::engine::input::constr::{CompiledConstraints, CornerLibs};
 use ruststa::engine::limits::LimitKind;
@@ -29,10 +29,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub(crate) struct Timing {
-    seed: TimingSession,
-    current: Option<Candidate>,
+    corner_libs: Vec<(String, Vec<Library>)>,
+    current: Candidate,
     sdc: Sdc,
     options: AnalysisOptions,
+    compute_backward: bool,
 }
 
 pub(crate) struct Candidate {
@@ -94,6 +95,7 @@ impl Timing {
             rc,
             limits,
             rusteda_compute::device::DeviceChoice::Cpu,
+            true,
         )
     }
 
@@ -104,6 +106,7 @@ impl Timing {
         rc: &mut RcTable,
         limits: &ResizerLimits,
         device: rusteda_compute::device::DeviceChoice,
+        compute_backward: bool,
     ) -> Result<Self> {
         use rusteda_compute::device::DeviceChoice;
         use ruststa::engine::prop::lower::BackendKind as StaBackendKind;
@@ -119,50 +122,80 @@ impl Timing {
             device: Some(device),
             max_limit_rows: limits.max_drv_rows,
             max_state_bytes: limits.max_timing_bytes,
+            concurrent_corners: true,
             ..AnalysisOptions::ideal()
         };
+        let keys = session_node_keys(&netlist);
+        let corners: Vec<_> = libs
+            .iter()
+            .map(|(name, corner_libs)| CornerLibs::new(name, corner_libs))
+            .collect();
         let names: Vec<_> = libs.iter().map(|(name, _)| name.clone()).collect();
-        let seed = with_rc(rc, options.clone(), &names, true, |analysis| {
-            TimingSession::with_options(
-                netlist,
-                libs,
-                sdc.clone(),
-                SessionOptions {
-                    analysis,
-                    intern_library_cells: false,
-                    backward: true,
-                },
+        let frozen = netlist.freeze();
+        let constraints = CompiledConstraints::compile(&sdc, &frozen, &corners)
+            .map_err(|e| timing_diags(e.diags))?;
+        let (analysis, record) = with_rc(rc, options.clone(), &names, false, |options| {
+            EngineAnalysis::analyze_with_shared_libs(
+                &frozen,
+                &corners,
+                None,
+                constraints,
+                &options,
+                Ctx::NONE,
+                Propagation::Full,
+                true,
             )
-            .map_err(Error::Timing)
+            .map_err(timing_diags)
         })?;
+        let backward = if compute_backward {
+            analysis
+                .corners
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    propagate_backward_all(
+                        &analysis.graph,
+                        &record.lowered[i],
+                        &c.propagated,
+                        &c.node_values,
+                        &c.endpoints.records,
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let checks = Checks::new(&keys, &analysis.corners)?;
+        let current = Candidate {
+            netlist,
+            state: CandidateState {
+                graph: analysis.graph,
+                corners: analysis.corners,
+                lowered: record.lowered,
+                backward,
+                keys,
+                forward_nodes: record.evaluated.iter().sum(),
+            },
+            checks,
+        };
         Ok(Self {
-            seed,
-            current: None,
+            corner_libs: libs,
+            current,
             sdc,
             options,
+            compute_backward,
         })
     }
 
     pub fn view(&self) -> TimingView<'_> {
-        if let Some(c) = &self.current {
-            TimingView {
-                nl: &c.netlist,
-                graph: &c.state.graph,
-                corners: &c.state.corners,
-                lowered: &c.state.lowered,
-                backward: &c.state.backward,
-                keys: &c.state.keys,
-            }
-        } else {
-            let state = self.seed.state();
-            TimingView {
-                nl: self.seed.netlist(),
-                graph: &state.graph,
-                corners: &state.corners,
-                lowered: &state.lowered,
-                backward: &state.backward,
-                keys: self.seed.node_keys(),
-            }
+        let c = &self.current;
+        TimingView {
+            nl: &c.netlist,
+            graph: &c.state.graph,
+            corners: &c.state.corners,
+            lowered: &c.state.lowered,
+            backward: &c.state.backward,
+            keys: &c.state.keys,
         }
     }
 
@@ -209,21 +242,66 @@ impl Timing {
         }
     }
 
+    /// Apply a batch of edits with pre-legalized placements in a single
+    /// incremental STA transaction.
+    pub fn try_edits(
+        &self,
+        estimate: &Estimate<'_>,
+        rc: &mut RcTable,
+        edits: &[Edit],
+        legal_after: &Legalizer,
+        placed_instances: &[&str],
+    ) -> Result<(Candidate, RcUndo)> {
+        let prior_view = self.view();
+        let mut nl = prior_view.nl.clone();
+        let mut touched = BTreeSet::new();
+        for edit in edits {
+            let applied = edits::apply(&mut nl, edit, &|name| {
+                estimate.model.masters.get(name).map(cell_pins)
+            })?;
+            touched.extend(applied.nets);
+        }
+        for &inst in placed_instances {
+            for design in [prior_view.nl, &nl] {
+                if let Some(id) = design.find_instance(inst) {
+                    for &p in &design.instance(id)?.connected {
+                        if let Some(Conn::Net(n)) = design.pin(p)?.conn {
+                            touched.insert(n);
+                        }
+                    }
+                }
+            }
+        }
+        let dirty = dirty_keys(&nl, &touched, estimate.model)?;
+        let patch = RcTable::estimate_edits(
+            estimate.model,
+            &nl,
+            legal_after,
+            None,
+            estimate.rates,
+            &touched,
+        )?;
+        let undo = rc.patch(patch);
+        match self.analyze(nl, rc, Some(dirty)) {
+            Ok(candidate) => Ok((candidate, undo)),
+            Err(e) => {
+                rc.rollback(undo);
+                Err(e)
+            }
+        }
+    }
+
     pub fn accept(&mut self, candidate: Candidate) {
-        self.current = Some(candidate);
+        self.current = candidate;
     }
 
     pub fn forward_nodes(&self) -> u64 {
-        self.current
-            .as_ref()
-            .map_or(self.seed.last_stats().forward_nodes_evaluated as u64, |c| {
-                c.state.forward_nodes
-            })
+        self.current.state.forward_nodes
     }
 
     // TimingSession's public edit API cannot replace its RC input. Use the
     // same public RustSTA cone engine with newly bound physical parasitics.
-    // The seed owns the parsed libraries, so no candidate clones or reloads them.
+    // `corner_libs` owns the parsed libraries, so no candidate clones or reloads them.
     fn analyze(
         &self,
         nl: GateNetlist,
@@ -260,14 +338,12 @@ impl Timing {
                 mapping,
             });
         let corners: Vec<_> = self
-            .seed
-            .corner_libs()
+            .corner_libs
             .iter()
             .map(|(name, libs)| CornerLibs::new(name, libs))
             .collect();
         let names: Vec<_> = self
-            .seed
-            .corner_libs()
+            .corner_libs
             .iter()
             .map(|(name, _)| name.clone())
             .collect();
@@ -290,7 +366,11 @@ impl Timing {
             )
             .map_err(timing_diags)
         })?;
-        let backward = backward_states(&old, &analysis, &record, mapping.as_ref());
+        let backward = if self.compute_backward {
+            backward_states(&old, &analysis, &record, mapping.as_ref())
+        } else {
+            Vec::new()
+        };
         let checks = Checks::new(&keys, &analysis.corners)?;
         let state = CandidateState {
             graph: analysis.graph,

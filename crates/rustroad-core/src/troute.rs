@@ -44,13 +44,15 @@ use crate::route_rules;
 use crate::route_search::{History, Search, State};
 use crate::routing::{
     Access, AccessEntry, Blockage, BuildFx, LayerRect, RouteInput, RouteLimits, RouteStats, Routes,
-    Soft, Spatial, Terminal, TrackPlan, Via, ViaPair, WIRE, Wire, access_table_at, budget,
-    contains, distance, expand, int, invalid, no_route, quartile_points, shifted, validate,
-    via_pairs, wire_rect,
+    Soft, Spatial, SpatialQueryScratch, Terminal, TrackPlan, Via, ViaPair, WIRE, Wire,
+    access_table_at, budget, contains, distance, expand, int, invalid, no_route, quartile_points,
+    shifted, validate, via_pairs, wire_rect,
 };
 use crate::{Rect, Result};
+use rayon::prelude::*;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const NONE: u32 = u32::MAX;
 /// Bytes per graph node held by the detailed search (cost, parent, move,
@@ -578,6 +580,79 @@ impl Graph {
         let t = g.tracks.binary_search(&c).ok()?;
         let s = g.stops.binary_search(&a).ok()?;
         Some(self.node(l, t, s))
+    }
+
+    /// Nearest on-graph node lying on axis-aligned segment `a..=b` of layer `l`
+    /// to `target`, handling both preferred-direction and wrong-way segments.
+    pub(super) fn nearest_on_segment(
+        &self,
+        l: usize,
+        a: [i64; 2],
+        b: [i64; 2],
+        target: [i64; 2],
+    ) -> Option<(u32, [i64; 2])> {
+        let g = &self.layers[l];
+        let mut best: Option<(u64, u32, [i64; 2])> = None;
+        let mut consider = |t: usize, s: usize| {
+            let pt = if g.vertical {
+                [g.tracks[t], g.stops[s]]
+            } else {
+                [g.stops[s], g.tracks[t]]
+            };
+            let dist = pt[0].abs_diff(target[0]) + pt[1].abs_diff(target[1]);
+            let node = self.node(l, t, s);
+            if best.is_none_or(|cur| (dist, node) < (cur.0, cur.1)) {
+                best = Some((dist, node, pt));
+            }
+        };
+        if g.vertical {
+            if a[0] == b[0] {
+                if let Ok(t) = g.tracks.binary_search(&a[0]) {
+                    let (lo, hi) = (a[1].min(b[1]), a[1].max(b[1]));
+                    let idx = g.stops.partition_point(|&v| v < target[1].clamp(lo, hi));
+                    if idx < g.stops.len() && g.stops[idx] <= hi && g.stops[idx] >= lo {
+                        consider(t, idx);
+                    }
+                    if idx > 0 && g.stops[idx - 1] >= lo && g.stops[idx - 1] <= hi {
+                        consider(t, idx - 1);
+                    }
+                }
+            } else if a[1] == b[1]
+                && let Ok(s) = g.stops.binary_search(&a[1])
+            {
+                let (lo, hi) = (a[0].min(b[0]), a[0].max(b[0]));
+                let idx = g.tracks.partition_point(|&v| v < target[0].clamp(lo, hi));
+                if idx < g.tracks.len() && g.tracks[idx] <= hi && g.tracks[idx] >= lo {
+                    consider(idx, s);
+                }
+                if idx > 0 && g.tracks[idx - 1] >= lo && g.tracks[idx - 1] <= hi {
+                    consider(idx - 1, s);
+                }
+            }
+        } else if a[1] == b[1] {
+            if let Ok(t) = g.tracks.binary_search(&a[1]) {
+                let (lo, hi) = (a[0].min(b[0]), a[0].max(b[0]));
+                let idx = g.stops.partition_point(|&v| v < target[0].clamp(lo, hi));
+                if idx < g.stops.len() && g.stops[idx] <= hi && g.stops[idx] >= lo {
+                    consider(t, idx);
+                }
+                if idx > 0 && g.stops[idx - 1] >= lo && g.stops[idx - 1] <= hi {
+                    consider(t, idx - 1);
+                }
+            }
+        } else if a[0] == b[0]
+            && let Ok(s) = g.stops.binary_search(&a[0])
+        {
+            let (lo, hi) = (a[1].min(b[1]), a[1].max(b[1]));
+            let idx = g.tracks.partition_point(|&v| v < target[1].clamp(lo, hi));
+            if idx < g.tracks.len() && g.tracks[idx] <= hi && g.tracks[idx] >= lo {
+                consider(idx, s);
+            }
+            if idx > 0 && g.tracks[idx - 1] >= lo && g.tracks[idx - 1] <= hi {
+                consider(idx - 1, s);
+            }
+        }
+        best.map(|(_, node, pt)| (node, pt))
     }
 
     /// Add the two stops bracketing the root's preferred-axis coordinate.
@@ -1114,41 +1189,174 @@ impl Cells {
     }
 }
 
-/// A committed pin escape: geometry plus the on-graph top node.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct Plan {
-    access: Access,
-    top: u32,
-    /// A further via at `top` would stack: the escape reaches it through a
-    /// via, or its own top-layer metal is below the layer's AREA.
-    top_via: bool,
-    /// Search-only via envelopes at the end of `shapes`.
-    portal_shapes: u8,
-    wires: Box<[Wire]>,
-    vias: Box<[Via]>,
-    shapes: Box<[usize]>,
+/// Uncommitted escape geometry produced by read-only parallel pin-access search.
+#[derive(Clone)]
+pub(super) struct RawPlan {
+    pub(super) access: Access,
+    pub(super) top: u32,
+    pub(super) top_via: bool,
+    pub(super) portal_shapes: u8,
+    pub(super) wires: Box<[Wire]>,
+    pub(super) vias: Box<[Via]>,
+    pub(super) blockages: Vec<Blockage>,
 }
 
-/// Local search lattice for one terminal's escape.
-struct Local {
+/// Uncommitted net route produced by read-only parallel detailed search.
+struct RawNetRoute {
+    wires: Vec<Wire>,
+    vias: Vec<Via>,
+    rects: Vec<(u32, Rect)>,
+}
+
+enum RawOutcome {
+    Routed(RawNetRoute),
+    Failed,
+    Limited { swap_first_two: bool },
+}
+
+/// Thread-local reusable buffers for read-only pin-access search.
+struct AccessScratch {
+    spatial: SpatialQueryScratch,
     xs: Vec<i64>,
     ys: Vec<i64>,
+    dx: Vec<u64>,
+    dy: Vec<u64>,
+    hops: Vec<u64>,
+    visited: Vec<(u64, u32, u32, u32)>,
+    epoch: u32,
+    heap: BinaryHeap<Reverse<(u64, u64, u32)>>,
+    pin_by_layer: Vec<Vec<Rect>>,
+    table_kinds: HashMap<(u32, [i64; 2]), usize, BuildFx>,
+    next: Vec<(u32, Option<usize>)>,
+    listed: Vec<usize>,
+    metal: Vec<Rect>,
 }
-impl Local {
-    fn id(&self, li: usize, p: [i64; 2]) -> Option<u32> {
-        let x = self.xs.binary_search(&p[0]).ok()?;
-        let y = self.ys.binary_search(&p[1]).ok()?;
-        Some((li * self.xs.len() * self.ys.len() + y * self.xs.len() + x) as u32)
+
+impl AccessScratch {
+    fn new(num_layers: usize) -> Self {
+        Self {
+            spatial: SpatialQueryScratch::default(),
+            xs: Vec::with_capacity(64),
+            ys: Vec::with_capacity(64),
+            dx: Vec::with_capacity(64),
+            dy: Vec::with_capacity(64),
+            hops: Vec::with_capacity(8),
+            visited: Vec::with_capacity(2048),
+            epoch: 0,
+            heap: BinaryHeap::with_capacity(256),
+            pin_by_layer: vec![Vec::new(); num_layers],
+            table_kinds: HashMap::with_hasher(BuildFx),
+            next: Vec::with_capacity(8),
+            listed: Vec::with_capacity(8),
+            metal: Vec::with_capacity(8),
+        }
     }
-    fn at(&self, id: u32) -> (usize, [i64; 2]) {
-        let i = id as usize;
-        let plane = self.xs.len() * self.ys.len();
-        let k = i % plane;
-        (
-            i / plane,
-            [self.xs[k % self.xs.len()], self.ys[k / self.xs.len()]],
-        )
+}
+
+fn pot_cost(dx: &[u64], dy: &[u64], hops: &[u64], id: u32) -> Result<u64> {
+    let pl = dx.len() * dy.len();
+    let cell = id as usize % pl;
+    dx[cell % dx.len()]
+        .checked_add(dy[cell / dx.len()])
+        .and_then(|d| d.checked_add(hops[id as usize / pl]))
+        .ok_or_else(|| budget("pin-access lower-bound cost"))
+}
+
+/// Thread-local scratch state for parallel read-only hard detailed routing.
+struct DetailWorker {
+    search: Search,
+    epoch: u32,
+    heap: crate::route_queue::Pending,
+    gmark: Vec<u32>,
+    gepoch: u32,
+    spatial_scratch: SpatialQueryScratch,
+    nbuf: Vec<(u32, Move)>,
+    via_kinds: Vec<usize>,
+}
+
+impl DetailWorker {
+    fn new(graph_len: usize, search_limit: usize, heap_limit: usize, cells_len: usize) -> Self {
+        Self {
+            search: Search::new_sparse(graph_len, search_limit),
+            epoch: 0,
+            heap: crate::route_queue::Pending::new(heap_limit),
+            gmark: vec![0; cells_len],
+            gepoch: 0,
+            spatial_scratch: SpatialQueryScratch::default(),
+            nbuf: Vec::with_capacity(8),
+            via_kinds: Vec::with_capacity(8),
+        }
     }
+
+    fn mark_region(&mut self, cells: &Cells, guide: &[u32], expand_by: Option<usize>) {
+        self.gepoch = self.gepoch.wrapping_add(1);
+        if self.gepoch == 0 {
+            self.gmark.fill(0);
+            self.gepoch = 1;
+        }
+        match expand_by {
+            None => {
+                for &c in guide {
+                    self.gmark[c as usize] = self.gepoch;
+                }
+            }
+            Some(m) => {
+                let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+                for &c in guide {
+                    let (x, y) = cells.xy(c);
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                }
+                let (x0, y0) = (x0.saturating_sub(m), y0.saturating_sub(m));
+                let (x1, y1) = ((x1 + m).min(cells.nx - 1), (y1 + m).min(cells.ny - 1));
+                for y in y0..=y1 {
+                    let row = y * cells.nx;
+                    for x in x0..=x1 {
+                        self.gmark[row + x] = self.gepoch;
+                    }
+                }
+            }
+        }
+    }
+
+    fn mark_region_corridor(&mut self, cells: &Cells, guide: &[u32], m: usize) {
+        self.gepoch = self.gepoch.wrapping_add(1);
+        if self.gepoch == 0 {
+            self.gmark.fill(0);
+            self.gepoch = 1;
+        }
+        for &c in guide {
+            let (x, y) = cells.xy(c);
+            let (x0, y0) = (x.saturating_sub(m), y.saturating_sub(m));
+            let (x1, y1) = ((x + m).min(cells.nx - 1), (y + m).min(cells.ny - 1));
+            for yy in y0..=y1 {
+                let row = yy * cells.nx;
+                for xx in x0..=x1 {
+                    self.gmark[row + xx] = self.gepoch;
+                }
+            }
+        }
+    }
+}
+
+/// A committed pin escape: geometry plus the on-graph top node.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct Plan {
+    pub(super) access: Access,
+    pub(super) top: u32,
+    /// A further via at `top` would stack: the escape reaches it through a
+    /// via, or its own top-layer metal is below the layer's AREA.
+    pub(super) top_via: bool,
+    /// Search-only via envelopes at the end of `shapes`.
+    pub(super) portal_shapes: u8,
+    pub(super) wires: Box<[Wire]>,
+    pub(super) vias: Box<[Via]>,
+    pub(super) shapes: Box<[usize]>,
+    /// True when the escape geometry is already carried by an imported prior
+    /// net route (lazy escape materialization if the net is rejected or ripped).
+    pub(super) prior_backed: bool,
 }
 
 fn nearest_axis(axis: &[i64], point: i64) -> u64 {
@@ -1159,22 +1367,6 @@ fn nearest_axis(axis: &[i64], point: i64) -> u64 {
         .map(|&x| point.abs_diff(x))
         .min()
         .unwrap_or(0)
-}
-
-struct AccessPotential {
-    dx: Vec<u64>,
-    dy: Vec<u64>,
-    hops: Vec<u64>,
-}
-impl AccessPotential {
-    fn cost(&self, id: u32) -> Result<u64> {
-        let plane = self.dx.len() * self.dy.len();
-        let cell = id as usize % plane;
-        self.dx[cell % self.dx.len()]
-            .checked_add(self.dy[cell / self.dx.len()])
-            .and_then(|d| d.checked_add(self.hops[id as usize / plane]))
-            .ok_or_else(|| budget("pin-access lower-bound cost"))
-    }
 }
 
 struct Router<'a> {
@@ -1211,10 +1403,9 @@ struct Router<'a> {
     wrong_way_override: Option<u64>,
     /// Terminals whose access portals were released (`RouteQor::release_portals`).
     portals_released: HashSet<u32, BuildFx>,
-    /// Pin access of the current terminal: where the net's other terminals
-    /// are (their escape tops once reserved, else their pin boxes). Empty
-    /// keeps the legacy cheapest-top choice.
-    access_hint: Vec<Rect>,
+    /// Skip requiring/reserving upper-layer access portals when reserving
+    /// escapes in the presence of already-routed prior/detailed wires.
+    pub(super) skip_portals: bool,
     /// Tests only: hinted terminals keep their hints after a failed escape
     /// (no fallback to the cheapest top), to reproduce the livelock the
     /// fallback removes.
@@ -1248,8 +1439,6 @@ struct Router<'a> {
     /// Minimum-run stack rule of the current net in ordinary searches:
     /// 0 off, 1 routed stacks (an escape stack only costs more), 2 both.
     area_level: u8,
-    /// Escape search in progress requires AREA-complete top metal.
-    escape_area: bool,
     access_entries: usize,
     access_cache_bytes: u64,
     /// Rule-repair notch zones by net: within them a relaxed net is searched
@@ -1382,12 +1571,7 @@ impl<'a> Router<'a> {
             input,
             plan,
             heuristic_weight_override: None,
-            close_expanded: plan
-                .single_owner_repair
-                .as_ref()
-                .and_then(|c| c.heuristic_weight)
-                .is_some()
-                && input.terminals.len() > 64,
+            close_expanded: input.terminals.len() > 64,
             last_search_touched_guide: false,
             query_indices_override: None,
             allowed_victim: None,
@@ -1409,7 +1593,7 @@ impl<'a> Router<'a> {
             bend_cost,
             wrong_way_override: None,
             portals_released: HashSet::with_hasher(BuildFx),
-            access_hint: Vec::new(),
+            skip_portals: false,
             #[cfg(test)]
             keep_hints_after_repair: false,
             #[cfg(test)]
@@ -1438,7 +1622,6 @@ impl<'a> Router<'a> {
             via_pad_ok: vec![vec![true; input.vias.len()]; input.layers.len()],
             min_run: vec![0; input.layers.len()],
             area_level: if plan.area_stacks { 2 } else { 0 },
-            escape_area: false,
             access_entries: 0,
             access_cache_bytes: 0,
             notch_zones: BTreeMap::new(),
@@ -1546,8 +1729,10 @@ impl<'a> Router<'a> {
 
     /// Protect one usable upward via while the rest of the pin escapes are
     /// reserved. Its envelope is search geometry only, never output metal.
-    fn access_portal(
-        &mut self,
+    fn access_portal_readonly(
+        &self,
+        scratch: &mut SpatialQueryScratch,
+        work: &mut usize,
         slot: usize,
         at: [i64; 2],
         net: u32,
@@ -1562,7 +1747,11 @@ impl<'a> Router<'a> {
                 if !incoming_ok && !self.via_pad_ok[layer][kind] {
                     continue;
                 }
-                if self.spatial.via_clear(kind, at, net)? {
+                if self
+                    .spatial
+                    .via_probe_with_scratch(scratch, work, kind, at, net)?
+                    .is_some()
+                {
                     return Ok(Some(kind));
                 }
             }
@@ -1633,12 +1822,82 @@ impl<'a> Router<'a> {
         out.into_iter().collect()
     }
 
-    /// Start points (layer, point, cost, table kinds) of one terminal.
+    /// Ensure the cached access table for `t` is present in `tables`.
+    /// Returns `Ok(true)` if the cache was cleared during insertion.
+    fn ensure_access_table(&mut self, t: &Terminal, tables: &mut AccessTables) -> Result<bool> {
+        let Some((class, origin)) = t.class else {
+            return Ok(false);
+        };
+        let on_graph = self.graph_points(&t.shapes);
+        let key = access_key(class, origin, &on_graph)?;
+        if tables.contains_key(&key) {
+            return Ok(false);
+        }
+        let c = &self.input.access_classes[class as usize];
+        let mut points: Vec<(u32, [i64; 2])> = bounded_points(&c.shapes, self.input.grid, None)?;
+        let known: HashSet<_, BuildFx> = points.iter().copied().collect();
+        for &r in &key.1 {
+            if !known.contains(&r) {
+                points.push(r);
+            }
+        }
+        let mut work = 0usize;
+        let table = access_table_at(
+            self.input,
+            &self.slots,
+            &self.pairs,
+            c,
+            &points,
+            &mut work,
+            self.limits,
+        )?;
+        let bytes = (table.capacity() * std::mem::size_of::<AccessEntry>()) as u64
+            + table
+                .iter()
+                .map(|e| (e.kinds.capacity() * std::mem::size_of::<usize>() + 16) as u64)
+                .sum::<u64>()
+            + (key.1.capacity() * std::mem::size_of::<(u32, [i64; 2])>()) as u64
+            + 256;
+        let cap = access_cache_limit(self.plan);
+        if bytes > cap {
+            return Err(budget("single pin access table memory limit"));
+        }
+        let mut cleared = false;
+        if self.access_cache_bytes.saturating_add(bytes) > cap {
+            self.spatial.work = self
+                .spatial
+                .work
+                .checked_add(self.access_entries)
+                .filter(|&n| n <= self.limits.max_comparisons)
+                .ok_or_else(|| budget("access cache work limit"))?;
+            tables.clear();
+            self.access_entries = 0;
+            self.access_cache_bytes = 0;
+            cleared = true;
+        }
+        self.access_entries = self
+            .access_entries
+            .checked_add(table.len())
+            .filter(|&n| n <= self.limits.max_segments)
+            .ok_or_else(|| budget("pin access cache-entry limit"))?;
+        self.spatial.work = self
+            .spatial
+            .work
+            .checked_add(work)
+            .filter(|&n| n <= self.limits.max_comparisons)
+            .ok_or_else(|| budget("routing comparison limit"))?;
+        self.access_cache_bytes += bytes;
+        tables.insert(key, table);
+        Ok(cleared)
+    }
+
+    /// Start points (layer, point, cost, table kinds) of one terminal using a
+    /// pre-populated read-only access table cache.
     #[allow(clippy::type_complexity)]
-    fn starts(
-        &mut self,
+    fn starts_readonly(
+        &self,
         t: &Terminal,
-        tables: &mut AccessTables,
+        tables: &AccessTables,
         with_via_kinds: bool,
     ) -> Result<Vec<(u32, [i64; 2], u64, Option<Vec<usize>>)>> {
         let step = self.input.step as u64;
@@ -1646,87 +1905,29 @@ impl<'a> Router<'a> {
         let on_graph = self.graph_points(&t.shapes);
         let mut starts = Vec::new();
         if let Some((class, origin)) = t.class {
-            // These are the exact inputs of the relative geometry computation.
-            // Unrelated upper-layer track phases must not fragment this cache.
             let key = access_key(class, origin, &on_graph)?;
-            if !tables.contains_key(&key) {
-                let c = &self.input.access_classes[class as usize];
-                let mut points: Vec<(u32, [i64; 2])> =
-                    bounded_points(&c.shapes, self.input.grid, None)?;
-                let known: BTreeSet<_> = points.iter().copied().collect();
-                for &r in &key.1 {
-                    if !known.contains(&r) {
-                        points.push(r);
+            if let Some(entries) = tables.get(&key) {
+                let allowed: HashSet<_, BuildFx> =
+                    generic.iter().chain(&on_graph).copied().collect();
+                let graph: HashSet<_, BuildFx> = on_graph.iter().copied().collect();
+                for e in entries {
+                    let p = [
+                        int(i128::from(e.at[0]) + i128::from(origin[0]))?,
+                        int(i128::from(e.at[1]) + i128::from(origin[1]))?,
+                    ];
+                    if allowed.contains(&(e.layer, p)) && contains(self.input.die, p) {
+                        let cost = match (graph.contains(&(e.layer, p)), e.fits) {
+                            (true, true) => 0,
+                            (false, false) => step,
+                            _ => step / 2,
+                        };
+                        starts.push((e.layer, p, cost, with_via_kinds.then(|| e.kinds.clone())));
                     }
-                }
-                let mut work = 0usize;
-                let table = access_table_at(
-                    self.input,
-                    &self.slots,
-                    &self.pairs,
-                    c,
-                    &points,
-                    &mut work,
-                    self.limits,
-                )?;
-                let bytes = (table.capacity() * std::mem::size_of::<AccessEntry>()) as u64
-                    + table
-                        .iter()
-                        .map(|e| (e.kinds.capacity() * std::mem::size_of::<usize>() + 16) as u64)
-                        .sum::<u64>()
-                    + (key.1.capacity() * std::mem::size_of::<(u32, [i64; 2])>()) as u64
-                    + 256;
-                let cap = access_cache_limit(self.plan);
-                if bytes > cap {
-                    return Err(budget("single pin access table memory limit"));
-                }
-                if self.access_cache_bytes.saturating_add(bytes) > cap {
-                    self.spatial.work = self
-                        .spatial
-                        .work
-                        .checked_add(self.access_entries)
-                        .filter(|&n| n <= self.limits.max_comparisons)
-                        .ok_or_else(|| budget("access cache work limit"))?;
-                    tables.clear();
-                    self.access_entries = 0;
-                    self.access_cache_bytes = 0;
-                }
-                self.access_entries = self
-                    .access_entries
-                    .checked_add(table.len())
-                    .filter(|&n| n <= self.limits.max_segments)
-                    .ok_or_else(|| budget("pin access cache-entry limit"))?;
-                self.spatial.work = self
-                    .spatial
-                    .work
-                    .checked_add(work)
-                    .filter(|&n| n <= self.limits.max_comparisons)
-                    .ok_or_else(|| budget("routing comparison limit"))?;
-                self.access_cache_bytes += bytes;
-                tables.insert(key.clone(), table);
-            }
-            let allowed: BTreeSet<_> = generic.iter().chain(&on_graph).copied().collect();
-            let graph: BTreeSet<_> = on_graph.iter().copied().collect();
-            for e in &tables[&key] {
-                let p = [
-                    int(i128::from(e.at[0]) + i128::from(origin[0]))?,
-                    int(i128::from(e.at[1]) + i128::from(origin[1]))?,
-                ];
-                if allowed.contains(&(e.layer, p)) && contains(self.input.die, p) {
-                    let cost = match (graph.contains(&(e.layer, p)), e.fits) {
-                        (true, true) => 0,
-                        (false, false) => step,
-                        _ => step / 2,
-                    };
-                    starts.push((e.layer, p, cost, with_via_kinds.then(|| e.kinds.clone())));
                 }
             }
         }
         if starts.is_empty() {
-            // Classless pins (I/O): on-graph points whose default-width
-            // square lies inside the pin first, so routed metal never forms
-            // a narrow neck with a partly covered pin edge.
-            let graph: BTreeSet<_> = on_graph.iter().copied().collect();
+            let graph: HashSet<_, BuildFx> = on_graph.iter().copied().collect();
             for &(l, p) in on_graph.iter().chain(&generic) {
                 if starts
                     .iter()
@@ -1759,6 +1960,60 @@ impl<'a> Router<'a> {
         Ok(starts)
     }
 
+    /// Start points (layer, point, cost, table kinds) of one terminal.
+    #[allow(clippy::type_complexity)]
+    fn starts(
+        &mut self,
+        t: &Terminal,
+        tables: &mut AccessTables,
+        with_via_kinds: bool,
+    ) -> Result<Vec<(u32, [i64; 2], u64, Option<Vec<usize>>)>> {
+        self.ensure_access_table(t, tables)?;
+        self.starts_readonly(t, tables, with_via_kinds)
+    }
+
+    fn commit_raw_plan(&mut self, raw: RawPlan) -> Result<Plan> {
+        let mut shapes = Vec::with_capacity(raw.blockages.len());
+        for blockage in raw.blockages {
+            shapes.push(self.spatial.add_fixed(blockage)?);
+        }
+        Ok(Plan {
+            access: raw.access,
+            top: raw.top,
+            top_via: raw.top_via,
+            portal_shapes: raw.portal_shapes,
+            wires: raw.wires,
+            vias: raw.vias,
+            shapes: shapes.into_boxed_slice(),
+            prior_backed: false,
+        })
+    }
+
+    /// Materialize real escape plans for any terminal of a net whose escape
+    /// was lazily backed by a prior route (e.g. if the prior route was
+    /// rejected or ripped up during repair).
+    fn ensure_net_plans(
+        &mut self,
+        terminals: &[&'a Terminal],
+        plans: &mut HashMap<u32, Plan>,
+        retained_records: usize,
+    ) -> Result<()> {
+        let missing: Vec<&'a Terminal> = terminals
+            .iter()
+            .copied()
+            .filter(|t| plans.get(&t.pin).is_some_and(|p| p.prior_backed))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let prev = self.skip_portals;
+        self.skip_portals = true;
+        let reserved = self.reserve_after(&missing, retained_records);
+        self.skip_portals = prev;
+        plans.extend(reserved?);
+        Ok(())
+    }
+
     /// Escape search whose metal above the pin layer stays off `avoid`, the
     /// landing footprints of neighbouring pins that this escape displaced.
     /// With `area_stacks`, an escape whose own top metal meets AREA is tried
@@ -1768,34 +2023,111 @@ impl<'a> Router<'a> {
         t: &Terminal,
         tables: &mut AccessTables,
         avoid: &[LayerRect],
+        hint: &[Rect],
         preferred_slot: Option<usize>,
     ) -> Result<Option<Plan>> {
-        let normal_slot = self.graph.slot[&self.input.access_layer];
-        for slot in [preferred_slot, Some(normal_slot)].into_iter().flatten() {
-            if self.plan.area_stacks {
-                self.escape_area = true;
-                let plan = self.escape_search(t, tables, avoid, slot);
-                self.escape_area = false;
-                if let Some(plan) = plan? {
-                    return Ok(Some(plan));
-                }
-            }
-            if let Some(plan) = self.escape_search(t, tables, avoid, slot)? {
-                return Ok(Some(plan));
-            }
+        self.ensure_access_table(t, tables)?;
+        let mut scratch = AccessScratch::new(self.input.layers.len());
+        let base_work = self.spatial.work;
+        let base_exp = self.expansions;
+        let (raw, work_delta, exp_delta) = self.escape_avoiding_readonly(
+            &mut scratch,
+            base_work,
+            base_exp,
+            t,
+            tables,
+            avoid,
+            hint,
+            preferred_slot,
+        )?;
+        self.spatial.work = self
+            .spatial
+            .work
+            .checked_add(work_delta)
+            .filter(|&w| w <= self.limits.max_comparisons)
+            .ok_or_else(|| budget("routing comparison limit"))?;
+        self.expansions = self
+            .expansions
+            .checked_add(exp_delta)
+            .filter(|&e| e <= self.limits.max_expansions)
+            .ok_or_else(|| {
+                budget(&format!(
+                    "routing expansion limit: total pin access, pin {} net {}",
+                    t.pin, t.net
+                ))
+            })?;
+        match raw {
+            Some(raw) => Ok(Some(self.commit_raw_plan(raw)?)),
+            None => Ok(None),
         }
-        Ok(None)
     }
 
-    fn escape_search(
-        &mut self,
+    #[allow(clippy::too_many_arguments)]
+    fn escape_avoiding_readonly(
+        &self,
+        scratch: &mut AccessScratch,
+        base_work: usize,
+        base_exp: usize,
         t: &Terminal,
-        tables: &mut AccessTables,
+        tables: &AccessTables,
         avoid: &[LayerRect],
+        hint: &[Rect],
+        preferred_slot: Option<usize>,
+    ) -> Result<(Option<RawPlan>, usize, usize)> {
+        let normal_slot = self.graph.slot[&self.input.access_layer];
+        let mut work = base_work;
+        let mut exp_delta = 0usize;
+        for slot in [preferred_slot, Some(normal_slot)].into_iter().flatten() {
+            if self.plan.area_stacks
+                && let Some(plan) = self.escape_search_readonly(
+                    scratch,
+                    &mut work,
+                    &mut exp_delta,
+                    base_exp,
+                    t,
+                    tables,
+                    avoid,
+                    hint,
+                    slot,
+                    true,
+                )?
+            {
+                return Ok((Some(plan), work - base_work, exp_delta));
+            }
+            if let Some(plan) = self.escape_search_readonly(
+                scratch,
+                &mut work,
+                &mut exp_delta,
+                base_exp,
+                t,
+                tables,
+                avoid,
+                hint,
+                slot,
+                false,
+            )? {
+                return Ok((Some(plan), work - base_work, exp_delta));
+            }
+        }
+        Ok((None, work - base_work, exp_delta))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn escape_search_readonly(
+        &self,
+        scratch: &mut AccessScratch,
+        work: &mut usize,
+        exp_delta: &mut usize,
+        base_exp: usize,
+        t: &Terminal,
+        tables: &AccessTables,
+        avoid: &[LayerRect],
+        hint: &[Rect],
         access_slot: usize,
-    ) -> Result<Option<Plan>> {
+        require_area: bool,
+    ) -> Result<Option<RawPlan>> {
         let input = self.input;
-        let starts = self.starts(t, tables, true)?;
+        let starts = self.starts_readonly(t, tables, true)?;
         if starts.is_empty() {
             return Ok(None);
         }
@@ -1825,68 +2157,101 @@ impl<'a> Router<'a> {
             },
             reach,
         )?;
-        let mut xs = BTreeSet::new();
-        let mut ys = BTreeSet::new();
+        scratch.xs.clear();
+        scratch.ys.clear();
         for s in &starts {
-            xs.insert(s.1[0]);
-            ys.insert(s.1[1]);
+            scratch.xs.push(s.1[0]);
+            scratch.ys.push(s.1[1]);
         }
         for &l in &slots {
             let g = &self.graph.layers[l];
             let (cs, ss) = (&g.tracks, &g.stops);
             let (xv, yv) = if g.vertical { (cs, ss) } else { (ss, cs) };
-            // A local escape must not scan the full-chip axes for every pin.
             let x0 = xv.partition_point(|&x| x < bounds.lx);
             let x1 = xv.partition_point(|&x| x <= bounds.ux);
             let y0 = yv.partition_point(|&y| y < bounds.ly);
             let y1 = yv.partition_point(|&y| y <= bounds.uy);
-            xs.extend(xv[x0..x1].iter().copied());
-            ys.extend(yv[y0..y1].iter().copied());
+            scratch.xs.extend_from_slice(&xv[x0..x1]);
+            scratch.ys.extend_from_slice(&yv[y0..y1]);
         }
-        let local = Local {
-            xs: xs.into_iter().collect(),
-            ys: ys.into_iter().collect(),
-        };
+        scratch.xs.sort_unstable();
+        scratch.xs.dedup();
+        scratch.ys.sort_unstable();
+        scratch.ys.dedup();
         let goal = &self.graph.layers[goal_slot];
         let (gx, gy) = if goal.vertical {
             (&goal.tracks, &goal.stops)
         } else {
             (&goal.stops, &goal.tracks)
         };
-        let potential = AccessPotential {
-            dx: local.xs.iter().map(|&x| nearest_axis(gx, x)).collect(),
-            dy: local.ys.iter().map(|&y| nearest_axis(gy, y)).collect(),
-            hops: slots
-                .iter()
-                .map(|&s| {
-                    let n = self.access_hops[s][goal_slot];
-                    if n == u16::MAX {
-                        Ok(0)
-                    } else {
-                        u64::from(n)
-                            .checked_mul(input.step as u64)
-                            .ok_or_else(|| budget("pin-access layer-hop cost"))
-                    }
-                })
-                .collect::<Result<_>>()?,
-        };
-        let plane = local.xs.len() * local.ys.len();
-        if plane.saturating_mul(slots.len()) > self.limits.max_grid_nodes {
+        scratch.dx.clear();
+        scratch
+            .dx
+            .extend(scratch.xs.iter().map(|&x| nearest_axis(gx, x)));
+        scratch.dy.clear();
+        scratch
+            .dy
+            .extend(scratch.ys.iter().map(|&y| nearest_axis(gy, y)));
+        scratch.hops.clear();
+        for &s in &slots {
+            let n = self.access_hops[s][goal_slot];
+            let h = if n == u16::MAX {
+                0
+            } else {
+                u64::from(n)
+                    .checked_mul(input.step as u64)
+                    .ok_or_else(|| budget("pin-access layer-hop cost"))?
+            };
+            scratch.hops.push(h);
+        }
+        let nx = scratch.xs.len();
+        let ny = scratch.ys.len();
+        let plane = nx * ny;
+        let local_len = plane.saturating_mul(slots.len());
+        if local_len > self.limits.max_grid_nodes {
             return Err(budget("pin access lattice"));
         }
-        let pin_shapes = |l: u32| -> Vec<Rect> {
-            t.shapes
-                .iter()
-                .filter(|s| s.layer == l)
-                .map(|s| s.rect)
-                .collect()
+        if scratch.pin_by_layer.len() < input.layers.len() {
+            scratch
+                .pin_by_layer
+                .resize_with(input.layers.len(), Vec::new);
+        }
+        for slot_shapes in &mut scratch.pin_by_layer {
+            slot_shapes.clear();
+        }
+        for s in &t.shapes {
+            if let Some(slot_shapes) = scratch.pin_by_layer.get_mut(s.layer as usize) {
+                slot_shapes.push(s.rect);
+            }
+        }
+        scratch.table_kinds.clear();
+        for (si, (l, p, _, k)) in starts.iter().enumerate() {
+            if k.is_some() {
+                scratch.table_kinds.insert((*l, *p), si);
+            }
+        }
+        scratch.heap.clear();
+        scratch.epoch = scratch.epoch.wrapping_add(1);
+        if scratch.epoch == 0 {
+            scratch.visited.fill((u64::MAX, NONE, WIRE, 0));
+            scratch.epoch = 1;
+        }
+        if scratch.visited.len() < local_len {
+            scratch.visited.resize(local_len, (u64::MAX, NONE, WIRE, 0));
+        }
+        let epoch = scratch.epoch;
+        let local_id = |xs: &[i64], ys: &[i64], li: usize, p: [i64; 2]| -> Option<u32> {
+            let x = xs.binary_search(&p[0]).ok()?;
+            let y = ys.binary_search(&p[1]).ok()?;
+            Some((li * xs.len() * ys.len() + y * xs.len() + x) as u32)
         };
-        let table_kinds: HashMap<(u32, [i64; 2]), Vec<usize>> = starts
-            .iter()
-            .filter_map(|(l, p, _, k)| k.clone().map(|k| ((*l, *p), k)))
-            .collect();
-        let mut heap = BinaryHeap::new();
-        let mut visited = HashMap::<u32, (u64, u32, u32), BuildFx>::with_hasher(BuildFx);
+        let local_at = |xs: &[i64], ys: &[i64], id: u32| -> (usize, [i64; 2]) {
+            let i = id as usize;
+            let pl = xs.len() * ys.len();
+            let k = i % pl;
+            (i / pl, [xs[k % xs.len()], ys[k / xs.len()]])
+        };
+        let mut visited_count = 0usize;
         for (layer, at, cost, _) in &starts {
             let Some(&gs) = self.graph.slot.get(layer) else {
                 continue;
@@ -1901,59 +2266,83 @@ impl<'a> Router<'a> {
                 ux: at[0] + half,
                 uy: at[1] + half,
             };
-            if self.spatial.clear(*layer, r, t.net)? {
-                let id = local.id(li, *at).unwrap();
-                if visited.get(&id).is_none_or(|v| v.0 > *cost) {
-                    visited.insert(id, (*cost, NONE, WIRE));
-                    heap.push(Reverse((
-                        cost.saturating_add(potential.cost(id)?),
+            if self
+                .spatial
+                .probe_with_scratch(&mut scratch.spatial, work, *layer, r, t.net)?
+                .is_some()
+            {
+                let id = local_id(&scratch.xs, &scratch.ys, li, *at).unwrap();
+                let entry = &mut scratch.visited[id as usize];
+                let old_cost = if entry.3 == epoch { entry.0 } else { u64::MAX };
+                if old_cost > *cost {
+                    if old_cost == u64::MAX {
+                        visited_count += 1;
+                    }
+                    *entry = (*cost, NONE, WIRE, epoch);
+                    scratch.heap.push(Reverse((
+                        cost.saturating_add(pot_cost(&scratch.dx, &scratch.dy, &scratch.hops, id)?),
                         *cost,
                         id,
                     )));
                 }
             }
         }
+        let hint_slack = (input.step as u64).clamp(420, ACCESS_HINT_SLACK);
         let mut found = None;
         let mut search = 0usize;
-        // Net-aware choice (opt-in): among the legal tops within
-        // `ACCESS_HINT_SLACK` of the cheapest, take the one nearest the net's
-        // other terminals (twice their L1 distance added to the cost), so
-        // two pins that can share a track land on it. Ties: cost, then id.
-        let hint = self.access_hint.clone();
         let mut first_goal: Option<u64> = None;
         let mut best_goal: Option<((u64, u64, u32), Option<usize>)> = None;
-        while let Some(Reverse((priority, cost, id))) = heap.pop() {
-            if first_goal.is_some_and(|c| priority > c.saturating_add(ACCESS_HINT_SLACK)) {
+        while let Some(Reverse((priority, cost, id))) = scratch.heap.pop() {
+            if first_goal.is_some_and(|c| priority > c.saturating_add(hint_slack)) {
                 break;
             }
-            if visited[&id].0 != cost {
+            let cur_v = scratch.visited[id as usize];
+            if cur_v.3 != epoch || cur_v.0 != cost {
                 continue;
             }
-            let (li, at) = local.at(id);
+            let (li, at) = local_at(&scratch.xs, &scratch.ys, id);
+            if self.plan.wrong_way_factor >= 1
+                && let (Some(fg), Some(((best_key, _, _), _))) = (first_goal, best_goal)
+            {
+                let near_at = hint
+                    .iter()
+                    .map(|r| {
+                        at[0].abs_diff(at[0].clamp(r.lx, r.ux))
+                            + at[1].abs_diff(at[1].clamp(r.ly, r.uy))
+                    })
+                    .min()
+                    .unwrap_or(0);
+                let c_max = u128::from(fg.saturating_add(hint_slack));
+                let lhs =
+                    2u128 * (u128::from(cost) + u128::from(scratch.hops[li]) + u128::from(near_at));
+                if lhs > u128::from(best_key) + c_max {
+                    continue;
+                }
+            }
             if slots[li] == goal_slot && self.graph.find(goal_slot, at).is_some() {
-                let needs_portal = !above && self.graph.pairs.iter().any(|p| p.lower == goal_slot);
-                let incoming = visited[&id].2;
+                let needs_portal = !self.skip_portals
+                    && !above
+                    && self.graph.pairs.iter().any(|p| p.lower == goal_slot);
+                let incoming = cur_v.2;
                 let goal_layer = self.graph.layers[goal_slot].layer;
-                let enough = if self.escape_area && !self.stack_ok[goal_layer as usize] {
-                    // The top metal itself must meet AREA: a short off-track
-                    // jog is a wire, not enough metal for a later via.
-                    let mut metal = Vec::new();
+                let enough = if require_area && !self.stack_ok[goal_layer as usize] {
+                    scratch.metal.clear();
                     let mut cur = id;
                     for _ in 0..64 {
-                        let (_, parent, kind) = visited[&cur];
+                        let (_, parent, kind, _) = scratch.visited[cur as usize];
                         if parent == NONE {
                             break;
                         }
-                        let (cl, cp) = local.at(cur);
+                        let (cl, cp) = local_at(&scratch.xs, &scratch.ys, cur);
                         if slots[cl] != goal_slot {
                             break;
                         }
                         if kind == WIRE {
-                            metal.push(wire_rect(
+                            scratch.metal.push(wire_rect(
                                 &Wire {
                                     net: t.net,
                                     layer: goal_layer,
-                                    start: local.at(parent).1,
+                                    start: local_at(&scratch.xs, &scratch.ys, parent).1,
                                     end: cp,
                                 },
                                 self.width(goal_layer),
@@ -1961,7 +2350,7 @@ impl<'a> Router<'a> {
                         } else {
                             for pad in &input.vias[kind as usize].shapes {
                                 if pad.layer == goal_layer {
-                                    metal.push(shifted(pad.rect, cp)?);
+                                    scratch.metal.push(shifted(pad.rect, cp)?);
                                 }
                             }
                             break;
@@ -1971,8 +2360,8 @@ impl<'a> Router<'a> {
                     match input.layers[goal_layer as usize].min_area {
                         Some(min) => {
                             route_rules::union_area(
-                                &metal,
-                                &mut self.spatial.work,
+                                &scratch.metal,
+                                work,
                                 self.limits.max_comparisons,
                             )? >= i128::from(min)
                         }
@@ -1982,7 +2371,14 @@ impl<'a> Router<'a> {
                     incoming == WIRE || self.via_pad_ok[goal_layer as usize][incoming as usize]
                 };
                 let portal = if needs_portal {
-                    self.access_portal(goal_slot, at, t.net, enough)?
+                    self.access_portal_readonly(
+                        &mut scratch.spatial,
+                        work,
+                        goal_slot,
+                        at,
+                        t.net,
+                        enough,
+                    )?
                 } else {
                     None
                 };
@@ -2011,28 +2407,34 @@ impl<'a> Router<'a> {
             {
                 break;
             }
-            self.tick(&mut search, "pin access", t.pin, t.net)?;
+            search += 1;
+            *exp_delta += 1;
+            if search > self.limits.max_search_expansions {
+                return Err(budget(&format!(
+                    "routing expansion limit: per-search pin access, pin {} net {}",
+                    t.pin, t.net
+                )));
+            }
+            if base_exp.saturating_add(*exp_delta) > self.limits.max_expansions {
+                return Err(budget(&format!(
+                    "routing expansion limit: total pin access, pin {} net {}",
+                    t.pin, t.net
+                )));
+            }
             let layer = self.graph.layers[slots[li]].layer;
             let short_run = if slots[li] == pin_slot || self.stack_ok[layer as usize] {
                 false
             } else {
                 let need = self.min_run[layer as usize];
                 let mut cur = id;
-                let origin = local.at(id).1;
+                let origin = at;
                 let mut short = true;
-                // Intermediate escape metal is fixed during later detail
-                // repair, so it must already have enough area before another
-                // via leaves it. Coordinate extent times wire width is a
-                // lower bound on its union area; total path length would
-                // overcount overlapping metal in short bends.
                 for _ in 0..64 {
-                    self.spatial.work = self
-                        .spatial
-                        .work
+                    *work = work
                         .checked_add(1)
                         .filter(|&n| n <= self.limits.max_comparisons)
                         .ok_or_else(|| budget("pin access area work"))?;
-                    let (_, parent, kind) = visited[&cur];
+                    let (_, parent, kind, _) = scratch.visited[cur as usize];
                     if parent == NONE {
                         short = false;
                         break;
@@ -2041,7 +2443,7 @@ impl<'a> Router<'a> {
                         short = !self.via_pad_ok[layer as usize][kind as usize];
                         break;
                     }
-                    let point = local.at(parent).1;
+                    let point = local_at(&scratch.xs, &scratch.ys, parent).1;
                     if origin[0]
                         .abs_diff(point[0])
                         .max(origin[1].abs_diff(point[1]))
@@ -2054,22 +2456,20 @@ impl<'a> Router<'a> {
                 }
                 short
             };
-            let (xi, yi) = (
-                local.xs.binary_search(&at[0]).unwrap(),
-                local.ys.binary_search(&at[1]).unwrap(),
-            );
-            let mut next: Vec<(u32, Option<usize>)> = Vec::with_capacity(6);
+            let cell = id as usize % plane;
+            let (xi, yi) = (cell % nx, cell / nx);
+            scratch.next.clear();
             if xi > 0 {
-                next.push((id - 1, None));
+                scratch.next.push((id - 1, None));
             }
-            if xi + 1 < local.xs.len() {
-                next.push((id + 1, None));
+            if xi + 1 < nx {
+                scratch.next.push((id + 1, None));
             }
             if yi > 0 {
-                next.push((id - local.xs.len() as u32, None));
+                scratch.next.push((id - nx as u32, None));
             }
-            if yi + 1 < local.ys.len() {
-                next.push((id + local.xs.len() as u32, None));
+            if yi + 1 < ny {
+                scratch.next.push((id + nx as u32, None));
             }
             for (pi, p) in self.pairs.iter().enumerate() {
                 let other = if p.lower == layer {
@@ -2083,11 +2483,14 @@ impl<'a> Router<'a> {
                     continue;
                 };
                 if let Some(oi) = slots.iter().position(|s| *s == os) {
-                    next.push((local.id(oi, at).unwrap(), Some(pi)));
+                    scratch
+                        .next
+                        .push(((oi * plane + yi * nx + xi) as u32, Some(pi)));
                 }
             }
-            for (nid, via) in next {
-                let (_, q) = local.at(nid);
+            for ni in 0..scratch.next.len() {
+                let (nid, via) = scratch.next[ni];
+                let (_, q) = local_at(&scratch.xs, &scratch.ys, nid);
                 if !contains(bounds, q) {
                     continue;
                 }
@@ -2102,22 +2505,63 @@ impl<'a> Router<'a> {
                 let nc = cost
                     .checked_add(length)
                     .ok_or_else(|| budget("access cost overflow"))?;
-                if visited.get(&nid).is_some_and(|v| v.0 <= nc) {
+                let old_nv = scratch.visited[nid as usize];
+                if old_nv.3 == epoch && old_nv.0 <= nc {
                     continue;
+                }
+                let next_prio =
+                    nc.saturating_add(pot_cost(&scratch.dx, &scratch.dy, &scratch.hops, nid)?);
+                if let Some(fg) = first_goal {
+                    let c_max_u64 = fg.saturating_add(hint_slack);
+                    if next_prio > c_max_u64 {
+                        continue;
+                    }
+                    if self.plan.wrong_way_factor >= 1
+                        && let Some(((best_key, _, _), _)) = best_goal
+                    {
+                        let nli = nid as usize / plane;
+                        let near_q = hint
+                            .iter()
+                            .map(|r| {
+                                q[0].abs_diff(q[0].clamp(r.lx, r.ux))
+                                    + q[1].abs_diff(q[1].clamp(r.ly, r.uy))
+                            })
+                            .min()
+                            .unwrap_or(0);
+                        let lhs = 2u128
+                            * (u128::from(nc) + u128::from(scratch.hops[nli]) + u128::from(near_q));
+                        if lhs > u128::from(best_key) + u128::from(c_max_u64) {
+                            continue;
+                        }
+                    }
                 }
                 let kind = if let Some(pi) = via {
                     let pair = &self.pairs[pi];
-                    let mut listed: Vec<usize> = match table_kinds.get(&(layer, at)) {
-                        Some(ks) if pair.lower == layer => ks
-                            .iter()
-                            .copied()
-                            .filter(|k| pair.kinds.contains(k))
-                            .collect(),
-                        _ => pair.kinds.clone(),
+                    let (_, parent, incoming, _) = scratch.visited[id as usize];
+                    let direction = if parent == NONE {
+                        None
+                    } else if incoming == WIRE {
+                        Some(local_at(&scratch.xs, &scratch.ys, parent).1[0] == at[0])
+                    } else {
+                        self.pad_direction(incoming as usize, layer)
                     };
-                    self.spatial.work = self
-                        .spatial
-                        .work
+                    let pre_sorted =
+                        pair.escape_kinds(pair.lower == layer, self.plan.area_stacks, direction);
+                    let listed: &[usize] = match scratch.table_kinds.get(&(layer, at)) {
+                        Some(&si) if pair.lower == layer => {
+                            scratch.listed.clear();
+                            if let Some(ks) = starts[si].3.as_deref() {
+                                for &k in pre_sorted {
+                                    if ks.contains(&k) {
+                                        scratch.listed.push(k);
+                                    }
+                                }
+                            }
+                            &scratch.listed
+                        }
+                        _ => pre_sorted,
+                    };
+                    *work = work
                         .checked_add(
                             listed
                                 .len()
@@ -2125,77 +2569,45 @@ impl<'a> Router<'a> {
                         )
                         .filter(|&n| n <= self.limits.max_comparisons)
                         .ok_or_else(|| budget("pin access via-order work"))?;
-                    let (_, parent, incoming) = visited[&id];
-                    let direction = if parent == NONE {
-                        None
-                    } else if incoming == WIRE {
-                        Some(local.at(parent).1[0] == at[0])
-                    } else {
-                        self.pad_direction(incoming as usize, layer)
-                    };
-                    let other = if pair.lower == layer {
-                        pair.upper
-                    } else {
-                        pair.lower
-                    };
-                    if let Some(vertical) = direction {
-                        // Access vias become fixed obstacles during detail
-                        // repair. Prefer a pad along the incoming wire here,
-                        // before cleanup can create a blocked notch patch.
-                        // With `area_stacks` the upper pad follows its own
-                        // layer: a cross pad narrows both adjacent tracks.
-                        let upper = if self.plan.area_stacks {
-                            input.layers[other as usize].vertical.unwrap_or(vertical)
-                        } else {
-                            vertical
-                        };
-                        listed.sort_by_key(|&k| {
-                            (
-                                !self.pad_along(k, layer, vertical),
-                                !self.pad_along(k, other, upper),
-                            )
-                        });
-                    } else {
-                        // Inside the pin there is no external incoming lead.
-                        // A cross-track-wide upper pad can seal the adjacent
-                        // pin even when both lower pads fit. Prefer the next
-                        // layer's preferred direction before reserving either.
-                        let vertical = input.layers[other as usize].vertical.unwrap_or(false);
-                        listed.sort_by_key(|&k| !self.pad_along(k, other, vertical));
-                    }
                     let mut chosen = None;
-                    'kinds: for k in listed {
+                    'kinds: for &k in listed {
                         if short_run && !self.via_pad_ok[layer as usize][k] {
                             continue;
                         }
-                        for s in &input.vias[k].shapes {
-                            if overlaps_any(
-                                avoid,
-                                s.layer,
-                                shifted(s.rect, at)?,
-                                &mut self.spatial.work,
-                                self.limits.max_comparisons,
-                            )? {
-                                continue 'kinds;
+                        if !avoid.is_empty() {
+                            for s in &input.vias[k].shapes {
+                                if overlaps_any(
+                                    avoid,
+                                    s.layer,
+                                    shifted(s.rect, at)?,
+                                    work,
+                                    self.limits.max_comparisons,
+                                )? {
+                                    continue 'kinds;
+                                }
                             }
                         }
                         for s in &input.vias[k].shapes {
                             let rule = &input.layers[s.layer as usize];
-                            let own = pin_shapes(s.layer);
+                            let own = &scratch.pin_by_layer[s.layer as usize];
                             if rule.vertical.is_some()
                                 && !own.is_empty()
                                 && !route_rules::local_ok(
                                     shifted(s.rect, at)?,
-                                    &own,
+                                    own,
                                     rule.spacing,
-                                    &mut self.spatial.work,
+                                    work,
                                     self.limits.max_comparisons,
                                 )?
                             {
                                 continue 'kinds;
                             }
                         }
-                        if self.spatial.via_clear(k, at, t.net)? {
+                        if self
+                            .spatial
+                            .via_probe_with_scratch(&mut scratch.spatial, work, k, at, t.net)?
+                            .is_some()
+                        {
                             chosen = Some(k as u32);
                             break;
                         }
@@ -2214,147 +2626,112 @@ impl<'a> Router<'a> {
                         },
                         self.width(layer),
                     )?;
-                    let own = pin_shapes(layer);
-                    if !own.is_empty()
+                    let own_empty = scratch.pin_by_layer[layer as usize].is_empty();
+                    if !own_empty
                         && !route_rules::local_ok(
                             rect,
-                            &own,
+                            &scratch.pin_by_layer[layer as usize],
                             input.layers[layer as usize].spacing,
-                            &mut self.spatial.work,
+                            work,
                             self.limits.max_comparisons,
                         )?
                     {
-                        // The step lies within spacing of its own pin without
-                        // touching it. The escape wires that lead here are
-                        // same-net metal too: a straight continuation out of
-                        // an off-track pin has its gap to the pin covered by
-                        // the previous step (opt-in, `path_aware_access`).
                         if !self.plan.qor.as_ref().is_some_and(|q| q.path_aware_access) {
                             continue;
                         }
-                        let mut metal = own.clone();
+                        scratch.metal.clear();
+                        scratch
+                            .metal
+                            .extend_from_slice(&scratch.pin_by_layer[layer as usize]);
+                        let own_len = scratch.metal.len();
                         let mut cur = id;
                         for _ in 0..64 {
-                            self.spatial.work = self
-                                .spatial
-                                .work
+                            *work = work
                                 .checked_add(1)
                                 .filter(|&n| n <= self.limits.max_comparisons)
                                 .ok_or_else(|| budget("pin access path work"))?;
-                            let (_, parent, kind) = visited[&cur];
+                            let (_, parent, kind, _) = scratch.visited[cur as usize];
                             if parent == NONE || kind != WIRE {
                                 break;
                             }
-                            let (pl, pp) = local.at(parent);
+                            let (pl, pp) = local_at(&scratch.xs, &scratch.ys, parent);
                             if pl != li {
                                 break;
                             }
-                            metal.push(wire_rect(
+                            scratch.metal.push(wire_rect(
                                 &Wire {
                                     net: t.net,
                                     layer,
                                     start: pp,
-                                    end: local.at(cur).1,
+                                    end: local_at(&scratch.xs, &scratch.ys, cur).1,
                                 },
                                 self.width(layer),
                             )?);
                             cur = parent;
                         }
-                        if metal.len() == own.len()
+                        if scratch.metal.len() == own_len
                             || !route_rules::local_ok(
                                 rect,
-                                &metal,
+                                &scratch.metal,
                                 input.layers[layer as usize].spacing,
-                                &mut self.spatial.work,
+                                work,
                                 self.limits.max_comparisons,
                             )?
                         {
                             continue;
                         }
                     }
-                    if overlaps_any(
-                        avoid,
-                        layer,
-                        rect,
-                        &mut self.spatial.work,
-                        self.limits.max_comparisons,
-                    )? {
+                    if !avoid.is_empty()
+                        && overlaps_any(avoid, layer, rect, work, self.limits.max_comparisons)?
+                    {
                         continue;
                     }
-                    if !self.spatial.clear(layer, rect, t.net)? {
+                    if self
+                        .spatial
+                        .probe_with_scratch(&mut scratch.spatial, work, layer, rect, t.net)?
+                        .is_none()
+                    {
                         continue;
                     }
                     WIRE
                 };
-                if heap.len() >= self.limits.max_heap || visited.len() >= self.limits.max_grid_nodes
+                if scratch.heap.len() >= self.limits.max_heap
+                    || visited_count >= self.limits.max_grid_nodes
                 {
                     return Err(budget("pin access frontier"));
                 }
-                visited.insert(nid, (nc, id, kind));
-                heap.push(Reverse((nc.saturating_add(potential.cost(nid)?), nc, nid)));
+                let entry = &mut scratch.visited[nid as usize];
+                if entry.3 != epoch {
+                    visited_count += 1;
+                }
+                *entry = (nc, id, kind, epoch);
+                scratch.heap.push(Reverse((next_prio, nc, nid)));
             }
         }
         if found.is_none() {
             found = best_goal.map(|((_, _, id), portal)| (id, portal));
         }
         let Some((top, portal)) = found else {
-            if std::env::var("RUSTROAD_ROUTE_PIN_TRACE").is_ok_and(|filter| {
-                filter
-                    .split(',')
-                    .take(16)
-                    .filter_map(|p| p.parse::<u32>().ok())
-                    .any(|p| p == t.pin)
-            }) {
-                for (layer, at, _, kinds) in starts
-                    .iter()
-                    .filter(|s| s.3.as_ref().is_some_and(|k| !k.is_empty()))
-                    .take(2)
-                {
-                    let Some(kinds) = kinds else { continue };
-                    for &kind in kinds.iter().take(4) {
-                        for shape in &input.vias[kind].shapes {
-                            let r = shifted(shape.rect, *at)?;
-                            if self.spatial.probe(shape.layer, r, t.net)?.is_none() {
-                                eprintln!(
-                                    "[troute] blocked start pin {} layer {} at {:?} via {} shape_layer {} rect {:?} {}",
-                                    t.pin,
-                                    layer,
-                                    at,
-                                    input.vias[kind].name,
-                                    shape.layer,
-                                    r,
-                                    self.spatial.stored_collision(shape.layer, r, t.net)?
-                                );
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
             trace(
                 "access failed",
                 std::time::Instant::now(),
                 format_args!(
                     "pin {} net {} shapes {:?} starts {:?} slots {:?} visited {}",
-                    t.pin,
-                    t.net,
-                    t.shapes,
-                    starts,
-                    slots,
-                    visited.len(),
+                    t.pin, t.net, t.shapes, starts, slots, visited_count,
                 ),
             );
             return Ok(None);
         };
-        let top_via = visited[&top].1 != NONE && visited[&top].2 != WIRE;
+        let top_v = scratch.visited[top as usize];
+        let top_via = top_v.1 != NONE && top_v.2 != WIRE;
         let mut wires = Vec::new();
         let mut vias = Vec::new();
         let mut current = top;
         let mut steps = 0usize;
-        while visited[&current].1 != NONE {
-            let (_, prev, kind) = visited[&current];
-            let (la, a) = local.at(current);
-            let (lb, b) = local.at(prev);
+        while scratch.visited[current as usize].1 != NONE {
+            let (_, prev, kind, _) = scratch.visited[current as usize];
+            let (la, a) = local_at(&scratch.xs, &scratch.ys, current);
+            let (lb, b) = local_at(&scratch.xs, &scratch.ys, prev);
             if la == lb {
                 wires.push(Wire {
                     net: t.net,
@@ -2375,110 +2752,79 @@ impl<'a> Router<'a> {
                 return Err(budget("access path limit"));
             }
         }
-        let (li, mut at) = local.at(current);
+        let (li, mut at) = local_at(&scratch.xs, &scratch.ys, current);
         let access_layer = self.graph.layers[slots[li]].layer;
-        // A leading escape wire that lies wholly inside the pin's own metal is
-        // redundant (the pin already conducts there) and would connect the pin
-        // twice (wire and the via at its end, both on the pin): start the
-        // escape where it leaves the pin instead.
         while let Some(w) = wires.last() {
             let rect = wire_rect(w, self.width(w.layer))?;
-            let pin: Vec<Rect> = t
-                .shapes
-                .iter()
-                .filter(|s| s.layer == w.layer)
-                .map(|s| s.rect)
-                .collect();
-            let inside = covered(rect, &pin);
+            let inside = covered(rect, &scratch.pin_by_layer[w.layer as usize]);
             if w.layer != access_layer || w.start != at || !inside {
                 break;
             }
             at = w.end;
             wires.pop();
         }
-        let (tli, tat) = local.at(top);
+        let (tli, tat) = local_at(&scratch.xs, &scratch.ys, top);
         let top_node = self
             .graph
             .find(slots[tli], tat)
             .ok_or_else(|| invalid("access top off graph"))?;
-        // An escape that reaches its top by a short jog still stacks when the
-        // route leaves by a via: its own top-layer metal is below AREA.
         let top_layer = self.graph.layers[slots[tli]].layer;
         let top_via = top_via
             || (!self.stack_ok[top_layer as usize]
-                && !t.shapes.iter().any(|s| s.layer == top_layer)
+                && scratch.pin_by_layer[top_layer as usize].is_empty()
                 && match input.layers[top_layer as usize].min_area {
                     Some(min) => {
-                        let mut metal = Vec::new();
+                        scratch.metal.clear();
                         for w in wires.iter().filter(|w| w.layer == top_layer) {
-                            metal.push(wire_rect(w, self.width(top_layer))?);
+                            scratch.metal.push(wire_rect(w, self.width(top_layer))?);
                         }
                         for v in &vias {
                             for pad in &input.vias[v.kind as usize].shapes {
                                 if pad.layer == top_layer {
-                                    metal.push(shifted(pad.rect, v.at)?);
+                                    scratch.metal.push(shifted(pad.rect, v.at)?);
                                 }
                             }
                         }
-                        !metal.is_empty()
+                        !scratch.metal.is_empty()
                             && route_rules::union_area(
-                                &metal,
-                                &mut self.spatial.work,
+                                &scratch.metal,
+                                work,
                                 self.limits.max_comparisons,
                             )? < i128::from(min)
                     }
                     None => false,
                 });
-        let mut shapes = Vec::new();
+        let mut blockages = Vec::with_capacity(wires.len() + vias.len() * 3 + 3);
         for w in &wires {
-            shapes.push(self.spatial.add_fixed(Blockage {
+            blockages.push(Blockage {
                 layer: w.layer,
                 rect: wire_rect(w, self.width(w.layer))?,
                 net: Some(w.net),
-            })?);
+            });
         }
         for v in &vias {
             for s in &input.vias[v.kind as usize].shapes {
-                shapes.push(self.spatial.add_fixed(Blockage {
+                blockages.push(Blockage {
                     layer: s.layer,
                     rect: shifted(s.rect, v.at)?,
                     net: Some(v.net),
-                })?);
+                });
             }
         }
         let portal_shapes = if let Some(kind) = portal {
-            let (_, at) = local.at(top);
+            let (_, at) = local_at(&scratch.xs, &scratch.ys, top);
             for shape in &input.vias[kind].shapes {
-                shapes.push(self.spatial.add_fixed(Blockage {
+                blockages.push(Blockage {
                     layer: shape.layer,
                     rect: shifted(shape.rect, at)?,
                     net: Some(t.net),
-                })?);
+                });
             }
             input.vias[kind].shapes.len() as u8
         } else {
             0
         };
-        if std::env::var("RUSTROAD_ROUTE_PIN_TRACE").is_ok_and(|filter| {
-            filter
-                .split(',')
-                .take(16)
-                .filter_map(|p| p.parse::<u32>().ok())
-                .any(|p| p == t.pin)
-        }) {
-            eprintln!(
-                "[troute] escape pin {} net {} access {:?} wires {:?} vias {:?}",
-                t.pin,
-                t.net,
-                at,
-                &wires[..wires.len().min(64)],
-                vias.iter()
-                    .take(64)
-                    .map(|v| (&input.vias[v.kind as usize].name, v.at))
-                    .collect::<Vec<_>>()
-            );
-        }
-        Ok(Some(Plan {
+        Ok(Some(RawPlan {
             access: Access {
                 pin: t.pin,
                 net: t.net,
@@ -2490,7 +2836,7 @@ impl<'a> Router<'a> {
             portal_shapes,
             wires: wires.into_boxed_slice(),
             vias: vias.into_boxed_slice(),
-            shapes: shapes.into_boxed_slice(),
+            blockages,
         }))
     }
 
@@ -2588,6 +2934,11 @@ impl<'a> Router<'a> {
             return Ok(plans);
         };
         if by_net.is_empty() || self.access_retry_disabled() {
+            for plan in plans.drain().map(|(_, plan)| plan) {
+                for id in plan.shapes {
+                    self.spatial.remove(id);
+                }
+            }
             return Err(failure);
         }
         // Net-aware access is a preference, never a reason to fail: if its
@@ -2612,7 +2963,14 @@ impl<'a> Router<'a> {
         };
         match self.reserve_pass(&pass, &mut tables, &mut window_index, &mut plans)? {
             None => Ok(plans),
-            Some(failure) => Err(failure),
+            Some(failure) => {
+                for plan in plans.drain().map(|(_, plan)| plan) {
+                    for id in plan.shapes {
+                        self.spatial.remove(id);
+                    }
+                }
+                Err(failure)
+            }
         }
     }
 
@@ -2685,7 +3043,310 @@ impl<'a> Router<'a> {
         let short_net_access = qor.is_some_and(|q| q.short_net_access);
         let (mut upper_attempts, mut upper_kept) = (0, 0);
         let mut rounds = 0usize;
-        while let Some(i) = queue.pop_front() {
+        let base_slot = self.graph.slot[&self.input.access_layer];
+        let top_slot = (base_slot + usize::from(short_net_access))
+            .min(self.graph.layers.len().saturating_sub(1));
+        let portal_slot = (top_slot + 1).min(self.graph.layers.len().saturating_sub(1));
+        let access_top_layer = self.graph.layers[portal_slot].layer;
+        let max_access_layer = terminals
+            .iter()
+            .flat_map(|t| t.shapes.iter().map(|s| s.layer))
+            .max()
+            .unwrap_or(0)
+            .max(access_top_layer);
+        // Only layers and vias reachable during pin escape (including the upward
+        // portal via on `top_slot + 1`) can appear in a parallel batch's escape
+        // shapes; excluding thick top-metal power layers keeps dilated windows
+        // tight while guaranteeing exact pairwise geometric independence.
+        let mut access_layers = vec![false; self.input.layers.len()];
+        for (idx, layer) in self.input.layers.iter().enumerate() {
+            if (idx as u32) <= max_access_layer && layer.vertical.is_some() {
+                access_layers[idx] = true;
+            }
+        }
+        let max_via_pad = self
+            .input
+            .vias
+            .iter()
+            .filter(|v| v.lower <= max_access_layer && v.upper <= max_access_layer)
+            .flat_map(|v| &v.shapes)
+            .inspect(|s| {
+                if let Some(slot) = access_layers.get_mut(s.layer as usize) {
+                    *slot = true;
+                }
+            })
+            .map(|s| {
+                s.rect
+                    .lx
+                    .abs()
+                    .max(s.rect.ux.abs())
+                    .max(s.rect.ly.abs())
+                    .max(s.rect.uy.abs())
+            })
+            .max()
+            .unwrap_or(0);
+        let max_layer_pad = self
+            .input
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| access_layers[idx])
+            .map(|(_, l)| {
+                let sp = l
+                    .wide_spacing
+                    .map_or(l.spacing, |w| l.spacing.max(w.spacing));
+                sp.saturating_add(l.width)
+            })
+            .max()
+            .unwrap_or(0);
+        let access_margin = max_layer_pad.saturating_add(max_via_pad).saturating_add(1);
+        let repair_zone_pad = self
+            .input
+            .step
+            .saturating_mul(8)
+            .saturating_add(access_margin.saturating_mul(2));
+        let dilated_windows: Vec<Rect> = if terminals.len() >= 64 {
+            windows
+                .iter()
+                .map(|&r| expand(r, access_margin))
+                .collect::<Result<_>>()?
+        } else {
+            Vec::new()
+        };
+        let mut blocked_boxes: Vec<Rect> = Vec::with_capacity(512);
+        let mut blocked_nets: HashSet<u32, BuildFx> = HashSet::with_hasher(BuildFx);
+        let mut batch: Vec<usize> = Vec::with_capacity(256);
+        let mut deferred: Vec<usize> = Vec::with_capacity(512);
+        let mut serial_repair: HashSet<usize, BuildFx> = HashSet::with_hasher(BuildFx);
+        let mut failed_zones: Vec<Rect> = Vec::new();
+        let mut failed_nets: HashSet<u32, BuildFx> = HashSet::with_hasher(BuildFx);
+        let mut requeue: Vec<usize> = Vec::new();
+        let access_threads = rayon::current_num_threads().max(1);
+        let num_layers = self.input.layers.len();
+        let mut access_scratches: Vec<AccessScratch> = if terminals.len() >= 64 {
+            (0..access_threads)
+                .map(|_| AccessScratch::new(num_layers))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        while !queue.is_empty() {
+            // Deterministic parallel pin-access batch: collect up to 96
+            // terminals whose dilated escape windows are pairwise disjoint
+            // (and disjoint from any skipped earlier terminal, and distinct
+            // nets when net-aware hinting is enabled).
+            if terminals.len() >= 64
+                && queue.len() >= 8
+                && !protect.contains_key(&queue[0])
+                && attempts[queue[0]] == 0
+                && !serial_repair.contains(&queue[0])
+            {
+                batch.clear();
+                deferred.clear();
+                blocked_boxes.clear();
+                blocked_nets.clear();
+                while let Some(i) = queue.pop_front() {
+                    if protect.contains_key(&i) || attempts[i] > 0 || serial_repair.contains(&i) {
+                        deferred.push(i);
+                        break;
+                    }
+                    let dw = dilated_windows[i];
+                    let net = terminals[i].net;
+                    let conflicts = (net_aware && blocked_nets.contains(&net))
+                        || blocked_boxes.iter().any(|b| {
+                            dw.lx <= b.ux && b.lx <= dw.ux && dw.ly <= b.uy && b.ly <= dw.uy
+                        });
+                    blocked_boxes.push(dw);
+                    if net_aware {
+                        blocked_nets.insert(net);
+                    }
+                    if conflicts {
+                        deferred.push(i);
+                        if deferred.len() >= 512 {
+                            break;
+                        }
+                    } else {
+                        batch.push(i);
+                        if batch.len() >= 256 {
+                            break;
+                        }
+                    }
+                }
+                for j in deferred.drain(..).rev() {
+                    queue.push_front(j);
+                }
+                if batch.len() >= 4 {
+                    let mut cache_cleared = false;
+                    for &i in &batch {
+                        if self.ensure_access_table(terminals[i], tables)? {
+                            cache_cleared = true;
+                        }
+                    }
+                    if !cache_cleared {
+                        let items: Vec<(usize, Vec<Rect>, Option<usize>)> = batch
+                            .iter()
+                            .map(|&i| {
+                                let t = terminals[i];
+                                let members = by_net.get(&t.net).filter(|_| !unhinted.contains(&i));
+                                let hint: Vec<Rect> = match members {
+                                    Some(members)
+                                        if net_aware && members.len() <= ACCESS_HINT_TERMINALS =>
+                                    {
+                                        members
+                                            .iter()
+                                            .filter(|&&j| j != i)
+                                            .map(|&j| {
+                                                let o = terminals[j];
+                                                match plans.get(&o.pin) {
+                                                    Some(p) => {
+                                                        let at = self.graph.point(p.top).1;
+                                                        Rect {
+                                                            lx: at[0],
+                                                            ly: at[1],
+                                                            ux: at[0],
+                                                            uy: at[1],
+                                                        }
+                                                    }
+                                                    None => pin_box(o),
+                                                }
+                                            })
+                                            .collect()
+                                    }
+                                    _ => Vec::new(),
+                                };
+                                let preferred =
+                                    members.filter(|_| short_net_access).and_then(|members| {
+                                        self.short_net_access_slot(members, windows)
+                                    });
+                                (i, hint, preferred)
+                            })
+                            .collect();
+                        let base_work = self.spatial.work;
+                        let base_exp = self.expansions;
+                        let next_item = AtomicUsize::new(0);
+                        let active_workers = items.len().min(access_scratches.len());
+                        type AccessEval = Result<(Option<RawPlan>, usize, usize)>;
+                        let worker_out: Vec<Vec<(usize, AccessEval)>> = access_scratches
+                            [..active_workers]
+                            .par_iter_mut()
+                            .map(|scratch| {
+                                let mut local = Vec::new();
+                                loop {
+                                    let pos = next_item.fetch_add(1, Ordering::Relaxed);
+                                    if pos >= items.len() {
+                                        break;
+                                    }
+                                    let (i, ref hint, preferred) = items[pos];
+                                    let res = self.escape_avoiding_readonly(
+                                        scratch,
+                                        base_work,
+                                        base_exp,
+                                        terminals[i],
+                                        tables,
+                                        &[],
+                                        hint,
+                                        preferred,
+                                    );
+                                    local.push((pos, res));
+                                }
+                                local
+                            })
+                            .collect();
+                        let mut results: Vec<Option<AccessEval>> =
+                            (0..items.len()).map(|_| None).collect();
+                        for chunk in worker_out {
+                            for (pos, res) in chunk {
+                                results[pos] = Some(res);
+                            }
+                        }
+                        failed_zones.clear();
+                        failed_nets.clear();
+                        requeue.clear();
+                        for (res, &(i, _, preferred)) in results.into_iter().zip(&items) {
+                            let (raw, work_delta, exp_delta) =
+                                res.ok_or_else(|| invalid("missing parallel access result"))??;
+                            let dw = dilated_windows[i];
+                            let net = terminals[i].net;
+                            let blocked_by_failure = !failed_zones.is_empty()
+                                && ((net_aware && failed_nets.contains(&net))
+                                    || failed_zones.iter().any(|z| {
+                                        dw.lx <= z.ux
+                                            && z.lx <= dw.ux
+                                            && dw.ly <= z.uy
+                                            && z.ly <= dw.uy
+                                    }));
+                            match raw {
+                                Some(raw) if !blocked_by_failure => {
+                                    rounds += 1;
+                                    if rounds > terminals.len().saturating_mul(8) + 64 {
+                                        return Ok(Some(budget("pin access repair rounds")));
+                                    }
+                                    upper_attempts += usize::from(preferred.is_some());
+                                    self.spatial.work = self
+                                        .spatial
+                                        .work
+                                        .checked_add(work_delta)
+                                        .filter(|&w| w <= self.limits.max_comparisons)
+                                        .ok_or_else(|| budget("routing comparison limit"))?;
+                                    self.expansions = self
+                                        .expansions
+                                        .checked_add(exp_delta)
+                                        .filter(|&e| e <= self.limits.max_expansions)
+                                        .ok_or_else(|| {
+                                            budget("routing expansion limit: total pin access")
+                                        })?;
+                                    let plan = self.commit_raw_plan(raw)?;
+                                    upper_kept += usize::from(preferred.is_some_and(|slot| {
+                                        self.graph.layers[slot].layer
+                                            == self.graph.point(plan.top).0
+                                    }));
+                                    plan_records = plan_records
+                                        .checked_add(plan.wires.len())
+                                        .and_then(|n| n.checked_add(plan.vias.len()))
+                                        .filter(|&n| n <= self.limits.max_segments)
+                                        .ok_or_else(|| {
+                                            budget("pin access retained-record limit")
+                                        })?;
+                                    let t = terminals[i];
+                                    plans.insert(t.pin, plan);
+                                    owner.insert(t.pin, i);
+                                    if plans.len().is_multiple_of(4096) {
+                                        self.guard("pin access")?;
+                                    }
+                                }
+                                other => {
+                                    if other.is_none() {
+                                        serial_repair.insert(i);
+                                    }
+                                    failed_zones.push(expand(windows[i], repair_zone_pad)?);
+                                    if net_aware {
+                                        failed_nets.insert(net);
+                                    }
+                                    requeue.push(i);
+                                }
+                            }
+                        }
+                        for &rem in requeue.iter().rev() {
+                            queue.push_front(rem);
+                        }
+                        if requeue.is_empty() {
+                            continue;
+                        }
+                    } else {
+                        for &rem in batch.iter().rev() {
+                            queue.push_front(rem);
+                        }
+                    }
+                } else {
+                    for &rem in batch.iter().rev() {
+                        queue.push_front(rem);
+                    }
+                }
+            }
+            let Some(i) = queue.pop_front() else {
+                break;
+            };
+            serial_repair.remove(&i);
             rounds += 1;
             if rounds > terminals.len().saturating_mul(8) + 64 {
                 return Ok(Some(budget("pin access repair rounds")));
@@ -2732,14 +3393,11 @@ impl<'a> Router<'a> {
             upper_attempts += usize::from(preferred.is_some());
             let mut plan = None;
             if !avoid.is_empty() {
-                self.access_hint.clone_from(&hint);
-                plan = self.escape_avoiding(t, tables, &avoid, preferred)?;
+                plan = self.escape_avoiding(t, tables, &avoid, &hint, preferred)?;
             }
             if plan.is_none() {
-                self.access_hint.clone_from(&hint);
-                plan = self.escape_avoiding(t, tables, &[], preferred)?;
+                plan = self.escape_avoiding(t, tables, &[], &hint, preferred)?;
             }
-            self.access_hint.clear();
             if let Some(plan) = plan {
                 upper_kept += usize::from(preferred.is_some_and(|slot| {
                     self.graph.layers[slot].layer == self.graph.point(plan.top).0
@@ -3513,6 +4171,23 @@ impl<'a> Router<'a> {
         Ok(changed)
     }
 
+    fn via_on_own_pin_work(
+        &self,
+        kind: usize,
+        at: [i64; 2],
+        own: &crate::own_pins::OwnPins,
+        work: &mut usize,
+    ) -> Result<bool> {
+        for shape in &self.input.vias[kind].shapes {
+            if let Ok(rect) = shifted(shape.rect, at)
+                && own.blocks(shape.layer, rect, &[at], work, self.limits.max_comparisons)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Would via `kind` at `at` land on a pin of its own net other than at
     /// that pin's escape top?
     fn via_on_own_pin(
@@ -3722,7 +4397,9 @@ impl<'a> Router<'a> {
         if plans[&terminals[0].pin].top_via {
             via_nodes.insert(root, self.escape_pad_ok(&plans[&terminals[0].pin]));
         }
-        let mut victims_all: BTreeSet<u32> = BTreeSet::new();
+        let mut victims_all: HashSet<u32, BuildFx> = HashSet::with_hasher(BuildFx);
+        let mut victims_buf: Vec<u32> = Vec::with_capacity(8);
+        let mut heap = crate::route_queue::Pending::new(self.limits.max_heap);
         let via_cost = self.plan.via_cost;
         let wrong = self
             .wrong_way_override
@@ -3868,7 +4545,7 @@ impl<'a> Router<'a> {
                 // Prefer greater progress when priority costs tie. Taking
                 // the smallest g first floods every equally short interior path.
                 // Node id remains the final deterministic tie-break.
-                let mut heap = crate::route_queue::Pending::new(self.limits.max_heap);
+                heap.clear();
                 self.search.begin(epoch);
                 self.search.set(
                     start,
@@ -4221,32 +4898,49 @@ impl<'a> Router<'a> {
                                 if via_kinds.is_empty() {
                                     continue;
                                 }
-                                if incoming_wire {
+                                if incoming_wire && via_kinds.len() > 1 {
                                     let vertical = incoming_vertical.unwrap_or_else(|| {
                                         self.graph.point(state.parent).1[0] == p[0]
                                     });
-                                    via_kinds.sort_by_key(|k| !self.pad_along(*k, layer, vertical));
+                                    // Stable 2-way partition: preferred pad-along variants first
+                                    // without full sort overhead on the 2-4 element hot slice.
+                                    let mut front = 0usize;
+                                    for idx in 0..via_kinds.len() {
+                                        if self.pad_along(via_kinds[idx], layer, vertical) {
+                                            if idx != front {
+                                                let k = via_kinds[idx];
+                                                via_kinds.copy_within(front..idx, front + 1);
+                                                via_kinds[front] = k;
+                                            }
+                                            front += 1;
+                                        }
+                                    }
                                 }
                                 if soft {
                                     let mut best: Option<(u64, usize)> = None;
                                     for &k in &via_kinds {
-                                        if let Soft::Clear { near, victims } =
-                                            self.spatial.via_probe_soft(k, p, net)?
-                                        {
+                                        if let Some(near) = self.spatial.via_probe_soft_into(
+                                            k,
+                                            p,
+                                            net,
+                                            &mut victims_buf,
+                                        )? {
                                             if self.allowed_victim.is_some_and(|allowed| {
-                                                victims.iter().any(|&owner| owner != allowed)
+                                                victims_buf.iter().any(|&owner| owner != allowed)
                                             }) || self
                                                 .protected
-                                                .is_some_and(|p| victims.contains(&p))
+                                                .is_some_and(|p| victims_buf.contains(&p))
                                             {
                                                 continue;
                                             }
                                             if !new_owners_allowed
-                                                && victims.iter().any(|v| !victims_all.contains(v))
+                                                && victims_buf
+                                                    .iter()
+                                                    .any(|v| !victims_all.contains(v))
                                             {
                                                 continue;
                                             }
-                                            let c = victims
+                                            let c = victims_buf
                                                 .iter()
                                                 .map(|v| {
                                                     if self.close_expanded {
@@ -4326,64 +5020,61 @@ impl<'a> Router<'a> {
                                     continue;
                                 }
                                 if soft {
-                                    match self.spatial.probe_soft(layer, rect, net)? {
-                                        Soft::Blocked => continue,
-                                        Soft::Clear { near: true, .. }
-                                            if strict || zoned(&zones, layer, rect) =>
-                                        {
-                                            continue;
-                                        }
-                                        Soft::Clear { ref victims, .. }
-                                            if self.allowed_victim.is_some_and(|allowed| {
-                                                victims.iter().any(|&owner| owner != allowed)
-                                            }) || self
-                                                .protected
-                                                .is_some_and(|p| victims.contains(&p)) =>
-                                        {
-                                            continue;
-                                        }
-                                        Soft::Clear { ref victims, .. }
-                                            if !new_owners_allowed
-                                                && victims
-                                                    .iter()
-                                                    .any(|v| !victims_all.contains(v)) =>
-                                        {
-                                            continue;
-                                        }
-                                        Soft::Clear { near, victims } => (
-                                            WIRE,
-                                            victims
-                                                .iter()
-                                                .map(|v| {
-                                                    if self.close_expanded {
-                                                        // Earlier sinks have already committed to
-                                                        // removing this owner. Keep only a small
-                                                        // traversal cost instead of paying for a
-                                                        // second victim. No per-path owner sets.
-                                                        if victims_all.contains(v) {
-                                                            via_cost
-                                                        } else if self.allowed_victim.is_none() {
-                                                            conflict.saturating_mul(
-                                                                1 + rips
-                                                                    .get(v)
-                                                                    .copied()
-                                                                    .unwrap_or(0)
-                                                                    as u64,
-                                                            )
-                                                        } else {
-                                                            conflict
-                                                        }
-                                                    } else {
+                                    let Some(near) = self.spatial.probe_soft_into(
+                                        layer,
+                                        rect,
+                                        net,
+                                        &mut victims_buf,
+                                    )?
+                                    else {
+                                        continue;
+                                    };
+                                    if near && (strict || zoned(&zones, layer, rect)) {
+                                        continue;
+                                    }
+                                    if self.allowed_victim.is_some_and(|allowed| {
+                                        victims_buf.iter().any(|&owner| owner != allowed)
+                                    }) || self
+                                        .protected
+                                        .is_some_and(|p| victims_buf.contains(&p))
+                                    {
+                                        continue;
+                                    }
+                                    if !new_owners_allowed
+                                        && victims_buf.iter().any(|v| !victims_all.contains(v))
+                                    {
+                                        continue;
+                                    }
+                                    (
+                                        WIRE,
+                                        victims_buf
+                                            .iter()
+                                            .map(|v| {
+                                                if self.close_expanded {
+                                                    // Earlier sinks have already committed to
+                                                    // removing this owner. Keep only a small
+                                                    // traversal cost instead of paying for a
+                                                    // second victim. No per-path owner sets.
+                                                    if victims_all.contains(v) {
+                                                        via_cost
+                                                    } else if self.allowed_victim.is_none() {
                                                         conflict.saturating_mul(
                                                             1 + rips.get(v).copied().unwrap_or(0)
                                                                 as u64,
                                                         )
+                                                    } else {
+                                                        conflict
                                                     }
-                                                })
-                                                .fold(0u64, u64::saturating_add)
-                                                .saturating_add(if near { near_cost } else { 0 }),
-                                        ),
-                                    }
+                                                } else {
+                                                    conflict.saturating_mul(
+                                                        1 + rips.get(v).copied().unwrap_or(0)
+                                                            as u64,
+                                                    )
+                                                }
+                                            })
+                                            .fold(0u64, u64::saturating_add)
+                                            .saturating_add(if near { near_cost } else { 0 }),
+                                    )
                                 } else {
                                     match self.spatial.probe(layer, rect, net)? {
                                         None => continue,
@@ -4669,7 +5360,682 @@ impl<'a> Router<'a> {
             &access,
             self.limits.max_comparisons,
         )?;
-        Ok(Outcome::Routed(out, victims_all.into_iter().collect()))
+        let mut victims_out: Vec<u32> = victims_all.into_iter().collect();
+        victims_out.sort_unstable();
+        Ok(Outcome::Routed(out, victims_out))
+    }
+
+    /// Read-only hard initial-pass detailed routing for one net (runs both
+    /// guide-exact and corridor-expanded attempts on a worker-local scratch).
+    /// Requires empty history, empty notch_zones, and empty own_exclusions.
+    #[allow(clippy::too_many_arguments)]
+    fn route_net_hard_readonly(
+        &self,
+        worker: &mut DetailWorker,
+        base_work: usize,
+        base_exp: usize,
+        net: u32,
+        terminals: &[&Terminal],
+        plans: &HashMap<u32, Plan>,
+        guide: &[u32],
+        first_pass_cap: Option<usize>,
+    ) -> Result<(RawOutcome, usize, usize)> {
+        let mut work = base_work;
+        let mut exp_delta = 0usize;
+        let mut terms: Vec<&Terminal> = terminals.to_vec();
+        let mut swapped = false;
+        let mut last_outcome = RawOutcome::Failed;
+
+        let heuristic_weight = match self.plan.qor.as_ref() {
+            Some(q)
+                if self.heuristic_weight_override.is_none()
+                    && terms.len() <= q.small_net_terminals =>
+            {
+                q.small_net_weight
+            }
+            _ => self.detail_weight(false),
+        };
+        let via_cost = self.plan.via_cost;
+        let near_cost = via_cost;
+        let wrong = self
+            .wrong_way_override
+            .unwrap_or(self.plan.wrong_way_factor);
+        let pin_limit = if self.close_expanded
+            && let Some(limit) = first_pass_cap
+        {
+            limit
+        } else {
+            self.limits
+                .max_hard_search_expansions
+                .unwrap_or(self.limits.max_search_expansions)
+        };
+
+        if terms.iter().any(|t| {
+            !self
+                .plan
+                .allows_routing_layer(self.graph.point(plans[&t.pin].top).0)
+        }) {
+            return Err(no_route(
+                "pin escape top lies outside signal-routing layers",
+            ));
+        }
+        let own_count = terms.iter().try_fold(0usize, |n, t| {
+            n.checked_add(t.shapes.len())
+                .filter(|&n| n <= self.limits.max_active_nodes)
+                .ok_or_else(|| budget("active detailed routing topology: same-net pin geometry"))
+        })?;
+        let mut own_vec = Vec::new();
+        own_vec
+            .try_reserve_exact(own_count)
+            .map_err(|_| budget("same-net pin geometry allocation"))?;
+        for t in &terms {
+            let top = self.graph.point(plans[&t.pin].top).1;
+            own_vec.extend(t.shapes.iter().map(|s| (s.layer, s.rect, top)));
+        }
+        let own = crate::own_pins::OwnPins::with_index(
+            own_vec,
+            self.input.layers.len(),
+            &mut work,
+            self.limits.max_comparisons,
+            self.query_indices_override
+                .as_ref()
+                .map_or(self.plan.own_pin_index, |q| q.own_pin_index),
+        )?;
+
+        for expand_by in [None, Some(self.plan.expand_margin)] {
+            if self.close_expanded {
+                if let Some(m) = expand_by {
+                    worker.mark_region_corridor(&self.cells, guide, m);
+                } else {
+                    worker.mark_region(&self.cells, guide, None);
+                }
+            } else {
+                worker.mark_region(&self.cells, guide, expand_by);
+            }
+
+            let mut local_own: Vec<(u32, Rect)> = Vec::new();
+            let mut edges: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+            let root = plans[&terms[0].pin].top;
+            let (root_layer, root_point) = self.graph.point(root);
+            let mut target = crate::routing_target::TreeDistance::new(
+                self.graph.slot[&root_layer],
+                root_point,
+                self.limits.max_target_segments,
+            )?;
+            let mut tree: HashSet<u32, BuildFx> = HashSet::with_hasher(BuildFx);
+            tree.insert(root);
+            let mut attempt_failed: Option<(bool, u32, bool)> = None;
+
+            for t in &terms[1..] {
+                let start = plans[&t.pin].top;
+                let start_via = plans[&t.pin].top_via;
+                let start_pad_ok = self.escape_pad_ok(&plans[&t.pin]);
+                if tree.contains(&start) {
+                    continue;
+                }
+                let mut tree_sorted = Vec::new();
+                if self.close_expanded && tree.len() > 1 {
+                    tree_sorted
+                        .try_reserve_exact(tree.len())
+                        .map_err(|_| budget("routing tree sort allocation"))?;
+                    tree_sorted.extend(tree.iter().copied());
+                    tree_sorted.sort_unstable();
+                }
+
+                worker.epoch = worker
+                    .epoch
+                    .checked_add(1)
+                    .ok_or_else(|| budget("routing search count"))?;
+                let epoch = worker.epoch;
+                worker.heap.clear();
+                worker.search.begin(epoch);
+                worker.search.set(
+                    start,
+                    State {
+                        cost: 0,
+                        parent: NONE,
+                        kind: WIRE,
+                    },
+                )?;
+                worker.heap.offer(
+                    (
+                        target
+                            .distance(
+                                self.graph.slot[&self.graph.point(start).0],
+                                self.graph.point(start).1,
+                                &self.target_costs,
+                                &mut work,
+                                self.limits.max_comparisons,
+                            )?
+                            .saturating_mul(heuristic_weight),
+                        Reverse(0u64),
+                        start,
+                    ),
+                    &mut worker.search,
+                )?;
+                let mut found = None;
+                let mut limited = false;
+                let mut touched_guide = false;
+                let mut projection_attempts = 0usize;
+                let mut search = 0usize;
+                while let Some((priority, Reverse(cost), id)) = worker.heap.pop(&mut worker.search)
+                {
+                    let close_nodes =
+                        self.close_expanded || (heuristic_weight > 1 && search >= 32_768);
+                    let Some((state, closed)) = worker.search.get_with_closed(id) else {
+                        continue;
+                    };
+                    if (close_nodes && closed) || state.cost != cost {
+                        continue;
+                    }
+                    if tree.contains(&id) {
+                        found = Some(id);
+                        break;
+                    }
+                    if search >= pin_limit {
+                        limited = true;
+                        break;
+                    }
+                    search += 1;
+                    exp_delta += 1;
+                    if search > self.limits.max_search_expansions {
+                        return Err(budget(&format!(
+                            "routing expansion limit: per-search detailed, pin {} net {net}",
+                            t.pin
+                        )));
+                    }
+                    if base_exp.saturating_add(exp_delta) > self.limits.max_expansions {
+                        return Err(budget(&format!(
+                            "routing expansion limit: total detailed, pin {} net {net}",
+                            t.pin
+                        )));
+                    }
+                    if close_nodes {
+                        worker.search.close(id);
+                    }
+                    let (l, t_, s_) = self.graph.locate(id);
+                    let layer = self.graph.layers[l].layer;
+                    let p = self.graph.xy(l, t_, s_);
+                    let layer_milli = self.layer_milli[layer as usize];
+                    let incoming_wire = id != start && state.kind == WIRE;
+                    let incoming_vertical =
+                        if self.bend_cost != 0 && incoming_wire && state.parent != NONE {
+                            let (parent_layer, at) = self.graph.point(state.parent);
+                            (parent_layer == layer).then_some(at[0] == p[0])
+                        } else {
+                            None
+                        };
+                    let target_distance = target.bounds_distance(p);
+                    let interior_distance = if target_distance == 0 {
+                        Some(if priority != u64::MAX {
+                            (priority - cost) / heuristic_weight
+                        } else {
+                            target.distance(
+                                l,
+                                p,
+                                &self.target_costs,
+                                &mut work,
+                                self.limits.max_comparisons,
+                            )?
+                        })
+                    } else {
+                        None
+                    };
+                    self.graph.neighbors(id, &mut worker.nbuf);
+                    if projection_attempts < MAX_TARGET_PROJECTIONS_PER_SINK
+                        && (search <= 16 || s_.is_multiple_of(64))
+                    {
+                        projection_attempts += 1;
+                        let pw = self
+                            .graph
+                            .target_neighbors(id, root_point, &mut worker.nbuf);
+                        work = work
+                            .checked_add(pw)
+                            .filter(|&n| n <= self.limits.max_comparisons)
+                            .ok_or_else(|| budget("target projection work"))?;
+                    }
+                    let mut escape_stack = false;
+                    let no_stack = self.area_level > 0 && !self.stack_ok[layer as usize] && {
+                        let need = self.min_run[layer as usize];
+                        let mut run = 0u64;
+                        let mut cur = id;
+                        let mut steps = 0usize;
+                        loop {
+                            if cur == start {
+                                escape_stack = start_via && !start_pad_ok && run < need;
+                                break self.area_level > 1 && escape_stack;
+                            }
+                            let previous = worker
+                                .search
+                                .get(cur)
+                                .ok_or_else(|| invalid("missing routing parent state"))?;
+                            if previous.kind != WIRE {
+                                let kind = previous.kind as usize;
+                                break !self.via_pad_ok[layer as usize][kind] && run < need;
+                            }
+                            let prev = previous.parent;
+                            run += distance(self.graph.point(cur).1, self.graph.point(prev).1)?;
+                            cur = prev;
+                            steps += 1;
+                            if run >= need || steps > 64 {
+                                break false;
+                            }
+                        }
+                    };
+                    for &(next, mv) in &worker.nbuf {
+                        let previous_cost = if close_nodes {
+                            match worker.search.get_with_closed(next) {
+                                Some((_, true)) => continue,
+                                Some((st, false)) => Some(st.cost),
+                                None => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let (nl, q) = self.graph.point(next);
+                        if !self.plan.allows_routing_layer(nl) {
+                            continue;
+                        }
+                        let mut next_distance = None;
+                        if matches!(mv, Move::Along) && id.abs_diff(next) > 1 {
+                            if let Some(current) = interior_distance {
+                                let remaining = target.distance(
+                                    self.graph.slot[&nl],
+                                    q,
+                                    &self.target_costs,
+                                    &mut work,
+                                    self.limits.max_comparisons,
+                                )?;
+                                if remaining >= current {
+                                    continue;
+                                }
+                                next_distance = Some(remaining);
+                            } else if target.bounds_distance(q) >= target_distance {
+                                continue;
+                            }
+                        }
+                        let joins = tree.contains(&next);
+                        if worker.gmark[self.cells.of(q) as usize] != worker.gepoch && !joins {
+                            touched_guide = true;
+                            continue;
+                        }
+                        let mut step = match mv {
+                            Move::Along => scaled(distance(p, q)?, layer_milli),
+                            Move::Wrong => {
+                                scaled(distance(p, q)?.saturating_mul(wrong), layer_milli)
+                            }
+                            Move::Via(pi) if escape_stack => self.pair_via[pi].saturating_mul(3),
+                            Move::Via(pi) => self.pair_via[pi],
+                        };
+                        if self.bend_cost != 0
+                            && !matches!(mv, Move::Via(_))
+                            && incoming_vertical.is_some_and(|v| v != (p[0] == q[0]))
+                        {
+                            step = step.saturating_add(self.bend_cost);
+                        }
+                        let previous_cost = if close_nodes {
+                            previous_cost
+                        } else {
+                            worker.search.get(next).map(|st| st.cost)
+                        };
+                        if previous_cost.is_some_and(|old| old <= cost.saturating_add(step)) {
+                            continue;
+                        }
+                        let jump = if matches!(mv, Move::Along) {
+                            id.abs_diff(next) as usize
+                        } else {
+                            1
+                        };
+                        if jump > 1 {
+                            let from_cell = self.cells.of(p);
+                            let to_cell = self.cells.of(q);
+                            let stride = if p[0] == q[0] { self.cells.nx } else { 1 };
+                            let cell_count = from_cell.abs_diff(to_cell) as usize / stride + 1;
+                            let inspect_nodes = tree.len() > 1;
+                            let extra_work = if !inspect_nodes {
+                                0
+                            } else if self.close_expanded {
+                                tree_sorted.len().max(1).ilog2() as usize + 1
+                            } else {
+                                jump
+                            };
+                            work = work
+                                .checked_add(cell_count + extra_work)
+                                .filter(|&n| n <= self.limits.max_comparisons)
+                                .ok_or_else(|| budget("routing macro-move work"))?;
+                            let before_end = if next > id { next - 1 } else { next + 1 };
+                            let only_end_in_cell =
+                                self.cells.of(self.graph.point(before_end).1) != to_cell;
+                            let mut usable = true;
+                            for cell in
+                                (from_cell.min(to_cell)..=from_cell.max(to_cell)).step_by(stride)
+                            {
+                                if worker.gmark[cell as usize] != worker.gepoch
+                                    && !(cell == to_cell && joins && only_end_in_cell)
+                                {
+                                    touched_guide = true;
+                                    usable = false;
+                                    break;
+                                }
+                            }
+                            if tree.len() == 1 && id.min(next) < root && root < id.max(next) {
+                                usable = false;
+                            }
+                            if usable && inspect_nodes {
+                                if self.close_expanded {
+                                    let idx = tree_sorted.partition_point(|&n| n <= id.min(next));
+                                    if tree_sorted.get(idx).is_some_and(|&n| n < id.max(next)) {
+                                        usable = false;
+                                    }
+                                } else {
+                                    for node in id.min(next)..=id.max(next) {
+                                        if node != id && node != next && tree.contains(&node) {
+                                            usable = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if !usable {
+                                continue;
+                            }
+                        }
+                        let base = cost.saturating_add(step);
+                        if previous_cost.is_some_and(|old| old <= base) {
+                            continue;
+                        }
+                        let (kind, extra) = match mv {
+                            Move::Via(pi) => {
+                                worker.via_kinds.clear();
+                                for &k in &self.graph.pairs[pi].kinds {
+                                    if no_stack && !self.via_pad_ok[layer as usize][k] {
+                                        continue;
+                                    }
+                                    if !self.via_on_own_pin_work(k, p, &own, &mut work)? {
+                                        worker.via_kinds.push(k);
+                                    }
+                                }
+                                if worker.via_kinds.is_empty() {
+                                    continue;
+                                }
+                                if incoming_wire && worker.via_kinds.len() > 1 {
+                                    let vertical = incoming_vertical.unwrap_or_else(|| {
+                                        self.graph.point(state.parent).1[0] == p[0]
+                                    });
+                                    let mut front = 0usize;
+                                    for idx in 0..worker.via_kinds.len() {
+                                        if self.pad_along(worker.via_kinds[idx], layer, vertical) {
+                                            if idx != front {
+                                                let k = worker.via_kinds[idx];
+                                                worker.via_kinds.copy_within(front..idx, front + 1);
+                                                worker.via_kinds[front] = k;
+                                            }
+                                            front += 1;
+                                        }
+                                    }
+                                }
+                                match self.spatial.choose_with_scratch_local(
+                                    &mut worker.spatial_scratch,
+                                    &mut work,
+                                    &worker.via_kinds,
+                                    p,
+                                    net,
+                                    &local_own,
+                                )? {
+                                    Some(k) => (k as u32, 0),
+                                    None => continue,
+                                }
+                            }
+                            _ => {
+                                let rect = self.edge_rect(layer, p, q, net)?;
+                                if own.blocks(
+                                    layer,
+                                    rect,
+                                    &[p, q],
+                                    &mut work,
+                                    self.limits.max_comparisons,
+                                )? {
+                                    continue;
+                                }
+                                match self.spatial.probe_with_scratch_local(
+                                    &mut worker.spatial_scratch,
+                                    &mut work,
+                                    layer,
+                                    rect,
+                                    net,
+                                    &local_own,
+                                )? {
+                                    None => continue,
+                                    Some(near) => (WIRE, if near { near_cost } else { 0 }),
+                                }
+                            }
+                        };
+                        let nc = base.saturating_add(extra);
+                        if previous_cost.is_some_and(|old| old <= nc) {
+                            continue;
+                        }
+                        worker.search.set(
+                            next,
+                            State {
+                                cost: nc,
+                                parent: id,
+                                kind,
+                            },
+                        )?;
+                        let remaining = match next_distance {
+                            Some(value) => value,
+                            None => target.distance(
+                                self.graph.slot[&nl],
+                                q,
+                                &self.target_costs,
+                                &mut work,
+                                self.limits.max_comparisons,
+                            )?,
+                        };
+                        worker
+                            .heap
+                            .offer(
+                                (
+                                    nc.saturating_add(remaining.saturating_mul(heuristic_weight)),
+                                    Reverse(nc),
+                                    next,
+                                ),
+                                &mut worker.search,
+                            )
+                            .map_err(|e| budget(&format!("{e}; pin {} net {net}", t.pin)))?;
+                    }
+                }
+                let Some(mut current) = found else {
+                    attempt_failed = Some((limited, t.pin, touched_guide));
+                    break;
+                };
+                let mut path = Vec::new();
+                loop {
+                    let st = worker
+                        .search
+                        .get(current)
+                        .ok_or_else(|| invalid("missing routing trace state"))?;
+                    if st.parent == NONE {
+                        break;
+                    }
+                    let prev = st.parent;
+                    let a = self.graph.locate(prev);
+                    let b = self.graph.locate(current);
+                    if st.kind == WIRE && a.0 == b.0 && a.1 == b.1 && prev.abs_diff(current) > 1 {
+                        let mut at = current;
+                        while at != prev {
+                            if path.len() >= self.limits.max_search_expansions {
+                                return Err(budget("routing macro trace limit"));
+                            }
+                            let before = if at < prev { at + 1 } else { at - 1 };
+                            path.push((before, at, st.kind));
+                            at = before;
+                        }
+                    } else {
+                        path.push((prev, current, st.kind));
+                    }
+                    current = prev;
+                    if path.len() > self.limits.max_search_expansions {
+                        return Err(budget("routing trace limit"));
+                    }
+                }
+                type Line = (u32, bool, i64);
+                type Span = (i64, i64, u32, u32);
+                let mut lines: BTreeMap<Line, Vec<Span>> = BTreeMap::new();
+                for &(a, b, kind) in &path {
+                    let (la, pa) = self.graph.point(a);
+                    let (lb, pb) = self.graph.point(b);
+                    let key = (a.min(b), a.max(b));
+                    if edges.contains_key(&key) {
+                        continue;
+                    }
+                    if edges.len() >= self.limits.max_segments {
+                        return Err(budget("detailed routing net size"));
+                    }
+                    let new_nodes =
+                        usize::from(!tree.contains(&a)) + usize::from(!tree.contains(&b));
+                    if edges.len() >= self.limits.max_active_nodes
+                        || tree.len().saturating_add(new_nodes) > self.limits.max_active_nodes
+                    {
+                        return Err(budget("active detailed routing topology"));
+                    }
+                    edges.insert(key, kind);
+                    tree.insert(a);
+                    tree.insert(b);
+                    if la == lb {
+                        let vertical = pa[0] == pb[0];
+                        let (cross, lo, hi) = if vertical {
+                            (pa[0], pa[1].min(pb[1]), pa[1].max(pb[1]))
+                        } else {
+                            (pa[1], pa[0].min(pb[0]), pa[0].max(pb[0]))
+                        };
+                        lines
+                            .entry((la, vertical, cross))
+                            .or_default()
+                            .push((lo, hi, a, b));
+                    } else {
+                        target.add(
+                            self.graph.slot[&la],
+                            pa,
+                            pa,
+                            &mut work,
+                            self.limits.max_comparisons,
+                        )?;
+                        target.add(
+                            self.graph.slot[&lb],
+                            pb,
+                            pb,
+                            &mut work,
+                            self.limits.max_comparisons,
+                        )?;
+                        for s in &self.input.vias[kind as usize].shapes {
+                            local_own.push((s.layer, shifted(s.rect, pa)?));
+                        }
+                    }
+                }
+                for ((layer, vertical, cross), mut spans) in lines {
+                    spans.sort_unstable();
+                    let mut first = 0;
+                    while first < spans.len() {
+                        let (lo, mut hi, _, _) = spans[first];
+                        let mut end = first + 1;
+                        while end < spans.len() && spans[end].0 <= hi {
+                            hi = hi.max(spans[end].1);
+                            end += 1;
+                        }
+                        let (pa, pb) = if vertical {
+                            ([cross, lo], [cross, hi])
+                        } else {
+                            ([lo, cross], [hi, cross])
+                        };
+                        target.add(
+                            self.graph.slot[&layer],
+                            pa,
+                            pb,
+                            &mut work,
+                            self.limits.max_comparisons,
+                        )?;
+                        let rect = self.edge_rect(layer, pa, pb, net)?;
+                        local_own.push((layer, rect));
+                        first = end;
+                    }
+                }
+                target.add(
+                    self.graph.slot[&self.graph.point(start).0],
+                    self.graph.point(start).1,
+                    self.graph.point(start).1,
+                    &mut work,
+                    self.limits.max_comparisons,
+                )?;
+                tree.insert(start);
+            }
+
+            if let Some((limited, pin, touched_guide)) = attempt_failed {
+                if !limited && self.close_expanded && !touched_guide {
+                    return Ok((RawOutcome::Failed, work - base_work, exp_delta));
+                }
+                if limited && self.close_expanded {
+                    if terms
+                        .get(1)
+                        .is_some_and(|t| t.pin == pin && t.class.is_some())
+                    {
+                        terms.swap(0, 1);
+                        swapped = !swapped;
+                    }
+                    last_outcome = RawOutcome::Limited {
+                        swap_first_two: swapped,
+                    };
+                } else {
+                    last_outcome = RawOutcome::Failed;
+                }
+                continue;
+            }
+
+            let mut wires = Vec::new();
+            let mut out_vias = Vec::new();
+            for ((a, b), kind) in edges {
+                let (la, pa) = self.graph.point(a);
+                let (lb, pb) = self.graph.point(b);
+                if la == lb {
+                    wires.push(Wire {
+                        net,
+                        layer: la,
+                        start: pa,
+                        end: pb,
+                    });
+                } else {
+                    if kind == WIRE {
+                        return Err(invalid("missing path via"));
+                    }
+                    out_vias.push(Via { net, kind, at: pa });
+                }
+            }
+            let vias_ref: Vec<&Via> = out_vias
+                .iter()
+                .chain(terms.iter().flat_map(|t| plans[&t.pin].vias.iter()))
+                .collect();
+            let access_ref: Vec<&Access> = terms.iter().map(|t| &plans[&t.pin].access).collect();
+            let pairs: Vec<(u32, u32)> =
+                self.input.vias.iter().map(|v| (v.lower, v.upper)).collect();
+            let merged_wires = crate::wire_runs::collinear_runs(
+                &wires.iter().collect::<Vec<_>>(),
+                &vias_ref,
+                &pairs,
+                &access_ref,
+                self.limits.max_comparisons,
+            )?;
+            return Ok((
+                RawOutcome::Routed(RawNetRoute {
+                    wires: merged_wires,
+                    vias: out_vias,
+                    rects: local_own,
+                }),
+                work - base_work,
+                exp_delta,
+            ));
+        }
+
+        Ok((last_outcome, work - base_work, exp_delta))
     }
 }
 
@@ -4986,6 +6352,9 @@ fn reduce_vias_passes(
         // count (2, 3, 4-5, 6-10, more).
         let mut classes = [[0usize; 4]; 5];
         for &(_, net) in &order {
+            if groups[&net].iter().any(|t| plans[&t.pin].prior_backed) {
+                continue;
+            }
             let class = match groups[&net].len() {
                 0..=2 => 0,
                 3 => 1,
@@ -5471,15 +6840,33 @@ fn terminal_groups(input: &RouteInput) -> Result<BTreeMap<u32, Vec<&Terminal>>> 
     Ok(groups)
 }
 
+/// Reusable in-memory cache of stable pin-escape plans across repeated ECO
+/// routing trials (e.g. antenna diode closure) on the same base grid.
+#[derive(Clone, Default)]
+pub struct PriorEscapeCache(
+    std::sync::Arc<std::sync::Mutex<Option<prior_escape::CachedStableEscapes>>>,
+);
+
+impl std::fmt::Debug for PriorEscapeCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PriorEscapeCache").finish_non_exhaustive()
+    }
+}
+
 /// ECO routing: the geometry of an earlier routing of the same design, by
 /// router net id of *this* input (the caller maps names and drops nets whose
 /// pins changed). Only wires and vias are kept; cleanup patches are rebuilt.
 #[derive(Clone, Debug, Default)]
 pub struct PriorRoutes {
     pub nets: BTreeMap<u32, (Vec<Wire>, Vec<Via>)>,
+    /// Optional prior pin-access landing points keyed by *this* input's pin ID.
+    /// Allows O(1) escape preservation for unchanged nets far from added pins.
+    pub access: HashMap<u32, Access>,
     /// Exact added diode pin IDs to delay until unchanged routes are reserved.
     /// Empty selects ordinary pin access.
     pub preserve_escape_pins: BTreeSet<u32>,
+    /// Optional cross-trial cache of stable pin escape plans.
+    pub escape_cache: Option<PriorEscapeCache>,
 }
 
 /// Track routing that first keeps every prior net whose geometry still
@@ -5532,9 +6919,11 @@ pub(crate) fn route_with_prior(
     r.guard("setup")?;
     trace("spatial index", t0, format_args!("work {}", r.spatial.work));
     let all: Vec<&Terminal> = groups.values().flatten().copied().collect();
-    let mut plans = if let Some(prior) = prior.filter(|p| !p.preserve_escape_pins.is_empty()) {
+    let (mut plans, pre_routed) = if let Some(prior) =
+        prior.filter(|p| !p.preserve_escape_pins.is_empty())
+    {
         match prior_escape::reserve(&mut r, &groups, &all, prior, estimate.total()) {
-            Ok(plans) => plans,
+            Ok(res) => res,
             Err(error @ crate::Error::PinAccess { .. }) => {
                 eprintln!(
                     "[troute] prior escape preservation fell back to ordinary access: {error}"
@@ -5549,12 +6938,12 @@ pub(crate) fn route_with_prior(
                 prior_escape::charge(&mut r, work)?;
                 r.expansions = expansions;
                 r.access_retries = retries.saturating_add(1);
-                r.reserve(&all)?
+                (r.reserve(&all)?, BTreeMap::new())
             }
             Err(error) => return Err(error),
         }
     } else {
-        r.reserve(&all)?
+        (r.reserve(&all)?, BTreeMap::new())
     };
     r.guard("pin access")?;
     trace(
@@ -5587,9 +6976,11 @@ pub(crate) fn route_with_prior(
             )?;
         }
     }
-    // Global routing over the escape tops.
+    // Global routing over the escape tops (skip already pre-routed prior nets,
+    // building their fallback guides directly from their existing geometry).
     let nets: Vec<(u32, Vec<u32>)> = groups
         .iter()
+        .filter(|(net, _)| !pre_routed.contains_key(net))
         .map(|(net, g)| {
             let mut cells: Vec<u32> = g
                 .iter()
@@ -5603,7 +6994,24 @@ pub(crate) fn route_with_prior(
             (*net, cells)
         })
         .collect();
-    let guides = r.global(&nets, &plans)?;
+    let mut guides = if nets.is_empty() {
+        BTreeMap::new()
+    } else {
+        r.global(&nets, &plans)?
+    };
+    for (&net, route) in &pre_routed {
+        let mut cells: Vec<u32> = groups[&net]
+            .iter()
+            .map(|t| r.cells.of(r.graph.point(plans[&t.pin].top).1))
+            .collect();
+        for w in &route.wires {
+            cells.push(r.cells.of(w.start));
+            cells.push(r.cells.of(w.end));
+        }
+        cells.sort_unstable();
+        cells.dedup();
+        guides.insert(net, cells);
+    }
     r.guard("global routing")?;
     trace(
         "global",
@@ -5633,9 +7041,22 @@ pub(crate) fn route_with_prior(
     let mut queue: VecDeque<u32> = VecDeque::new();
     let none = BTreeMap::new();
     let mut detour = DetourLedger::new(limits.repair_detour);
+    for (net, route) in pre_routed {
+        detour.record(net, &route);
+        retain_route(
+            &mut routed,
+            &mut retained_edges,
+            net,
+            route,
+            limits.max_segments,
+        )?;
+    }
     if let Some(prior) = prior {
-        let mut kept = 0usize;
+        let mut kept = routed.len();
         for (&net, terminals) in &groups {
+            if routed.contains_key(&net) {
+                continue;
+            }
             if let Some(route) = r.import_prior(net, terminals, &plans, prior)? {
                 detour.record(net, &route);
                 retain_route(
@@ -5649,6 +7070,13 @@ pub(crate) fn route_with_prior(
             }
         }
         r.guard("prior routes")?;
+        // Materialize real escape plans for any net whose prior route was
+        // rejected so detailed routing has committed escape geometry.
+        for (&net, terminals) in &groups {
+            if !routed.contains_key(&net) {
+                r.ensure_net_plans(terminals, &mut plans, retained_edges)?;
+            }
+        }
         trace(
             "prior",
             t0,
@@ -5661,32 +7089,334 @@ pub(crate) fn route_with_prior(
             ),
         );
     }
-    for (index, &(_, net)) in order.iter().enumerate() {
-        if routed.contains_key(&net) {
-            continue;
-        }
-        if index.is_multiple_of(1000) {
+    let first_pass_cap = r
+        .limits
+        .scouts
+        .as_ref()
+        .and_then(|scouts| scouts.first_pass_expansions)
+        .map(|n| n.min(r.limits.max_search_expansions));
+    let max_via_pad = input
+        .vias
+        .iter()
+        .flat_map(|v| &v.shapes)
+        .map(|s| {
+            s.rect
+                .lx
+                .abs()
+                .max(s.rect.ux.abs())
+                .max(s.rect.ly.abs())
+                .max(s.rect.uy.abs())
+        })
+        .max()
+        .unwrap_or(0);
+    let max_layer_pad = input
+        .layers
+        .iter()
+        .map(|l| l.spacing.saturating_add(l.width))
+        .max()
+        .unwrap_or(0);
+    let pad_extra =
+        ((max_layer_pad.saturating_add(max_via_pad) + r.cells.g - 1) / r.cells.g).max(1) as usize;
+    let gbox_pad = r.plan.expand_margin.saturating_add(pad_extra);
+    let gboxes: Vec<(usize, usize, usize, usize)> = if order.len() >= 16 {
+        order
+            .iter()
+            .map(|&(_, net)| {
+                let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
+                for &c in &guides[&net] {
+                    let (x, y) = r.cells.xy(c);
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                }
+                (
+                    x0.saturating_sub(gbox_pad),
+                    y0.saturating_sub(gbox_pad),
+                    x1.saturating_add(gbox_pad),
+                    y1.saturating_add(gbox_pad),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut pending_order: VecDeque<usize> = (0..order.len())
+        .filter(|&idx| !routed.contains_key(&order[idx].1))
+        .collect();
+    let mut processed = 0usize;
+    let mut next_trace = 0usize;
+    let mut next_guard = 512usize;
+    let mut net_batch: Vec<usize> = Vec::with_capacity(64);
+    let mut net_deferred: Vec<usize> = Vec::with_capacity(32);
+    let mut blocked_gboxes: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(96);
+    let worker_search_limit = limits
+        .max_search_expansions
+        .saturating_add(limits.max_heap)
+        .min(r.graph.len);
+    let detail_threads = rayon::current_num_threads().max(1);
+    let mut detail_workers: Vec<DetailWorker> = if pending_order.len() >= 16 {
+        let count = (pending_order.len() / 4).clamp(1, detail_threads);
+        (0..count)
+            .map(|_| {
+                DetailWorker::new(
+                    r.graph.len,
+                    worker_search_limit,
+                    limits.max_heap,
+                    r.cells.len(),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    while !pending_order.is_empty() {
+        if processed >= next_trace {
             let (_, entries, shapes, _) = r.spatial.footprint();
             trace(
                 "detailed progress",
                 t0,
                 format_args!(
-                    "nets {index}/{} failed {} shapes {shapes} bin_entries {entries} work {} exp {}",
+                    "nets {processed}/{} failed {} shapes {shapes} bin_entries {entries} work {} exp {}",
                     order.len(),
                     queue.len(),
                     r.spatial.work,
                     r.expansions
                 ),
             );
+            next_trace = processed + 1000;
         }
+        if !detail_workers.is_empty()
+            && pending_order.len() >= 8
+            && r.history.is_zero()
+            && r.notch_zones.is_empty()
+            && r.own_exclusions.is_empty()
+        {
+            net_batch.clear();
+            net_deferred.clear();
+            blocked_gboxes.clear();
+            while let Some(idx) = pending_order.pop_front() {
+                let net = order[idx].1;
+                if groups[&net].len() > 64 {
+                    net_deferred.push(idx);
+                    break;
+                }
+                let gb = gboxes[idx];
+                let conflicts = blocked_gboxes
+                    .iter()
+                    .any(|b| gb.0 <= b.2 && b.0 <= gb.2 && gb.1 <= b.3 && b.1 <= gb.3);
+                blocked_gboxes.push(gb);
+                if conflicts {
+                    net_deferred.push(idx);
+                    if net_deferred.len() >= 32 {
+                        break;
+                    }
+                } else {
+                    net_batch.push(idx);
+                    if net_batch.len() >= 64 {
+                        break;
+                    }
+                }
+            }
+            for idx in net_deferred.drain(..).rev() {
+                pending_order.push_front(idx);
+            }
+            let mut speculative = false;
+            if net_batch.len() < 4 {
+                for &idx in net_batch.iter().rev() {
+                    pending_order.push_front(idx);
+                }
+                net_batch.clear();
+                let spec_cap = (detail_workers.len() * 2).clamp(8, 32);
+                while net_batch.len() < spec_cap {
+                    let Some(&idx) = pending_order.front() else {
+                        break;
+                    };
+                    let net = order[idx].1;
+                    if groups[&net].len() > 64 {
+                        break;
+                    }
+                    let _ = pending_order.pop_front();
+                    net_batch.push(idx);
+                }
+                if net_batch.len() >= 4 {
+                    speculative = true;
+                }
+            }
+            if net_batch.len() >= 4 {
+                let base_work = r.spatial.work;
+                let base_exp = r.expansions;
+                let next_item = AtomicUsize::new(0);
+                let active_workers = net_batch.len().min(detail_workers.len());
+                type DetailEval = Result<(RawOutcome, usize, usize)>;
+                let worker_out: Vec<Vec<(usize, DetailEval)>> = detail_workers[..active_workers]
+                    .par_iter_mut()
+                    .map(|worker| {
+                        let mut local = Vec::new();
+                        loop {
+                            let pos = next_item.fetch_add(1, Ordering::Relaxed);
+                            if pos >= net_batch.len() {
+                                break;
+                            }
+                            let idx = net_batch[pos];
+                            let net = order[idx].1;
+                            let res = r.route_net_hard_readonly(
+                                worker,
+                                base_work,
+                                base_exp,
+                                net,
+                                &groups[&net],
+                                &plans,
+                                &guides[&net],
+                                first_pass_cap,
+                            );
+                            local.push((pos, res));
+                        }
+                        local
+                    })
+                    .collect();
+                let mut results: Vec<Option<Result<(RawOutcome, usize, usize)>>> =
+                    (0..net_batch.len()).map(|_| None).collect();
+                for chunk in worker_out {
+                    for (pos, res) in chunk {
+                        results[pos] = Some(res);
+                    }
+                }
+                let mut committed_by_layer: Vec<Vec<Rect>> = if speculative {
+                    vec![Vec::new(); r.input.layers.len()]
+                } else {
+                    Vec::new()
+                };
+                let mut committed_bbox: Vec<Option<Rect>> = if speculative {
+                    vec![None; r.input.layers.len()]
+                } else {
+                    Vec::new()
+                };
+                let mut conflicts_requeue: Vec<usize> = Vec::new();
+                for (pos, (res, &idx)) in results.into_iter().zip(&net_batch).enumerate() {
+                    let net = order[idx].1;
+                    let (outcome, work_delta, exp_delta) =
+                        res.ok_or_else(|| invalid("missing parallel detail result"))??;
+                    r.spatial.work = r
+                        .spatial
+                        .work
+                        .checked_add(work_delta)
+                        .filter(|&w| w <= limits.max_comparisons)
+                        .ok_or_else(|| budget("routing comparison limit"))?;
+                    r.expansions = r
+                        .expansions
+                        .checked_add(exp_delta)
+                        .filter(|&e| e <= limits.max_expansions)
+                        .ok_or_else(|| {
+                            budget(&format!(
+                                "routing expansion limit: total detailed, net {net}"
+                            ))
+                        })?;
+                    match outcome {
+                        RawOutcome::Routed(raw) => {
+                            if speculative && pos > 0 {
+                                let mut collides = false;
+                                'check_rects: for &(layer, rect) in &raw.rects {
+                                    let li = layer as usize;
+                                    let Some(bbox) = committed_bbox[li] else {
+                                        continue;
+                                    };
+                                    let rule = &r.input.layers[li];
+                                    let query = expand(rect, rule.spacing)?;
+                                    if !crate::routing::overlap(query, bbox) {
+                                        continue;
+                                    }
+                                    for &other in &committed_by_layer[li] {
+                                        if crate::routing::overlap(query, other)
+                                            && !(r.input.rules
+                                                && crate::routing::routing_separated(
+                                                    rule, rect, other,
+                                                ))
+                                        {
+                                            collides = true;
+                                            break 'check_rects;
+                                        }
+                                    }
+                                }
+                                if collides {
+                                    conflicts_requeue.push(idx);
+                                    continue;
+                                }
+                            }
+                            let mut shapes = Vec::with_capacity(raw.rects.len());
+                            for (layer, rect) in raw.rects {
+                                if speculative {
+                                    let li = layer as usize;
+                                    committed_by_layer[li].push(rect);
+                                    committed_bbox[li] = Some(match committed_bbox[li] {
+                                        Some(b) => Rect {
+                                            lx: b.lx.min(rect.lx),
+                                            ly: b.ly.min(rect.ly),
+                                            ux: b.ux.max(rect.ux),
+                                            uy: b.uy.max(rect.uy),
+                                        },
+                                        None => rect,
+                                    });
+                                }
+                                shapes.push(r.spatial.add_routed(Blockage {
+                                    layer,
+                                    rect,
+                                    net: Some(net),
+                                })?);
+                            }
+                            let route = NetRoute {
+                                wires: raw.wires,
+                                vias: raw.vias,
+                                shapes,
+                            };
+                            r.release_portals(&groups[&net], &plans);
+                            detour.record(net, &route);
+                            retain_route(
+                                &mut routed,
+                                &mut retained_edges,
+                                net,
+                                route,
+                                limits.max_segments,
+                            )?;
+                        }
+                        RawOutcome::Limited { swap_first_two } => {
+                            if swap_first_two
+                                && let Some(group) = groups.get_mut(&net)
+                                && group.len() >= 2
+                            {
+                                group.swap(0, 1);
+                            }
+                            queue.push_back(net);
+                        }
+                        RawOutcome::Failed => {
+                            queue.push_back(net);
+                        }
+                    }
+                    processed += 1;
+                }
+                for idx in conflicts_requeue.into_iter().rev() {
+                    pending_order.push_front(idx);
+                }
+                if r.spatial.should_compact() {
+                    r.spatial.compact_dead()?;
+                }
+                if processed >= next_guard {
+                    r.guard("detailed routing")?;
+                    next_guard = processed + 512;
+                }
+                continue;
+            } else {
+                for &idx in net_batch.iter().rev() {
+                    pending_order.push_front(idx);
+                }
+            }
+        }
+        let Some(idx) = pending_order.pop_front() else {
+            break;
+        };
+        let net = order[idx].1;
         let g = &guides[&net];
         let mut done = false;
-        let first_pass_cap = r
-            .limits
-            .scouts
-            .as_ref()
-            .and_then(|scouts| scouts.first_pass_expansions)
-            .map(|n| n.min(r.limits.max_search_expansions));
         for expand_by in [None, Some(r.plan.expand_margin)] {
             if r.close_expanded {
                 if let Some(m) = expand_by {
@@ -5735,6 +7465,7 @@ pub(crate) fn route_with_prior(
         if !done {
             queue.push_back(net);
         }
+        processed += 1;
     }
     trace(
         "detailed",
@@ -6388,6 +8119,7 @@ pub(crate) fn route_with_prior(
                                 for id in old.shapes {
                                     r.spatial.remove(id);
                                 }
+                                r.ensure_net_plans(&groups[&v], &mut plans, retained_edges)?;
                                 true
                             } else {
                                 false
@@ -6866,6 +8598,7 @@ pub(crate) fn route_with_prior(
                     r.spatial.remove(id);
                 }
             }
+            r.ensure_net_plans(&groups[&net], &mut plans, retained_edges)?;
             if !relaxed.contains(&net) {
                 strict.insert(net);
             }
@@ -6888,6 +8621,9 @@ fn cut_wide_cycle(
     owner: u32,
     region: LayerRect,
 ) -> Result<bool> {
+    if groups[&owner].iter().any(|t| plans[&t.pin].prior_backed) {
+        return Ok(false);
+    }
     let Some(detail) = routed.get_mut(&owner) else {
         return Ok(false);
     };
@@ -8782,7 +10518,7 @@ mod tests {
                 bend_cost: 0,
                 wrong_way_override: None,
                 portals_released: HashSet::with_hasher(BuildFx),
-                access_hint: Vec::new(),
+                skip_portals: false,
                 keep_hints_after_repair: false,
                 no_access_retry: false,
                 access_retries: 0,
@@ -8806,7 +10542,6 @@ mod tests {
                 via_pad_ok: vec![vec![true; design.vias.len()]; design.layers.len()],
                 min_run: vec![0; design.layers.len()],
                 area_level: 0,
-                escape_area: false,
                 access_entries: 0,
                 access_cache_bytes: 0,
                 notch_zones: BTreeMap::new(),
@@ -9980,6 +11715,7 @@ mod tests {
                 wires: wires.into_boxed_slice(),
                 vias: vias.into_boxed_slice(),
                 shapes: shapes.into_boxed_slice(),
+                prior_backed: false,
             });
         }
         assert_eq!(
@@ -11188,7 +12924,9 @@ mod tests {
         }
         let old_length = route_length(&route);
         let prior = case.prior.map(|same| PriorRoutes {
+            access: HashMap::new(),
             preserve_escape_pins: BTreeSet::new(),
+            escape_cache: None,
             nets: BTreeMap::from([(
                 0,
                 if same {
@@ -12221,6 +13959,7 @@ mod tests {
                 wires: wires.into_boxed_slice(),
                 vias: vias.into_boxed_slice(),
                 shapes: shapes.into_boxed_slice(),
+                prior_backed: false,
             }
         };
         let stub = ([100, 100], [100, 140], 1);
@@ -13410,14 +15149,12 @@ mod tests {
         // Only topology matters to this helper; it must not assume adjacent layer ids.
         graph.pairs.push(shortcut);
         assert_eq!(graph.hop_distances().unwrap()[0][2], 1);
-        let p = AccessPotential {
-            dx: vec![10, 0],
-            dy: vec![5, 0],
-            hops: vec![80, 0],
-        };
-        assert_eq!(p.cost(0).unwrap(), 95);
-        assert_eq!(p.cost(3).unwrap(), 80);
-        assert_eq!(p.cost(4).unwrap(), 15);
+        let dx = [10u64, 0];
+        let dy = [5u64, 0];
+        let hops = [80u64, 0];
+        assert_eq!(pot_cost(&dx, &dy, &hops, 0).unwrap(), 95);
+        assert_eq!(pot_cost(&dx, &dy, &hops, 3).unwrap(), 80);
+        assert_eq!(pot_cost(&dx, &dy, &hops, 4).unwrap(), 15);
     }
     #[test]
     fn soft_weight_is_explicit_bounded_and_omitted_from_legacy_encoding() {

@@ -9,13 +9,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type Bin = [i64; 2];
 
+#[derive(Clone)]
 struct LegalRow {
     orientation: Orientation,
     segments: Vec<(i64, i64)>,
     occupied: BTreeMap<i64, (String, i64)>,
 }
 
-struct CellPosition {
+#[derive(Clone)]
+pub(crate) struct CellPosition {
     placed: Placed,
     orientation: Orientation,
     fixed: bool,
@@ -28,6 +30,7 @@ pub(crate) struct PlacementEdit {
     pub displacement: u64,
 }
 
+#[derive(Clone)]
 pub(crate) struct Legalizer {
     rows: BTreeMap<i64, LegalRow>,
     positions: BTreeMap<String, CellPosition>,
@@ -128,6 +131,10 @@ impl Legalizer {
         self.positions.get(name).is_some_and(|p| p.fixed)
     }
 
+    pub(crate) fn core_area(&self) -> Rect {
+        self.core
+    }
+
     pub fn positions(&self) -> impl Iterator<Item = (&str, [i64; 2])> + '_ {
         self.positions
             .iter()
@@ -212,8 +219,19 @@ impl Legalizer {
     }
 
     pub fn apply(&mut self, name: &str, change: PlacementEdit) {
-        if let Some(old) = self.positions.remove(name) {
-            let p = old.placed;
+        let _ = self.apply_undoable(name, change);
+    }
+
+    /// Apply a placement edit and return the previous position (if any) so a
+    /// rejected batch/group can roll back in O(k) without cloning the whole chip.
+    pub(crate) fn apply_undoable(
+        &mut self,
+        name: &str,
+        change: PlacementEdit,
+    ) -> Option<CellPosition> {
+        let old = self.positions.remove(name);
+        if let Some(old_ref) = &old {
+            let p = old_ref.placed;
             self.rows.get_mut(&p.y).unwrap().occupied.remove(&p.x);
             for (bin, area) in self.covered_bins(p) {
                 let used = self.occupancy.get_mut(&bin).unwrap();
@@ -240,6 +258,37 @@ impl Legalizer {
                 fixed: false,
             },
         );
+        old
+    }
+
+    pub(crate) fn rollback_apply(&mut self, undo: Vec<(String, Option<CellPosition>)>) {
+        for (name, prior) in undo.into_iter().rev() {
+            if let Some(cur) = self.positions.remove(&name) {
+                let p = cur.placed;
+                self.rows.get_mut(&p.y).unwrap().occupied.remove(&p.x);
+                for (bin, area) in self.covered_bins(p) {
+                    let used = self.occupancy.get_mut(&bin).unwrap();
+                    *used -= area;
+                    if *used == 0 {
+                        self.occupancy.remove(&bin);
+                    }
+                }
+            }
+            if let Some(old) = prior {
+                let p = old.placed;
+                if !old.fixed {
+                    self.rows
+                        .get_mut(&p.y)
+                        .unwrap()
+                        .occupied
+                        .insert(p.x, (name.clone(), p.x + p.width));
+                    for (bin, area) in self.covered_bins(p) {
+                        *self.occupancy.entry(bin).or_default() += area;
+                    }
+                }
+                self.positions.insert(name, old);
+            }
+        }
     }
 
     fn bin_origin(&self, bin: Bin) -> [i128; 2] {

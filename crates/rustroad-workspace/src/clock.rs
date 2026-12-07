@@ -684,9 +684,12 @@ pub(crate) fn validate_tree(bundle: &PhysicalBundle) -> Result<()> {
         if let (PinOwner::Instance { instance, terminal }, Some(net)) = (pin.owner, pin.net)
             && let Some(list) = receivers.get_mut(&net)
         {
-            let spec = &model.masters[model.instance_masters[instance as usize] as usize].pins
-                [terminal as usize];
-            if !spec.use_.is_supply() && spec.direction == Some(Direction::Input) {
+            let master = &model.masters[model.instance_masters[instance as usize] as usize];
+            let spec = &master.pins[terminal as usize];
+            if !spec.use_.is_supply()
+                && spec.direction == Some(Direction::Input)
+                && !is_passive_antenna(master)
+            {
                 receiver_count += 1;
                 if receiver_count > cfg.max_work || list.len() >= fanout {
                     return Err(budget("clock receiver work/fanout limit"));

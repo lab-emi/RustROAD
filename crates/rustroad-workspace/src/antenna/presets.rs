@@ -129,9 +129,89 @@ struct LayerRule {
     layers: Vec<String>,
     area_ratio: Option<i64>,
     sidewall_ratio: Option<i64>,
+    #[serde(default)]
+    diff_sidewall_linear: Option<[i64; 2]>,
     thickness_um: Option<String>,
     #[serde(default)]
     cumulative: bool,
+}
+
+/// Conservative lower envelope of an optional LEF PWL curve and a foundry linear
+/// diode rule `intercept + slope_per_um2 * diff_um2`, preserving exact compliance
+/// with both the technology LEF and the foundry GDS antenna deck.
+fn cap_ratio_with_linear(
+    existing: Option<&rustroad_formats::lef::AntennaRatio>,
+    intercept: i64,
+    slope_per_um2: i64,
+    dbu2: i64,
+) -> rustroad_formats::lef::AntennaRatio {
+    use rustroad_formats::lef::AntennaRatio;
+    let s = RATIO_SCALE as f64;
+    let d2 = dbu2.max(1) as f64;
+    let lin = |x_dbu2: f64| -> f64 { intercept as f64 + slope_per_um2 as f64 * (x_dbu2 / d2) };
+    let lef_pts: Vec<[f64; 2]> = match existing {
+        Some(AntennaRatio::Pwl(pts)) if !pts.is_empty() => {
+            pts.iter().map(|q| [q[0] as f64, q[1] as f64 / s]).collect()
+        }
+        Some(AntennaRatio::Value(v)) => vec![[0.0, *v as f64 / s]],
+        _ => {
+            let max_x = dbu2.saturating_mul(25);
+            return AntennaRatio::Pwl(vec![
+                [0, intercept * RATIO_SCALE],
+                [max_x, (intercept + 25 * slope_per_um2) * RATIO_SCALE],
+            ]);
+        }
+    };
+    let eval_lef = |x: f64| -> f64 {
+        if x <= lef_pts[0][0] {
+            return lef_pts[0][1];
+        }
+        for w in lef_pts.windows(2) {
+            if x <= w[1][0] {
+                let span = (w[1][0] - w[0][0]).max(1e-12);
+                return w[0][1] + (w[1][1] - w[0][1]) * ((x - w[0][0]) / span);
+            }
+        }
+        lef_pts[lef_pts.len() - 1][1]
+    };
+    let mut xs: Vec<f64> = lef_pts.iter().map(|p| p[0]).collect();
+    if xs[0] > 0.0 {
+        xs.insert(0, 0.0);
+    }
+    let last_x = *xs.last().unwrap_or(&0.0);
+    let cap_y = lef_pts[lef_pts.len() - 1][1];
+    for w in lef_pts.windows(2) {
+        let dx = w[1][0] - w[0][0];
+        if dx <= 0.0 {
+            continue;
+        }
+        let m_lef = (w[1][1] - w[0][1]) / dx;
+        let m_lin = slope_per_um2 as f64 / d2;
+        let denom = m_lef - m_lin;
+        if denom.abs() > 1e-18 {
+            let xi = (intercept as f64 - (w[0][1] - m_lef * w[0][0])) / denom;
+            if xi > w[0][0] && xi < w[1][0] {
+                xs.push(xi);
+            }
+        }
+    }
+    if slope_per_um2 > 0 {
+        let x_cap = (cap_y - intercept as f64) * d2 / (slope_per_um2 as f64);
+        if x_cap > last_x && x_cap.is_finite() {
+            xs.push(x_cap);
+        }
+    }
+    xs.sort_by(f64::total_cmp);
+    let mut out: Vec<[i64; 2]> = Vec::with_capacity(xs.len());
+    for x in xs {
+        let xi = x.round() as i64;
+        if out.last().is_some_and(|p| p[0] == xi) {
+            continue;
+        }
+        let y = eval_lef(x).min(lin(x));
+        out.push([xi, (y * s).round() as i64]);
+    }
+    AntennaRatio::Pwl(out)
 }
 
 impl Profile {
@@ -140,6 +220,7 @@ impl Profile {
     pub(super) fn add_rules(
         &self,
         rules: &mut HashMap<String, LayerAntenna>,
+        dbu2: i64,
     ) -> Result<HashMap<String, i64>> {
         let mut thickness = HashMap::new();
         for rule in &self.layer_rules {
@@ -167,6 +248,14 @@ impl Profile {
                     layer
                         .side_area_ratio
                         .get_or_insert_with(|| scaled(sidewall_ratio));
+                }
+                if let Some([intercept, slope_per_um2]) = rule.diff_sidewall_linear {
+                    layer.diff_side_area_ratio = Some(cap_ratio_with_linear(
+                        layer.diff_side_area_ratio.as_ref(),
+                        intercept,
+                        slope_per_um2,
+                        dbu2,
+                    ));
                 }
                 if let Some(value) = thickness_1e4 {
                     thickness.insert(name.clone(), value);
@@ -269,7 +358,7 @@ mod tests {
             },
         )]);
         let (sky, source) = AntennaPdk::Sky130.profile().unwrap();
-        let thickness = sky.add_rules(&mut rules).unwrap();
+        let thickness = sky.add_rules(&mut rules, 1_000_000).unwrap();
         let contact = sky.pin_contact.unwrap();
         assert_eq!((contact.layer.as_str(), contact.area_ratio), ("licon", 3));
         assert_eq!(rules["mcon"].diff_area_ratio, Some(pwl));
@@ -283,7 +372,7 @@ mod tests {
             .profile()
             .unwrap()
             .0
-            .add_rules(&mut rules)
+            .add_rules(&mut rules, 1_000_000)
             .unwrap();
         assert_eq!(rules["TopMetal2"].cum_area_ratio, Some(200 * RATIO_SCALE));
         assert_eq!(rules["TopVia2"].cum_area_ratio, Some(20 * RATIO_SCALE));
@@ -293,7 +382,7 @@ mod tests {
             .profile()
             .unwrap()
             .0
-            .add_rules(&mut rules)
+            .add_rules(&mut rules, 1_000_000)
             .unwrap();
         assert_eq!(rules["Metal5"].side_area_ratio, Some(400 * RATIO_SCALE));
         assert_eq!(rules["Via4"].area_ratio, Some(20 * RATIO_SCALE));

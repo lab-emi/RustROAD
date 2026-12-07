@@ -14,23 +14,21 @@ use super::{
 
 impl BinGrid {
     fn chained(&self, x: i64, y: i64) -> bool {
-        self.mode == BinMode::Paged || (self.mode == BinMode::Dense && self.slot(x, y).is_some())
-    }
-    fn page_key(layer: u32, x: i64, y: i64) -> ((u32, i64, i64), usize) {
-        (
-            (
-                layer,
-                x.div_euclid(BIN_PAGE_SIDE),
-                y.div_euclid(BIN_PAGE_SIDE),
-            ),
-            (y.rem_euclid(BIN_PAGE_SIDE) * BIN_PAGE_SIDE + x.rem_euclid(BIN_PAGE_SIDE)) as usize,
-        )
+        matches!(self.mode, BinMode::Paged | BinMode::Dense) && self.slot(x, y).is_some()
     }
     /// `[head, tail]` of a chained bin (empty when never allocated).
     fn cell(&self, layer: u32, x: i64, y: i64) -> [u32; 2] {
         if self.mode == BinMode::Paged {
-            let (key, slot) = Self::page_key(layer, x, y);
-            return self.pages.get(&key).map_or([NIL, NIL], |p| p[slot]);
+            let (ux, uy) = ((x - self.bx0) as usize, (y - self.by0) as usize);
+            let dir = &self.page_dir[layer as usize];
+            if dir.is_empty() {
+                return [NIL, NIL];
+            }
+            let p = dir[(uy >> 5) * self.pnx + (ux >> 5)];
+            if p == NIL {
+                return [NIL, NIL];
+            }
+            return self.page_pool[p as usize][((uy & 31) << 5) | (ux & 31)];
         }
         let k = self.slot(x, y).expect("dense bin is inside the grid");
         self.cells[layer as usize]
@@ -40,13 +38,33 @@ impl BinGrid {
     }
     fn set_cell(&mut self, layer: u32, x: i64, y: i64, value: [u32; 2]) -> Result<()> {
         if self.mode == BinMode::Paged {
-            let (key, slot) = Self::page_key(layer, x, y);
-            self.pages
-                .try_reserve(1)
-                .map_err(|_| budget("routing bin-page allocation"))?;
-            self.pages
-                .entry(key)
-                .or_insert_with(|| Box::new([[NIL, NIL]; BIN_PAGE_CELLS]))[slot] = value;
+            let (ux, uy) = ((x - self.bx0) as usize, (y - self.by0) as usize);
+            let dir = &mut self.page_dir[layer as usize];
+            if dir.is_empty() {
+                let total = self
+                    .pnx
+                    .checked_mul(self.pny)
+                    .ok_or_else(|| budget("routing bin-page directory overflow"))?;
+                dir.try_reserve_exact(total)
+                    .map_err(|_| budget("routing bin-page directory allocation"))?;
+                dir.resize(total, NIL);
+            }
+            let dir_idx = (uy >> 5) * self.pnx + (ux >> 5);
+            let page_idx = if dir[dir_idx] == NIL {
+                let next = u32::try_from(self.page_pool.len())
+                    .ok()
+                    .filter(|&n| n != NIL)
+                    .ok_or_else(|| budget("routing bin-page count"))?;
+                self.page_pool
+                    .try_reserve(1)
+                    .map_err(|_| budget("routing bin-page allocation"))?;
+                self.page_pool.push(Box::new([[NIL, NIL]; BIN_PAGE_CELLS]));
+                dir[dir_idx] = next;
+                next as usize
+            } else {
+                dir[dir_idx] as usize
+            };
+            self.page_pool[page_idx][((uy & 31) << 5) | (ux & 31)] = value;
             return Ok(());
         }
         let k = self.slot(x, y).expect("dense bin is inside the grid");
@@ -255,14 +273,21 @@ impl Spatial<'_> {
                 }
             }
         }
-        for (&(layer, px, py), page) in &self.bins.pages {
-            for (slot, cell) in page.iter().enumerate() {
-                if cell[0] != NIL {
-                    let (x, y) = (
-                        px * BIN_PAGE_SIDE + slot as i64 % BIN_PAGE_SIDE,
-                        py * BIN_PAGE_SIDE + slot as i64 / BIN_PAGE_SIDE,
-                    );
-                    out.insert((layer, x, y), walk(cell[0]));
+        for (layer, dir) in self.bins.page_dir.iter().enumerate() {
+            for (dir_idx, &p) in dir.iter().enumerate() {
+                if p == NIL {
+                    continue;
+                }
+                let px = (dir_idx % self.bins.pnx) as i64;
+                let py = (dir_idx / self.bins.pnx) as i64;
+                for (slot, cell) in self.bins.page_pool[p as usize].iter().enumerate() {
+                    if cell[0] != NIL {
+                        let (x, y) = (
+                            self.bins.bx0 + px * BIN_PAGE_SIDE + (slot & 31) as i64,
+                            self.bins.by0 + py * BIN_PAGE_SIDE + (slot >> 5) as i64,
+                        );
+                        out.insert((layer as u32, x, y), walk(cell[0]));
+                    }
                 }
             }
         }

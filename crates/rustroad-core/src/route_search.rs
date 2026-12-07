@@ -303,6 +303,13 @@ impl Search {
             limit,
         })
     }
+    pub fn new_sparse(nodes: usize, limit: usize) -> Self {
+        Self {
+            records: Records::Sparse(Paged::new(nodes, limit)),
+            epoch: 0,
+            limit,
+        }
+    }
     pub fn begin(&mut self, epoch: u32) {
         self.epoch = epoch;
         if let Records::Sparse(records) = &mut self.records {
@@ -399,7 +406,7 @@ impl Search {
 
 enum HistoryRecords {
     Dense(Vec<u16>),
-    Sparse(HashMap<u32, u16>),
+    Sparse(HashMap<u32, u16, BuildFx>),
 }
 pub(crate) struct History {
     records: HistoryRecords,
@@ -477,7 +484,7 @@ impl History {
             values.resize(nodes, 0);
             HistoryRecords::Dense(values)
         } else {
-            HistoryRecords::Sparse(HashMap::new())
+            HistoryRecords::Sparse(HashMap::with_hasher(BuildFx))
         };
         Ok(Self {
             records,

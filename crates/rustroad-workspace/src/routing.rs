@@ -2224,11 +2224,13 @@ pub fn route_eco_with_options(
         routes,
         table: None,
     });
-    // The commit re-validates from its own input; free this one first.
+    // `route_cpu_ref*` just validated `routes` against `input` under
+    // `config.limits`; free `input` and commit without re-running the identical
+    // full-chip geometry validator.
     drop(input);
     metadata.format_version = 5;
     metadata.parent_revision = current;
-    let mut summary = crate::commit(path, metadata, &placed)?;
+    let mut summary = crate::commit_validated(path, metadata, &placed)?;
     rustroad_core::memory::trace("committed");
     summary.route_memory = memory;
     summary.eco_prior = eco.map(|(_, report)| report);

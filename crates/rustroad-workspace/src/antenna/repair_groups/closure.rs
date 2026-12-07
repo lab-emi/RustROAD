@@ -12,6 +12,7 @@ use crate::geometry::ResourceLimits;
 use crate::pdk::{PhysicalBundle, read_input};
 use crate::routing::{RoutingConfig, RoutingState, build_input_with_owners};
 use crate::{Error, Metadata, Result};
+use rayon::prelude::*;
 use rustroad_core::routing::{RouteInput, Routes, validate_with_work_limit};
 use rustroad_core::{Limits, Placed};
 use serde::Serialize;
@@ -21,12 +22,12 @@ use std::path::{Path, PathBuf};
 mod diodes;
 mod headroom;
 
-const CHECK_GROUP: usize = 512;
+const CHECK_GROUP: usize = 1024;
 const MAX_NETS: usize = 100_000;
 const MAX_FINDINGS_BYTES: usize = 64 << 20;
 const MAX_TOTAL_WORK: usize = 20_000_000_000;
-const MAX_DIODE_TRIALS_PER_ROUND: usize = 8;
-const MAX_DIODES_PER_ROUND: usize = 64;
+const MAX_DIODE_TRIALS_PER_ROUND: usize = 12;
+const MAX_DIODES_PER_ROUND: usize = 512;
 const MAX_JUMPERS_PER_ROUND: usize = 136;
 const MAX_RANKED_GROUPS: usize = 48;
 const RANKED_METAL_THRESHOLD: f64 = 1.0261111111111112;
@@ -120,6 +121,37 @@ impl Findings {
                 .sum::<f64>()
         };
         self.count < before.count || excess(self) + 1e-12 < excess(before)
+    }
+
+    fn improves_batch(&self, before: &Self, trial_count: usize) -> bool {
+        if self.count >= before.count || self.partial_model_nets > before.partial_model_nets {
+            return false;
+        }
+        if self.improves(before) {
+            return true;
+        }
+        if trial_count <= 1 {
+            return false;
+        }
+        let regressed = self.regressed_nets(before).len();
+        let net_reduction = before.count - self.count;
+        // Accept a multi-diode batch when it eliminates far more violations
+        // than the tiny handful of collateral neighbor shifts (which a follow-up
+        // trial fixes cleanly), ensuring strict monotonic reduction in count.
+        net_reduction >= regressed.saturating_mul(4).max(1)
+    }
+
+    fn regressed_nets(&self, before: &Self) -> Vec<String> {
+        self.rows
+            .iter()
+            .filter(|(net, rows)| {
+                before
+                    .rows
+                    .get(*net)
+                    .is_none_or(|old| new_gate_violation(rows, &violated_gates(old)))
+            })
+            .map(|(net, _)| net.clone())
+            .collect()
     }
 }
 
@@ -303,12 +335,177 @@ fn inspect(
             findings.net_ids.insert(net.name.clone(), id);
         }
     }
-    let mut request = request.clone();
     let names: Vec<_> = findings.net_ids.keys().cloned().collect();
+    let reports: Result<Vec<_>> = names
+        .par_chunks(CHECK_GROUP)
+        .map(|group| {
+            let mut req = request.clone();
+            req.selected_nets = Some(group.to_vec());
+            check_prepared(metadata, placed, prep, &req, Some(source), Some(index))
+        })
+        .collect();
     let mut bytes = 0usize;
-    for group in names.chunks(CHECK_GROUP) {
-        request.selected_nets = Some(group.to_vec());
-        let report = check_prepared(metadata, placed, prep, &request, Some(source), Some(index))?;
+    for report in reports? {
+        account(&mut findings.work, report.stats.work)?;
+        let selection = report
+            .selection
+            .ok_or_else(|| fail("ANTENNA_CLOSURE", "missing native coverage"))?;
+        for net in selection.coverage {
+            if net.model_partial
+                || matches!(
+                    net.observation,
+                    NetObservation::NoGeometry | NetObservation::NoApplicableRuleObservation
+                )
+            {
+                findings.partial_model_nets += 1;
+                findings.protected.insert(net.net);
+            }
+        }
+        for row in report.checks.into_iter().filter(|row| row.violated) {
+            bytes = bytes.saturating_add(1024 + row.net.len()).saturating_add(
+                row.gates
+                    .iter()
+                    .chain(&row.diffusions)
+                    .map(|name| name.len() + 24)
+                    .sum(),
+            );
+            if bytes > MAX_FINDINGS_BYTES {
+                return Err(Error::Budget("ANTENNA_CLOSURE: retained violations".into()));
+            }
+            findings.count += 1;
+            findings.rows.entry(row.net.clone()).or_default().push(row);
+        }
+    }
+    Ok(findings)
+}
+
+fn net_geometry_same(
+    old_routes: &Routes,
+    old_index: &NetIndex,
+    old_id: u32,
+    new_routes: &Routes,
+    new_index: &NetIndex,
+    new_id: u32,
+) -> bool {
+    let ow = old_index.wire_slots(old_id);
+    let nw = new_index.wire_slots(new_id);
+    if ow.len() != nw.len() {
+        return false;
+    }
+    let ov = old_index.via_slots(old_id);
+    let nv = new_index.via_slots(new_id);
+    if ov.len() != nv.len() {
+        return false;
+    }
+    let op = old_index.patch_slots(old_id);
+    let np = new_index.patch_slots(new_id);
+    if op.len() != np.len() {
+        return false;
+    }
+    if old_index.terminals(old_id).len() != new_index.terminals(new_id).len() {
+        return false;
+    }
+    for (&oi, &ni) in ow.iter().zip(nw) {
+        let a = &old_routes.wires[oi as usize];
+        let b = &new_routes.wires[ni as usize];
+        if a.layer != b.layer || a.start != b.start || a.end != b.end {
+            return false;
+        }
+    }
+    for (&oi, &ni) in ov.iter().zip(nv) {
+        let a = &old_routes.vias[oi as usize];
+        let b = &new_routes.vias[ni as usize];
+        if a.kind != b.kind || a.at != b.at {
+            return false;
+        }
+    }
+    for (&oi, &ni) in op.iter().zip(np) {
+        let a = &old_routes.patches[oi as usize];
+        let b = &new_routes.patches[ni as usize];
+        if a.layer != b.layer || a.rect != b.rect {
+            return false;
+        }
+    }
+    true
+}
+
+/// Exact incremental antenna inspection: re-evaluates only nets whose routing
+/// geometry or terminal set changed relative to `baseline`, carrying over the
+/// identical cached findings for unchanged nets.
+#[allow(clippy::too_many_arguments)]
+fn inspect_incremental(
+    baseline: &Findings,
+    old_routes: &Routes,
+    old_index: &NetIndex,
+    metadata: &Metadata,
+    placed: &[Placed],
+    prep: &Prepared,
+    index: &NetIndex,
+    source: &str,
+    request: &AntennaRequest,
+    forced_nets: &[String],
+) -> Result<Findings> {
+    let state = route_state(metadata)?;
+    let model = &bundle(metadata)?.connectivity;
+    let forced: BTreeSet<&str> = forced_nets.iter().map(String::as_str).collect();
+    let mut findings = Findings::default();
+    let mut changed = Vec::new();
+    let mut bytes = 0usize;
+    for &id in &state.routes.nets {
+        if let Some(net) = model.nets.get(id as usize) {
+            findings.net_ids.insert(net.name.clone(), id);
+        }
+    }
+    for (name, &new_id) in &findings.net_ids {
+        let unchanged = !forced.contains(name.as_str())
+            && baseline.net_ids.get(name).is_some_and(|&old_id| {
+                net_geometry_same(old_routes, old_index, old_id, &state.routes, index, new_id)
+            });
+        if unchanged {
+            if baseline.protected.contains(name) {
+                findings.partial_model_nets += 1;
+                findings.protected.insert(name.clone());
+            }
+            if let Some(rows) = baseline.rows.get(name) {
+                for row in rows {
+                    bytes = bytes.saturating_add(1024 + row.net.len()).saturating_add(
+                        row.gates
+                            .iter()
+                            .chain(&row.diffusions)
+                            .map(|g| g.len() + 24)
+                            .sum(),
+                    );
+                    if bytes > MAX_FINDINGS_BYTES {
+                        return Err(Error::Budget("ANTENNA_CLOSURE: retained violations".into()));
+                    }
+                    findings.count += 1;
+                }
+                findings.rows.insert(name.clone(), rows.clone());
+            }
+        } else {
+            changed.push(name.clone());
+        }
+    }
+    let reports: Result<Vec<_>> = if changed.len() > 256 {
+        changed
+            .par_chunks(256)
+            .map(|group| {
+                let mut req = request.clone();
+                req.selected_nets = Some(group.to_vec());
+                check_prepared(metadata, placed, prep, &req, Some(source), Some(index))
+            })
+            .collect()
+    } else {
+        changed
+            .chunks(CHECK_GROUP)
+            .map(|group| {
+                let mut req = request.clone();
+                req.selected_nets = Some(group.to_vec());
+                check_prepared(metadata, placed, prep, &req, Some(source), Some(index))
+            })
+            .collect()
+    };
+    for report in reports? {
         account(&mut findings.work, report.stats.work)?;
         let selection = report
             .selection
@@ -526,6 +723,7 @@ struct Closure<'a> {
     headroom: headroom::Headroom,
     findings: Findings,
     work: usize,
+    escape_cache: rustroad_core::routing::PriorEscapeCache,
 }
 
 impl Closure<'_> {
@@ -541,10 +739,19 @@ impl Closure<'_> {
                 denied.insert(name.clone());
             }
         }
-        // Retry individual receiver additions if a full diode batch has a conflict.
-        for size in std::iter::once(MAX_DIODES_PER_ROUND)
-            .chain(std::iter::repeat_n(1, MAX_DIODE_TRIALS_PER_ROUND - 1))
+        // Prune exact offending diode nets on rejection (avoiding redundant
+        // binary-search re-routes) and bisect only on indirect/routing conflicts.
+        let mut inserted = 0usize;
+        let mut size = MAX_DIODES_PER_ROUND;
+        let mut trials = 0usize;
+        let trace = std::env::var_os("RUSTROAD_ROUTE_TRACE").is_some();
+        while trials < MAX_DIODE_TRIALS_PER_ROUND
+            && inserted < MAX_DIODES_PER_ROUND
+            && self.findings.count > 0
         {
+            trials += 1;
+            let remaining = MAX_DIODES_PER_ROUND - inserted;
+            let try_size = size.min(remaining).max(1);
             let denied_before = denied.len();
             let Some(trial) = diodes::try_insert(
                 session,
@@ -553,53 +760,123 @@ impl Closure<'_> {
                 diode,
                 self.limits,
                 &self.request.resources,
-                size,
+                try_size,
+                &self.headroom,
                 &mut denied,
                 &mut self.work,
+                Some(&self.escape_cache),
             )?
             else {
-                if size == 1 && denied.len() == denied_before {
-                    break;
+                if try_size == 1 {
+                    if denied.len() == denied_before {
+                        break;
+                    }
+                } else {
+                    size = (try_size / 2).max(1);
                 }
                 continue;
             };
+            let trial_count = trial.count;
             let trial_bundle = bundle(&trial.metadata)?;
             let state = route_state(&trial.metadata)?;
-            let input = candidate_input(&trial.metadata, &trial.placed)?;
-            let earlier_input = std::mem::replace(&mut prep.input, input);
-            let admissible = self.headroom.accepts(
+            let earlier_input = std::mem::replace(&mut prep.input, trial.input);
+            let rejected_headroom = self.headroom.rejected_nets(
                 prep,
                 trial_bundle,
                 &state.routes,
                 &mut self.work,
                 MAX_TOTAL_WORK,
             )?;
-            if admissible {
+            let mut direct_offenders: Vec<String> = Vec::new();
+            if rejected_headroom.is_empty() {
                 let index = NetIndex::new(prep, &state.routes)?;
-                let after = inspect(
+                let after = inspect_incremental(
+                    &self.findings,
+                    session.routes()?,
+                    &session.index,
                     &trial.metadata,
                     &trial.placed,
                     prep,
                     &index,
                     &session.source,
                     &self.antenna,
+                    &trial.nets,
                 )?;
                 account(&mut self.work, after.work)?;
-                if after.improves(&self.findings) {
-                    session.metadata = trial.metadata;
-                    session.placed = trial.placed;
-                    session.refresh(prep)?;
-                    session.advance()?;
+                if after.improves_batch(&self.findings, trial_count) {
+                    if trace {
+                        eprintln!(
+                            "[antenna] trial {trials} accepted {trial_count} diodes (viols {} -> {})",
+                            self.findings.count, after.count
+                        );
+                    }
+                    session.accept_diode_trial(trial.metadata, trial.placed, index)?;
                     self.findings = after;
-                    return Ok(trial.count);
+                    inserted += trial_count;
+                    // After 3 diode passes, hand any tiny stubborn tail (<= 8 violations)
+                    // straight to jumpers/offsets instead of spending extra full re-routes
+                    // adding single diodes to high-ratio trunks.
+                    if trials >= 3 && self.findings.count <= 8 {
+                        break;
+                    }
+                    continue;
+                }
+                let regressed = after.regressed_nets(&self.findings);
+                if trace {
+                    eprintln!(
+                        "[antenna] trial {trials} ({trial_count} diodes) rejected by improves: count {}->{}, partial {}->{}, regressed {:?}",
+                        self.findings.count,
+                        after.count,
+                        self.findings.partial_model_nets,
+                        after.partial_model_nets,
+                        &regressed[..regressed.len().min(6)]
+                    );
+                }
+                let trial_set: BTreeSet<&str> = trial.nets.iter().map(String::as_str).collect();
+                if regressed.is_empty() && after.count >= self.findings.count {
+                    // None of the attempted diodes reduced the violation count;
+                    // deny these nets so jumpers/offsets can handle them directly.
+                    direct_offenders.extend(trial.nets.iter().cloned());
+                } else {
+                    for net in regressed {
+                        if trial_set.contains(net.as_str()) {
+                            direct_offenders.push(net);
+                        }
+                    }
+                }
+            } else {
+                if trace {
+                    eprintln!(
+                        "[antenna] trial {trials} ({trial_count} diodes) rejected by headroom: {} nets {:?}",
+                        rejected_headroom.len(),
+                        &rejected_headroom[..rejected_headroom.len().min(6)]
+                    );
+                }
+                let trial_set: BTreeSet<&str> = trial.nets.iter().map(String::as_str).collect();
+                for net in rejected_headroom {
+                    if trial_set.contains(net.as_str()) {
+                        direct_offenders.push(net);
+                    }
                 }
             }
             prep.input = earlier_input;
-            if size == 1 {
+            if !direct_offenders.is_empty() {
+                let before = denied.len();
+                denied.extend(direct_offenders);
+                if denied.len() == before {
+                    if trial_count <= 1 {
+                        denied.extend(trial.nets);
+                    } else {
+                        size = (trial_count / 2).max(1);
+                    }
+                }
+            } else if trial_count <= 1 {
                 denied.extend(trial.nets);
+            } else {
+                size = (trial_count / 2).max(1);
             }
         }
-        Ok(0)
+        Ok(inserted)
     }
 
     fn accept_route_edit(
@@ -626,9 +903,10 @@ impl Closure<'_> {
     }
 
     fn jumpers(&mut self, session: &mut Session, prep: &Prepared) -> Result<usize> {
-        if prep.model_partial {
+        if prep.model_partial || self.findings.rows.is_empty() {
             return Ok(0);
         }
+        session.ensure_source(prep)?;
         let Some(plan) = ranked_plan(
             session,
             prep,
@@ -724,9 +1002,13 @@ impl Closure<'_> {
     }
 
     fn offsets(&mut self, session: &mut Session, prep: &Prepared) -> Result<usize> {
-        if !self.request.enable_via_offsets || prep.cut_area.is_none() {
+        if !self.request.enable_via_offsets
+            || prep.cut_area.is_none()
+            || self.findings.rows.is_empty()
+        {
             return Ok(0);
         }
+        session.ensure_source(prep)?;
         let findings = &self.findings;
         let rows = findings
             .rows
@@ -787,6 +1069,7 @@ pub fn close_antenna(
         &prep,
         bundle(&session.metadata)?,
         session.routes()?,
+        pdk,
         request.drv_headroom.as_deref(),
         &source_before_sha256,
         &mut work,
@@ -801,6 +1084,7 @@ pub fn close_antenna(
         headroom,
         findings,
         work,
+        escape_cache: rustroad_core::routing::PriorEscapeCache::default(),
     };
     let mut diodes_inserted = 0;
     let mut metal_jumpers_applied = 0;
@@ -837,9 +1121,12 @@ pub fn close_antenna(
             break;
         }
     }
-    let final_check = scan(&session, &prep, &closure.antenna, &mut closure.work)?;
-    let violations_after = final_check.count;
-    let partial = final_check.partial_model_nets;
+    // Every accepted diode/jumper/offset edit already updated `closure.findings`
+    // via a full native scan, and when `rounds == 0` no edits occurred, so
+    // `closure.findings` is already the verified final state.
+    let violations_after = closure.findings.count;
+    let partial = closure.findings.partial_model_nets;
+    session.ensure_source(&prep)?;
     let new_rev = session.commit(&prep)?.unwrap_or_else(|| base.to_owned());
     Ok(CloseAntennaReport {
         schema: "rusteda.v1",

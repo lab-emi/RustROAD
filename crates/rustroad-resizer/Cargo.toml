@@ -14,12 +14,10 @@ rusteda-core.workspace = true
 rusteda-formats.workspace = true
 rusteda-workspace.workspace = true
 rusteda-compute.workspace = true
+rayon.workspace = true
 rustc-hash = "=2.1.2"
 serde.workspace = true
 thiserror.workspace = true
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-rayon.workspace = true

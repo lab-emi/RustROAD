@@ -9,6 +9,7 @@ mod rc;
 mod session;
 mod transforms;
 
+use rayon::prelude::*;
 pub use rc::WireRates;
 use rusteda_core::diag::Severity;
 use rusteda_core::liberty::Library;
@@ -103,13 +104,13 @@ impl Default for ResizerLimits {
             max_candidates_per_pass: 64,
             max_critical_paths: 32,
             max_path_depth: 512,
-            max_new_cells: 1024,
+            max_new_cells: 8192,
             max_density_pct: 85.0,
             hold_margin_ns: 0.05,
             max_skew_delta_ns: 0.10,
             area_margin_ns: 0.10,
-            max_displacement_sites: 64,
-            max_displacement_rows: 4,
+            max_displacement_sites: 128,
+            max_displacement_rows: 12,
             long_wire_sites: 32,
             max_row_work: 64_000_000,
             max_drv_rows: 1_000_000,
@@ -350,21 +351,26 @@ fn read_libraries(paths: &BTreeMap<String, Vec<PathBuf>>) -> Result<Vec<(String,
             "supply one to 32 named library corners".into(),
         ));
     }
-    paths
-        .iter()
-        .map(|(name, files)| {
-            if name.is_empty() || name.len() > 128 || files.is_empty() || files.len() > 32 {
-                return Err(Error::Invalid(format!("invalid library group {name:?}")));
+    let entries: Vec<(&String, &Vec<PathBuf>)> = paths.iter().collect();
+    for (name, files) in &entries {
+        if name.is_empty() || name.len() > 128 || files.is_empty() || files.len() > 32 {
+            return Err(Error::Invalid(format!("invalid library group {name:?}")));
+        }
+        for path in *files {
+            if !path.metadata()?.is_file() {
+                return Err(Error::Invalid(format!(
+                    "{} is not a regular Liberty file",
+                    path.display()
+                )));
             }
+        }
+    }
+    entries
+        .into_par_iter()
+        .map(|(name, files)| {
             let mut cells = BTreeSet::new();
-            let mut libs = Vec::new();
+            let mut libs = Vec::with_capacity(files.len());
             for path in files {
-                if !path.metadata()?.is_file() {
-                    return Err(Error::Invalid(format!(
-                        "{} is not a regular Liberty file",
-                        path.display()
-                    )));
-                }
                 let lib = liberty::read_file(path)
                     .map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))?;
                 for cell in &lib.cells {

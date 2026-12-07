@@ -24,6 +24,8 @@ pub struct ObstacleTemplate {
     pin_count: u32,
     bounds: Option<Rect>,
     layers: BTreeMap<u32, Vec<(usize, TemplateObstacle)>>,
+    #[serde(skip)]
+    dense_layers: Vec<Vec<(usize, TemplateObstacle)>>,
     order: Vec<(u32, usize)>,
     shape_count: usize,
 }
@@ -53,14 +55,37 @@ impl ObstacleTemplate {
             order.push((shape.layer, layer.len()));
             layer.push((ordinal, shape));
         }
+        let max_dense = layers
+            .keys()
+            .next_back()
+            .copied()
+            .filter(|&k| k < 64)
+            .map_or(0, |k| k as usize + 1);
+        let mut dense_layers = vec![Vec::new(); max_dense];
+        for (&layer, shapes) in &layers {
+            if (layer as usize) < dense_layers.len() {
+                dense_layers[layer as usize] = shapes.clone();
+            }
+        }
         Ok(Self {
             height,
             pin_count,
             bounds,
             layers,
+            dense_layers,
             shape_count,
             order,
         })
+    }
+
+    #[inline]
+    fn layer_shapes(&self, layer: u32) -> Option<&[(usize, TemplateObstacle)]> {
+        if (layer as usize) < self.dense_layers.len() {
+            let slice = &self.dense_layers[layer as usize];
+            (!slice.is_empty()).then_some(slice.as_slice())
+        } else {
+            self.layers.get(&layer).map(Vec::as_slice)
+        }
     }
 }
 
@@ -158,6 +183,7 @@ impl InstanceObstacles {
         self.placed_shape(cell, master.height, shape)
     }
 
+    #[inline]
     fn placed_shape(
         &self,
         cell: &ObstacleInstance,
@@ -167,10 +193,37 @@ impl InstanceObstacles {
         let pin = shape.pin.map(|p| (cell.pin_start + p) as usize);
         let net = pin.map(|p| self.pin_nets[p]).filter(|&n| n != NO_NET);
         let owner = pin.and_then(|p| self.pin_ids.as_ref().map(|ids| ids[p]));
+        let r = shape.rect;
+        let rect = match cell.orientation {
+            Orientation::N => {
+                if let (Some(lx), Some(ly), Some(ux), Some(uy)) = (
+                    r.lx.checked_add(cell.at[0]),
+                    r.ly.checked_add(cell.at[1]),
+                    r.ux.checked_add(cell.at[0]),
+                    r.uy.checked_add(cell.at[1]),
+                ) {
+                    Rect { lx, ly, ux, uy }
+                } else {
+                    transform_rect(r, cell.at[0], cell.at[1], height, cell.orientation)?
+                }
+            }
+            Orientation::FS => {
+                if let (Some(lx), Some(ux), Some(top)) = (
+                    r.lx.checked_add(cell.at[0]),
+                    r.ux.checked_add(cell.at[0]),
+                    cell.at[1].checked_add(height),
+                ) && let (Some(ly), Some(uy)) = (top.checked_sub(r.uy), top.checked_sub(r.ly))
+                {
+                    Rect { lx, ly, ux, uy }
+                } else {
+                    transform_rect(r, cell.at[0], cell.at[1], height, cell.orientation)?
+                }
+            }
+        };
         Ok((
             Blockage {
                 layer: shape.layer,
-                rect: transform_rect(shape.rect, cell.at[0], cell.at[1], height, cell.orientation)?,
+                rect,
                 net,
             },
             owner,
@@ -189,7 +242,7 @@ impl InstanceObstacles {
             .get(instance)
             .ok_or_else(|| invalid("instance shape owner"))?;
         let master = &self.templates[cell.template as usize];
-        if let Some(shapes) = master.layers.get(&layer) {
+        if let Some(shapes) = master.layer_shapes(layer) {
             for (ordinal, template) in shapes {
                 let (shape, pin) = self.placed_shape(cell, master.height, template)?;
                 if !visitor(*ordinal, shape, pin)? {
@@ -218,6 +271,37 @@ impl InstanceObstacles {
             .get(instance)
             .ok_or_else(|| invalid("instance query owner"))?;
         let master = &self.templates[cell.template as usize];
+        let Some(shapes) = master.layer_shapes(layer) else {
+            return Ok(true);
+        };
+        let local_i64 = (|| -> Option<(i64, i64, i64, i64)> {
+            let lx = query.lx.checked_sub(cell.at[0])?;
+            let ux = query.ux.checked_sub(cell.at[0])?;
+            let (ly, uy) = match cell.orientation {
+                Orientation::N => (
+                    query.ly.checked_sub(cell.at[1])?,
+                    query.uy.checked_sub(cell.at[1])?,
+                ),
+                Orientation::FS => {
+                    let top = cell.at[1].checked_add(master.height)?;
+                    (top.checked_sub(query.uy)?, top.checked_sub(query.ly)?)
+                }
+            };
+            Some((lx, ux, ly, uy))
+        })();
+        if let Some((lx, ux, ly, uy)) = local_i64 {
+            for &(ordinal, ref shape) in shapes {
+                probe()?;
+                let r = shape.rect;
+                if r.lx < ux && lx < r.ux && r.ly < uy && ly < r.uy {
+                    let (shape, pin) = self.placed_shape(cell, master.height, shape)?;
+                    if !visitor(ordinal, shape, pin)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            return Ok(true);
+        }
         let (lx, ux) = (
             i128::from(query.lx) - i128::from(cell.at[0]),
             i128::from(query.ux) - i128::from(cell.at[0]),
@@ -232,19 +316,17 @@ impl InstanceObstacles {
                 i128::from(master.height) + i128::from(cell.at[1]) - i128::from(query.ly),
             ),
         };
-        if let Some(shapes) = master.layers.get(&layer) {
-            for &(ordinal, ref shape) in shapes {
-                probe()?;
-                let r = shape.rect;
-                if i128::from(r.lx) < ux
-                    && lx < i128::from(r.ux)
-                    && i128::from(r.ly) < uy
-                    && ly < i128::from(r.uy)
-                {
-                    let (shape, pin) = self.placed_shape(cell, master.height, shape)?;
-                    if !visitor(ordinal, shape, pin)? {
-                        return Ok(false);
-                    }
+        for &(ordinal, ref shape) in shapes {
+            probe()?;
+            let r = shape.rect;
+            if i128::from(r.lx) < ux
+                && lx < i128::from(r.ux)
+                && i128::from(r.ly) < uy
+                && ly < i128::from(r.uy)
+            {
+                let (shape, pin) = self.placed_shape(cell, master.height, shape)?;
+                if !visitor(ordinal, shape, pin)? {
+                    return Ok(false);
                 }
             }
         }

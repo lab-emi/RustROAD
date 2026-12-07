@@ -177,6 +177,10 @@ impl WireModel {
             .is_some_and(|r| r.ohm_per_um == 0.0 && r.pf_per_um == 0.0)
     }
 
+    pub fn units(&self) -> f64 {
+        self.units
+    }
+
     fn estimate(&self, a: [i64; 2], b: [i64; 2]) -> [f64; 2] {
         let [rx, cx] = self.axis[0].edge(a[0].abs_diff(b[0]) as f64 / self.units);
         let [ry, cy] = self.axis[1].edge(a[1].abs_diff(b[1]) as f64 / self.units);

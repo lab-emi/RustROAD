@@ -138,7 +138,7 @@ impl ElectrostaticConfig {
         for (v, cap) in [
             (self.max_iterations, 200),
             (self.max_evaluations, 512),
-            (self.workers, 4),
+            (self.workers, 16),
             (self.max_cells, 100_000),
             (self.max_pins, 1_000_000),
             (self.max_nets, 100_000),

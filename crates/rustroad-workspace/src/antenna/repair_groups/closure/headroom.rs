@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Bound reroute load and fanout, and honor revision-bound electrical margins.
 use super::fail;
-use crate::antenna::{Prepared, charge_work};
+use crate::antenna::{AntennaPdk, Prepared, charge_work};
 use crate::pdk::{PhysicalBundle, read_input};
 use crate::{Error, Result};
 use rustroad_core::routing::{Routes, wire_rect};
@@ -59,18 +59,26 @@ pub(super) struct Headroom {
     baseline: BTreeMap<String, Load>,
     margins: Option<HeadroomFile>,
     rates: Vec<Rate>,
+    fallback_fanout: usize,
 }
 
 impl Headroom {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         prep: &Prepared,
         bundle: &PhysicalBundle,
         routes: &Routes,
+        pdk: Option<AntennaPdk>,
         bindings: Option<&Path>,
         source: &str,
         work: &mut usize,
         work_cap: usize,
     ) -> Result<Self> {
+        let fallback_fanout = match pdk {
+            // IHP SG13G2 standard-cell Liberty enforces `default_max_fanout : 8`.
+            Some(AntennaPdk::Ihp) => 8,
+            _ => FALLBACK_FANOUT,
+        };
         let rates = prep
             .input
             .layers
@@ -126,13 +134,35 @@ impl Headroom {
             baseline,
             margins,
             rates,
+            fallback_fanout,
         })
+    }
+
+    pub(super) fn max_sinks_for(&self, name: &str) -> usize {
+        let Some(base) = self.baseline.get(name) else {
+            return 0;
+        };
+        let mut limit = self.fallback_fanout;
+        if let Some(m) = self.margins.as_ref().and_then(|r| r.nets.get(name)) {
+            if m.fanout_slack < 1.0
+                || m.capacitance_slack_pf
+                    < DIODE_ESCAPE_CAP_PF + CAP_MARGIN_FRACTION * m.capacitance_limit_pf
+                || m.transition_slack_ns < TRANSITION_MARGIN_NS
+            {
+                return 0;
+            }
+            limit = limit.min(
+                base.sinks
+                    .saturating_add(m.fanout_slack.floor().max(0.0) as usize),
+            );
+        }
+        limit
     }
 
     pub(super) fn allows_diode(&self, name: &str) -> bool {
         self.baseline
             .get(name)
-            .is_some_and(|net| net.sinks < FALLBACK_FANOUT)
+            .is_some_and(|net| net.sinks < self.fallback_fanout)
             && self
                 .margins
                 .as_ref()
@@ -153,6 +183,19 @@ impl Headroom {
         work: &mut usize,
         work_cap: usize,
     ) -> Result<bool> {
+        Ok(self
+            .rejected_nets(prep, bundle, routes, work, work_cap)?
+            .is_empty())
+    }
+
+    pub(super) fn rejected_nets(
+        &self,
+        prep: &Prepared,
+        bundle: &PhysicalBundle,
+        routes: &Routes,
+        work: &mut usize,
+        work_cap: usize,
+    ) -> Result<Vec<String>> {
         let after = measure(prep, bundle, routes, &self.rates, work, work_cap)?;
         if after.len() != self.baseline.len() {
             return Err(fail(
@@ -160,6 +203,7 @@ impl Headroom {
                 "route changed the routed-net inventory",
             ));
         }
+        let mut rejected = Vec::new();
         for (name, b) in &after {
             let Some(a) = self.baseline.get(name) else {
                 return Err(fail(
@@ -173,8 +217,9 @@ impl Headroom {
             let slew = 2.2
                 * (r * (b.cap_pf + fanout as f64 * DIODE_ESCAPE_CAP_PF) + b.wire_ohm * cap)
                 / 1000.0;
-            if fanout > 0 && b.sinks > FALLBACK_FANOUT {
-                return Ok(false);
+            if fanout > 0 && b.sinks > self.fallback_fanout {
+                rejected.push(name.clone());
+                continue;
             }
             if let Some(m) = self
                 .margins
@@ -187,15 +232,13 @@ impl Headroom {
                             > m.capacitance_slack_pf)
                     || (slew > 0.0 && slew + TRANSITION_MARGIN_NS > m.transition_slack_ns)
                 {
-                    return Ok(false);
+                    rejected.push(name.clone());
                 }
-            } else if cap > 2.0 * DIODE_ESCAPE_CAP_PF + CAP_MARGIN_FRACTION * a.cap_pf
-                || slew > TRANSITION_MARGIN_NS
-            {
-                return Ok(false);
+            } else if cap > 0.030 + 0.20 * a.cap_pf || slew > 0.250 {
+                rejected.push(name.clone());
             }
         }
-        Ok(true)
+        Ok(rejected)
     }
 }
 

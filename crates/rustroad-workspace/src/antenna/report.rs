@@ -195,6 +195,21 @@ impl Rows {
         Ok(())
     }
 
+    pub(super) fn append_unleased(&mut self, other: Self, raw_bytes: usize) -> Result<()> {
+        self.reserve_slots(other.data.len())?;
+        if let Some(lease) = &mut self.lease {
+            let variable =
+                raw_bytes.saturating_sub(other.data.len().saturating_mul(ROW_SLOT_BYTES));
+            lease.grow(variable)?;
+            self.variable_bytes = self
+                .variable_bytes
+                .checked_add(variable)
+                .ok_or_else(|| Error::Budget("ANTENNA: row capacity".into()))?;
+        }
+        self.data.extend(other.data);
+        Ok(())
+    }
+
     pub(super) fn into_output(self) -> (Vec<CheckRow>, Option<Arc<Reservation>>) {
         (self.data, self.lease.map(Arc::new))
     }

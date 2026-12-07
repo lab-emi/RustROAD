@@ -22,6 +22,10 @@ impl Pending {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.heap.clear();
+    }
+
     pub fn offer(&mut self, key: Priority, search: &mut Search) -> Result<()> {
         if let Some(at) = search.position(key.2) {
             let previous = self.heap[at];
@@ -61,7 +65,7 @@ impl Pending {
     fn up(&mut self, mut at: usize, search: &mut Search) {
         let key = self.heap[at];
         while at > 0 {
-            let parent = (at - 1) / 2;
+            let parent = (at - 1) >> 2;
             let entry = self.heap[parent];
             if entry <= key {
                 break;
@@ -75,23 +79,26 @@ impl Pending {
     }
     fn down(&mut self, mut at: usize, search: &mut Search) {
         let key = self.heap[at];
-        while let Some(left) = at
-            .checked_mul(2)
-            .and_then(|n| n.checked_add(1))
-            .filter(|&n| n < self.heap.len())
-        {
-            let right = left + 1;
-            let child = if right < self.heap.len() && self.heap[right] < self.heap[left] {
-                right
-            } else {
-                left
-            };
-            let entry = self.heap[child];
-            if key <= entry {
+        let len = self.heap.len();
+        loop {
+            let first = (at << 2) + 1;
+            if first >= len {
                 break;
             }
-            self.heap[at] = entry;
-            search.set_position(entry.2, Some(at));
+            let last = (first + 4).min(len);
+            let mut child = first;
+            let mut best = self.heap[first];
+            for (offset, &cand) in self.heap[(first + 1)..last].iter().enumerate() {
+                if cand < best {
+                    best = cand;
+                    child = first + 1 + offset;
+                }
+            }
+            if key <= best {
+                break;
+            }
+            self.heap[at] = best;
+            search.set_position(best.2, Some(at));
             at = child;
         }
         self.heap[at] = key;

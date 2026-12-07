@@ -276,6 +276,12 @@ enum Command {
         /// Reserve unchanged prior routes while planning new diode escapes.
         #[arg(long, requires = "prior_diode_plan")]
         preserve_prior_escapes: bool,
+        /// Optional DEF path to export immediately after routing (avoids reload).
+        #[arg(long)]
+        out_def: Option<PathBuf>,
+        /// Optional Verilog netlist path to export immediately after routing.
+        #[arg(long)]
+        out_verilog: Option<PathBuf>,
     },
     /// [diagnostic] Read-only geometric cleanup on a `RUSTROAD_RULE_DUMP` file.
     #[command(hide = true)]
@@ -392,7 +398,7 @@ enum Command {
         /// SPEF output path, written atomically outside the workspace.
         #[arg(long)]
         out: PathBuf,
-        #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u64).range(1..=16384))]
+        #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u64).range(1..=16384))]
         max_spef_mib: u64,
         #[arg(long, default_value_t = 2048, value_parser = clap::value_parser!(u64).range(1..=65536))]
         extract_memory_mib: u64,
@@ -407,18 +413,18 @@ enum Command {
         /// Straight wire runs longer than this are split into several resistors.
         #[arg(long, default_value_t = 25.0)]
         max_segment_um: f64,
-        #[arg(long, default_value_t = 500_000)]
+        #[arg(long, default_value_t = 1_500_000)]
         max_rc_nodes: usize,
-        #[arg(long, default_value_t = 1_000_000)]
+        #[arg(long, default_value_t = 4_000_000)]
         max_coupling_caps: usize,
         /// Resistors + nodes + 2 x couplings (hard ceiling 8x the default).
-        #[arg(long, default_value_t = 1_000_000)]
+        #[arg(long, default_value_t = 6_000_000)]
         max_rc_elements: usize,
-        #[arg(long, default_value_t = 200_000_000)]
+        #[arg(long, default_value_t = 2_000_000_000)]
         max_extract_work: usize,
         /// Candidate shapes per wire run (scratch 2,048 B each; ceiling
         /// rustroad_core::extract::MAX_CANDIDATES_CEILING = 384 MiB of scratch).
-        #[arg(long, default_value_t = 4096)]
+        #[arg(long, default_value_t = 65_536)]
         max_extract_candidates: usize,
         /// Accepted for compatibility (1..=16); no effect. Strips are
         /// computed on the global --threads pool.
@@ -651,6 +657,12 @@ enum Command {
         drv_headroom: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+        /// Optional DEF path to export immediately after antenna closure.
+        #[arg(long)]
+        out_def: Option<PathBuf>,
+        /// Optional Verilog netlist path to export immediately after antenna closure.
+        #[arg(long)]
+        out_verilog: Option<PathBuf>,
     },
     /// [internal] Repair canonical antenna groups in one bounded, exclusively locked process.
     RepairAntennaGroups {
@@ -1205,6 +1217,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             prior_rev,
             prior_diode_plan,
             preserve_prior_escapes,
+            out_def,
+            out_verilog,
         } => {
             let prior = prior_workspace
                 .as_deref()
@@ -1213,7 +1227,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     workspace: w,
                     revision: r,
                 });
-            emit(&rustroad_workspace::routing::route_eco_with_options(
+            let report = rustroad_workspace::routing::route_eco_with_options(
                 &workspace,
                 &base_rev,
                 &config,
@@ -1228,7 +1242,39 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     preserve_escapes: preserve_prior_escapes,
                 },
                 &limits,
-            )?)
+            )?;
+            if out_def.is_some() || out_verilog.is_some() {
+                let snapshot = rustroad_workspace::read_with(
+                    &workspace,
+                    &limits,
+                    rustroad_workspace::ReadOptions {
+                        routes: out_def.is_some(),
+                    },
+                )?;
+                if let Some(path) = &out_def {
+                    let file = std::fs::File::create(path)?;
+                    let mut output = io::BufWriter::with_capacity(256 * 1024, file);
+                    snapshot.export_def(&mut output)?;
+                    output.flush()?;
+                }
+                if let Some(path) = &out_verilog {
+                    let file = std::fs::File::create(path)?;
+                    let mut output = io::BufWriter::with_capacity(256 * 1024, file);
+                    let mut syntax = parser_limits.clone();
+                    syntax.max_input_bytes = 256 * 1024 * 1024;
+                    snapshot.export_verilog_bounded(
+                        rustroad_workspace::netlist_export::SupplyMode::Logical,
+                        &rustroad_workspace::netlist_export::ExportLimits {
+                            verilog: syntax,
+                            memory_mib: 512,
+                            max_work: 50_000_000,
+                        },
+                        &mut output,
+                    )?;
+                    output.flush()?;
+                }
+            }
+            emit(&report)
         }
         Command::ExportRoutes => {
             let snapshot = rustroad_workspace::read(&workspace, &limits)?;
@@ -1566,6 +1612,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             enable_via_offsets,
             drv_headroom,
             json,
+            out_def,
+            out_verilog,
         } => {
             let report = rustroad_workspace::antenna::close_antenna(
                 &workspace,
@@ -1582,6 +1630,37 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 },
                 &limits,
             )?;
+            if out_def.is_some() || out_verilog.is_some() {
+                let snapshot = rustroad_workspace::read_with(
+                    &workspace,
+                    &limits,
+                    rustroad_workspace::ReadOptions {
+                        routes: out_def.is_some(),
+                    },
+                )?;
+                if let Some(path) = &out_def {
+                    let file = std::fs::File::create(path)?;
+                    let mut output = io::BufWriter::with_capacity(256 * 1024, file);
+                    snapshot.export_def(&mut output)?;
+                    output.flush()?;
+                }
+                if let Some(path) = &out_verilog {
+                    let file = std::fs::File::create(path)?;
+                    let mut output = io::BufWriter::with_capacity(256 * 1024, file);
+                    let mut syntax = parser_limits.clone();
+                    syntax.max_input_bytes = 256 * 1024 * 1024;
+                    snapshot.export_verilog_bounded(
+                        rustroad_workspace::netlist_export::SupplyMode::Logical,
+                        &rustroad_workspace::netlist_export::ExportLimits {
+                            verilog: syntax,
+                            memory_mib: 512,
+                            max_work: 50_000_000,
+                        },
+                        &mut output,
+                    )?;
+                    output.flush()?;
+                }
+            }
             if ctx.is_json(json) {
                 emit(&report)
             } else if ctx.quiet {

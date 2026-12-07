@@ -1225,8 +1225,20 @@ fn commit(path: &Path, mut metadata: Metadata, records: &[Placed]) -> Result<Sum
     commit_in_place(path, &mut metadata, records)
 }
 
+/// Commit a revision whose routing state was just validated in-process by
+/// `route_cpu_ref*` on the identical `Design`, `PhysicalBundle`, and `Placed`
+/// snapshot, avoiding a redundant full-chip `build_input` + `validate_geometry`
+/// while still running `placed_checks` and routing header/bounds checks.
+pub(crate) fn commit_validated(
+    path: &Path,
+    mut metadata: Metadata,
+    records: &[Placed],
+) -> Result<Summary> {
+    commit_with(path, &mut metadata, records, None, true)
+}
+
 fn commit_in_place(path: &Path, metadata: &mut Metadata, records: &[Placed]) -> Result<Summary> {
-    commit_with(path, metadata, records, None)
+    commit_with(path, metadata, records, None, false)
 }
 
 /// `commit_in_place` under exactly `rev{number}` (a session's last logical
@@ -1238,7 +1250,16 @@ pub(crate) fn commit_as(
     records: &[Placed],
     number: u64,
 ) -> Result<Summary> {
-    commit_with(path, metadata, records, Some(number))
+    commit_with(path, metadata, records, Some(number), false)
+}
+
+pub(crate) fn commit_as_validated(
+    path: &Path,
+    metadata: &mut Metadata,
+    records: &[Placed],
+    number: u64,
+) -> Result<Summary> {
+    commit_with(path, metadata, records, Some(number), true)
 }
 
 /// The revision number a commit whose parent is `rev{parent}` would take
@@ -1268,6 +1289,7 @@ fn commit_with(
     metadata: &mut Metadata,
     records: &[Placed],
     number: Option<u64>,
+    route_already_validated: bool,
 ) -> Result<Summary> {
     metadata.format_version = storage::logical_version(metadata)?;
     if let Some(p) = &metadata.physical {
@@ -1296,6 +1318,10 @@ fn commit_with(
     // failing revision is published exactly as before and fails on read).
     let (routing, placed) = rayon::join(
         || match &metadata.physical {
+            Some(p) if route_already_validated => p
+                .routing
+                .as_ref()
+                .map_or(Ok(()), crate::routing::validate_bounds),
             Some(p) => crate::routing::validate_state(&metadata.design, p, records),
             None => Ok(()),
         },

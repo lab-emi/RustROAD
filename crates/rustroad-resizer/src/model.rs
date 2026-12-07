@@ -34,7 +34,7 @@ pub(crate) struct Model<'a> {
     pub protected_cells: BTreeSet<String>,
     pub protected_nets: BTreeSet<NetId>,
     pub clock_leaves: BTreeSet<String>,
-    reserved_names: BTreeSet<String>,
+    pub(crate) reserved_names: BTreeSet<String>,
 }
 
 impl<'a> Model<'a> {

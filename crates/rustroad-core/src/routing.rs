@@ -338,7 +338,7 @@ pub struct WideSpacing {
     pub parallel_run: i64,
     pub spacing: i64,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LayerRect {
     pub layer: u32,
@@ -1373,7 +1373,7 @@ pub(crate) fn overlap(a: Rect, b: Rect) -> bool {
 /// The rectangular envelope is a broad-phase test. Routing-metal corners
 /// use the same integer minimum distance as native rule validation. Cut
 /// spacing keeps its existing conservative envelope.
-fn routing_separated(rule: &RouteLayer, a: Rect, b: Rect) -> bool {
+pub(crate) fn routing_separated(rule: &RouteLayer, a: Rect, b: Rect) -> bool {
     rule.vertical.is_some()
         && route_rules::relation(a, b, rule.spacing) == route_rules::Relation::Far
 }
@@ -1409,7 +1409,6 @@ impl std::hash::Hasher for Fx {
 const NIL: u32 = u32::MAX;
 pub(crate) const BIN_PAGE_SIDE: i64 = 32;
 const BIN_PAGE_CELLS: usize = (BIN_PAGE_SIDE * BIN_PAGE_SIDE) as usize;
-type BinPageKey = (u32, i64, i64);
 type BinPage = Box<[[u32; 2]; BIN_PAGE_CELLS]>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1449,11 +1448,15 @@ struct BinGrid {
     by0: i64,
     nx: i64,
     ny: i64,
+    pnx: usize,
+    pny: usize,
     /// Per layer: `[head, tail]` entry index per bin, or empty.
     cells: Vec<Vec<[u32; 2]>>,
     /// `[shape id, next entry]`.
     entries: Vec<[u32; 2]>,
-    pages: HashMap<BinPageKey, BinPage, BuildFx>,
+    /// Direct 2-level page directory per layer (`py * pnx + px -> page_pool index` or `NIL`).
+    page_dir: Vec<Vec<u32>>,
+    page_pool: Vec<BinPage>,
     overflow: HashMap<(u32, i64, i64), Vec<usize>, BuildFx>,
 }
 enum BinIter<'g> {
@@ -1477,14 +1480,41 @@ impl Iterator for BinIter<'_> {
     }
 }
 impl BinGrid {
+    fn new(mode: BinMode, bx0: i64, by0: i64, nx: i64, ny: i64, layers: usize) -> Self {
+        let (bx0, by0, nx, ny) = if mode == BinMode::Paged {
+            let ax0 = bx0.div_euclid(BIN_PAGE_SIDE) * BIN_PAGE_SIDE;
+            let ay0 = by0.div_euclid(BIN_PAGE_SIDE) * BIN_PAGE_SIDE;
+            (ax0, ay0, nx + (bx0 - ax0), ny + (by0 - ay0))
+        } else {
+            (bx0, by0, nx, ny)
+        };
+        let pnx = usize::try_from((nx + BIN_PAGE_SIDE - 1) / BIN_PAGE_SIDE).unwrap_or(0);
+        let pny = usize::try_from((ny + BIN_PAGE_SIDE - 1) / BIN_PAGE_SIDE).unwrap_or(0);
+        Self {
+            mode,
+            bx0,
+            by0,
+            nx,
+            ny,
+            pnx,
+            pny,
+            cells: vec![Vec::new(); layers],
+            entries: Vec::new(),
+            page_dir: vec![Vec::new(); layers],
+            page_pool: Vec::new(),
+            overflow: HashMap::with_hasher(BuildFx),
+        }
+    }
+    #[inline]
     fn slot(&self, x: i64, y: i64) -> Option<usize> {
         let (dx, dy) = (x - self.bx0, y - self.by0);
         (dx >= 0 && dy >= 0 && dx < self.nx && dy < self.ny).then(|| (dy * self.nx + dx) as usize)
     }
     fn push(&mut self, layer: u32, x: i64, y: i64, id: usize) -> Result<()> {
-        if self.mode == BinMode::Sparse
-            || (self.mode == BinMode::Dense && self.slot(x, y).is_none())
-        {
+        let dx = x - self.bx0;
+        let dy = y - self.by0;
+        let inside = dx >= 0 && dy >= 0 && dx < self.nx && dy < self.ny;
+        if self.mode == BinMode::Sparse || !inside {
             self.overflow
                 .try_reserve(1)
                 .map_err(|_| budget("sparse routing bin allocation"))?;
@@ -1500,23 +1530,36 @@ impl BinGrid {
             .ok_or_else(|| budget("routing spatial-bin count"))?;
         let id = u32::try_from(id).map_err(|_| budget("routing obstacle count"))?;
         let cell = if self.mode == BinMode::Paged {
-            let key = (
-                layer,
-                x.div_euclid(BIN_PAGE_SIDE),
-                y.div_euclid(BIN_PAGE_SIDE),
-            );
-            self.pages
-                .try_reserve(1)
-                .map_err(|_| budget("routing bin-page allocation"))?;
-            let page = self
-                .pages
-                .entry(key)
-                .or_insert_with(|| Box::new([[NIL, NIL]; BIN_PAGE_CELLS]));
-            let slot = (y.rem_euclid(BIN_PAGE_SIDE) * BIN_PAGE_SIDE + x.rem_euclid(BIN_PAGE_SIDE))
-                as usize;
-            &mut page[slot]
+            let (ux, uy) = (dx as usize, dy as usize);
+            let dir = &mut self.page_dir[layer as usize];
+            if dir.is_empty() {
+                let total = self
+                    .pnx
+                    .checked_mul(self.pny)
+                    .ok_or_else(|| budget("routing bin-page directory overflow"))?;
+                dir.try_reserve_exact(total)
+                    .map_err(|_| budget("routing bin-page directory allocation"))?;
+                dir.resize(total, NIL);
+            }
+            let dir_idx = (uy >> 5) * self.pnx + (ux >> 5);
+            let page_idx = if dir[dir_idx] == NIL {
+                let next = u32::try_from(self.page_pool.len())
+                    .ok()
+                    .filter(|&n| n != NIL)
+                    .ok_or_else(|| budget("routing bin-page count"))?;
+                self.page_pool
+                    .try_reserve(1)
+                    .map_err(|_| budget("routing bin-page allocation"))?;
+                self.page_pool.push(Box::new([[NIL, NIL]; BIN_PAGE_CELLS]));
+                dir[dir_idx] = next;
+                next as usize
+            } else {
+                dir[dir_idx] as usize
+            };
+            let slot = ((uy & 31) << 5) | (ux & 31);
+            &mut self.page_pool[page_idx][slot]
         } else {
-            let k = self.slot(x, y).expect("dense bin is inside the grid");
+            let k = (dy * self.nx + dx) as usize;
             let grid = &mut self.cells[layer as usize];
             if grid.is_empty() {
                 grid.resize((self.nx * self.ny) as usize, [NIL, NIL]);
@@ -1532,19 +1575,34 @@ impl BinGrid {
         self.entries.push([id, NIL]);
         Ok(())
     }
+    #[inline]
     fn iter(&self, layer: u32, x: i64, y: i64) -> BinIter<'_> {
+        let dx = x - self.bx0;
+        let dy = y - self.by0;
         if self.mode == BinMode::Paged {
-            let key = (
-                layer,
-                x.div_euclid(BIN_PAGE_SIDE),
-                y.div_euclid(BIN_PAGE_SIDE),
+            if dx >= 0 && dy >= 0 && dx < self.nx && dy < self.ny {
+                let (ux, uy) = (dx as usize, dy as usize);
+                let dir = &self.page_dir[layer as usize];
+                let at = if dir.is_empty() {
+                    NIL
+                } else {
+                    let p = dir[(uy >> 5) * self.pnx + (ux >> 5)];
+                    if p == NIL {
+                        NIL
+                    } else {
+                        self.page_pool[p as usize][((uy & 31) << 5) | (ux & 31)][0]
+                    }
+                };
+                return BinIter::Chain {
+                    entries: &self.entries,
+                    at,
+                };
+            }
+            return BinIter::List(
+                self.overflow
+                    .get(&(layer, x, y))
+                    .map_or([].iter(), |v| v.iter()),
             );
-            let slot = (y.rem_euclid(BIN_PAGE_SIDE) * BIN_PAGE_SIDE + x.rem_euclid(BIN_PAGE_SIDE))
-                as usize;
-            return BinIter::Chain {
-                entries: &self.entries,
-                at: self.pages.get(&key).map_or(NIL, |p| p[slot][0]),
-            };
         }
         match self.slot(x, y).filter(|_| self.mode == BinMode::Dense) {
             Some(k) => BinIter::Chain {
@@ -1562,7 +1620,7 @@ impl BinGrid {
     fn allocated(&self) -> usize {
         self.cells.iter().map(Vec::len).sum::<usize>()
             + self.overflow.len()
-            + self.pages.len() * BIN_PAGE_CELLS
+            + self.page_pool.len() * BIN_PAGE_CELLS
     }
     fn clear(&mut self) {
         for grid in &mut self.cells {
@@ -1571,7 +1629,7 @@ impl BinGrid {
             }
         }
         self.entries.clear();
-        for page in self.pages.values_mut() {
+        for page in &mut self.page_pool {
             page.fill([NIL, NIL]);
         }
         self.overflow.clear();
@@ -1664,6 +1722,7 @@ pub(crate) fn instance_cache_bytes(instances: usize) -> u64 {
 }
 
 /// Bounded worker-private deduplication state for immutable instance queries.
+#[derive(Default)]
 pub(crate) struct InstanceQueryScratch {
     marks: Vec<u64>,
     generation: u64,
@@ -1894,17 +1953,14 @@ impl<'a> InstanceIndex<'a> {
         } else {
             BinMode::Sparse
         };
-        let mut bins = BinGrid {
-            mode: bin_mode,
-            bx0: x0,
-            by0: y0,
-            nx: x1 - x0 + 1,
-            ny: y1 - y0 + 1,
-            cells: vec![Vec::new(); if mode.is_some() { layer_count } else { 1 }],
-            entries: Vec::new(),
-            pages: HashMap::with_hasher(BuildFx),
-            overflow: HashMap::with_hasher(BuildFx),
-        };
+        let mut bins = BinGrid::new(
+            bin_mode,
+            x0,
+            y0,
+            x1 - x0 + 1,
+            y1 - y0 + 1,
+            if mode.is_some() { layer_count } else { 1 },
+        );
         for i in 0..source.len() {
             if let Some(r) = source.bounds(i)? {
                 for x in r.lx.div_euclid(bin)..=r.ux.div_euclid(bin) {
@@ -2137,13 +2193,24 @@ pub(crate) struct Spatial<'a> {
     dead_count: usize,
     instances: Option<InstanceIndex<'a>>,
     /// Supply ties by router net: (supply net, rail zone).
-    ties: HashMap<u32, (u32, LayerRect)>,
+    ties: HashMap<u32, (u32, LayerRect), BuildFx>,
+}
+
+#[derive(Default)]
+pub(crate) struct SpatialQueryScratch {
+    marks: Vec<u32>,
+    generation: u32,
+    instance_scratch: InstanceQueryScratch,
 }
 /// Result of a soft probe: fixed blockage, or clear except for routed shapes
 /// of the listed other nets (sorted, deduplicated).
 pub(crate) enum Soft {
     Blocked,
-    Clear { near: bool, victims: Vec<u32> },
+    Clear {
+        #[allow(dead_code)]
+        near: bool,
+        victims: Vec<u32>,
+    },
 }
 fn same_net_shapes(
     tie: Option<&(u32, LayerRect)>,
@@ -2288,17 +2355,14 @@ impl<'a> Spatial<'a> {
             limits,
             bin,
             shapes: Vec::new(),
-            bins: BinGrid {
-                mode: bin_mode(input, cells),
-                bx0: x0,
-                by0: y0,
-                nx: x1 - x0 + 1,
-                ny: y1 - y0 + 1,
-                cells: vec![Vec::new(); input.layers.len()],
-                entries: Vec::new(),
-                pages: HashMap::with_hasher(BuildFx),
-                overflow: HashMap::with_hasher(BuildFx),
-            },
+            bins: BinGrid::new(
+                bin_mode(input, cells),
+                x0,
+                y0,
+                x1 - x0 + 1,
+                y1 - y0 + 1,
+                input.layers.len(),
+            ),
             marks: vec![0; input.obstacles.len()],
             generation: 0,
             entries: instance_entries,
@@ -2434,6 +2498,10 @@ impl<'a> Spatial<'a> {
     pub(crate) fn add_fixed(&mut self, b: Blockage) -> Result<usize> {
         self.add_slot(b, false)
     }
+    pub(crate) fn blockage(&self, id: usize) -> Option<Blockage> {
+        let offset = id.checked_sub(self.input.obstacles.len())?;
+        self.shapes.get(offset).cloned()
+    }
     pub(crate) fn remove(&mut self, id: usize) {
         let offset = id - self.input.obstacles.len();
         if self.alive[offset] {
@@ -2456,7 +2524,7 @@ impl<'a> Spatial<'a> {
         Ok(())
     }
     pub(crate) fn should_compact(&self) -> bool {
-        self.dead_count >= 262_144 && self.free_offsets.len() < 65_536
+        self.dead_count >= 65_536 && self.free_offsets.len() < 32_768
     }
     pub(crate) fn compact_dead(&mut self) -> Result<()> {
         self.bins.clear();
@@ -2672,11 +2740,26 @@ impl<'a> Spatial<'a> {
     /// Like `probe`, but routed shapes of other nets do not block: their nets
     /// are returned as victims. Fixed shapes of other nets still block.
     pub(crate) fn probe_soft(&mut self, layer: u32, rect: Rect, net: u32) -> Result<Soft> {
+        let mut victims = Vec::new();
+        match self.probe_soft_into(layer, rect, net, &mut victims)? {
+            Some(near) => Ok(Soft::Clear { near, victims }),
+            None => Ok(Soft::Blocked),
+        }
+    }
+    /// Zero-allocation version of `probe_soft` reusing caller's `victims` buffer.
+    /// Returns `Ok(None)` when blocked, or `Ok(Some(near))` with sorted deduplicated victims.
+    pub(crate) fn probe_soft_into(
+        &mut self,
+        layer: u32,
+        rect: Rect,
+        net: u32,
+        victims: &mut Vec<u32>,
+    ) -> Result<Option<bool>> {
+        victims.clear();
         if !self.input.die.contains(rect) {
-            return Ok(Soft::Blocked);
+            return Ok(None);
         }
         let mut near = false;
-        let mut victims = Vec::new();
         let rule = &self.input.layers[layer as usize];
         let query = expand(rect, rule.spacing)?;
         let tie = self.ties.get(&net);
@@ -2701,7 +2784,104 @@ impl<'a> Spatial<'a> {
                 if self.work > self.limits.max_comparisons {
                     return Err(budget("routing comparison limit"));
                 }
-                {
+                for id in self.bins.iter(layer, x, y) {
+                    if self.marks[id] == self.generation {
+                        continue;
+                    }
+                    self.marks[id] = self.generation;
+                    self.work += 1;
+                    if self.work > self.limits.max_comparisons {
+                        return Err(budget("routing comparison limit"));
+                    }
+                    if !self.alive(id) {
+                        continue;
+                    }
+                    let b = self.shape(id);
+                    if !overlap(query, b.rect) {
+                        continue;
+                    }
+                    if self.input.rules && routing_separated(rule, rect, b.rect) {
+                        continue;
+                    }
+                    let shared =
+                        same_net_shapes(tie, net, layer, rect, b) && (routing || rect == b.rect);
+                    if !shared {
+                        match b.net {
+                            Some(other) if self.routed(id) && other != net => victims.push(other),
+                            _ => return Ok(None),
+                        }
+                        continue;
+                    }
+                    if self.input.rules
+                        && routing
+                        && route_rules::relation(rect, b.rect, rule.spacing)
+                            == route_rules::Relation::Near
+                    {
+                        near = true;
+                    }
+                }
+            }
+        }
+        match self.probe_instances(layer, rect, query, net)? {
+            Some(n) => near |= n,
+            None => return Ok(None),
+        }
+        if victims.len() > 1 {
+            victims.sort_unstable();
+            victims.dedup();
+        }
+        Ok(Some(near))
+    }
+    pub(crate) fn via_probe_soft(&mut self, kind: usize, at: [i64; 2], net: u32) -> Result<Soft> {
+        let mut victims = Vec::new();
+        match self.via_probe_soft_into(kind, at, net, &mut victims)? {
+            Some(near) => Ok(Soft::Clear { near, victims }),
+            None => Ok(Soft::Blocked),
+        }
+    }
+    /// Zero-allocation version of `via_probe_soft` reusing caller's `victims` buffer.
+    pub(crate) fn via_probe_soft_into(
+        &mut self,
+        kind: usize,
+        at: [i64; 2],
+        net: u32,
+        victims: &mut Vec<u32>,
+    ) -> Result<Option<bool>> {
+        victims.clear();
+        let mut near = false;
+        let shape_count = self.input.vias[kind].shapes.len();
+        for idx in 0..shape_count {
+            let shape = &self.input.vias[kind].shapes[idx];
+            let layer = shape.layer;
+            let rect = shifted(shape.rect, at)?;
+            if !self.input.die.contains(rect) {
+                return Ok(None);
+            }
+            let rule = &self.input.layers[layer as usize];
+            let query = expand(rect, rule.spacing)?;
+            let tie = self.ties.get(&net);
+            self.generation = self
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| budget("routing query generation"))?;
+            let (x0, x1, y0, y1) = (
+                query.lx.div_euclid(self.bin),
+                query.ux.div_euclid(self.bin),
+                query.ly.div_euclid(self.bin),
+                query.uy.div_euclid(self.bin),
+            );
+            let bins =
+                (i128::from(x1) - i128::from(x0) + 1) * (i128::from(y1) - i128::from(y0) + 1);
+            if bins > self.limits.max_bin_entries as i128 {
+                return Err(budget("routing query extent"));
+            }
+            let routing = rule.vertical.is_some();
+            for x in x0..=x1 {
+                for y in y0..=y1 {
+                    self.work += 1;
+                    if self.work > self.limits.max_comparisons {
+                        return Err(budget("routing comparison limit"));
+                    }
                     for id in self.bins.iter(layer, x, y) {
                         if self.marks[id] == self.generation {
                             continue;
@@ -2728,7 +2908,7 @@ impl<'a> Spatial<'a> {
                                 Some(other) if self.routed(id) && other != net => {
                                     victims.push(other)
                                 }
-                                _ => return Ok(Soft::Blocked),
+                                _ => return Ok(None),
                             }
                             continue;
                         }
@@ -2742,33 +2922,243 @@ impl<'a> Spatial<'a> {
                     }
                 }
             }
+            match self.probe_instances(layer, rect, query, net)? {
+                Some(n) => near |= n,
+                None => return Ok(None),
+            }
         }
-        match self.probe_instances(layer, rect, query, net)? {
-            Some(n) => near |= n,
-            None => return Ok(Soft::Blocked),
+        if victims.len() > 1 {
+            victims.sort_unstable();
+            victims.dedup();
         }
-        victims.sort_unstable();
-        victims.dedup();
-        Ok(Soft::Clear { near, victims })
+        Ok(Some(near))
     }
-    pub(crate) fn via_probe_soft(&mut self, kind: usize, at: [i64; 2], net: u32) -> Result<Soft> {
+    /// Concurrent read-only `probe` using thread-local `SpatialQueryScratch`.
+    pub(crate) fn probe_with_scratch(
+        &self,
+        scratch: &mut SpatialQueryScratch,
+        work: &mut usize,
+        layer: u32,
+        rect: Rect,
+        net: u32,
+    ) -> Result<Option<bool>> {
+        if !self.input.die.contains(rect) {
+            return Ok(None);
+        }
+        let total = self.len();
+        if scratch.marks.len() < total {
+            scratch.marks.resize(total, 0);
+        }
         let mut near = false;
-        let mut victims = Vec::new();
-        for shape in &self.input.vias[kind].shapes {
-            match self.probe_soft(shape.layer, shifted(shape.rect, at)?, net)? {
-                Soft::Blocked => return Ok(Soft::Blocked),
-                Soft::Clear {
-                    near: n,
-                    victims: v,
-                } => {
-                    near |= n;
-                    victims.extend(v);
+        let rule = &self.input.layers[layer as usize];
+        let query = expand(rect, rule.spacing)?;
+        let tie = self.ties.get(&net);
+        if scratch.generation == u32::MAX {
+            scratch.marks.fill(0);
+            scratch.generation = 0;
+        }
+        scratch.generation += 1;
+        let epoch = scratch.generation;
+        let (x0, x1, y0, y1) = (
+            query.lx.div_euclid(self.bin),
+            query.ux.div_euclid(self.bin),
+            query.ly.div_euclid(self.bin),
+            query.uy.div_euclid(self.bin),
+        );
+        let bins = (i128::from(x1) - i128::from(x0) + 1) * (i128::from(y1) - i128::from(y0) + 1);
+        if bins > self.limits.max_bin_entries as i128 {
+            return Err(budget("routing query extent"));
+        }
+        let routing = rule.vertical.is_some();
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                *work += 1;
+                if *work > self.limits.max_comparisons {
+                    return Err(budget("routing comparison limit"));
+                }
+                for id in self.bins.iter(layer, x, y) {
+                    if scratch.marks[id] == epoch {
+                        continue;
+                    }
+                    scratch.marks[id] = epoch;
+                    *work += 1;
+                    if *work > self.limits.max_comparisons {
+                        return Err(budget("routing comparison limit"));
+                    }
+                    if !self.alive(id) {
+                        continue;
+                    }
+                    let b = self.shape(id);
+                    if !overlap(query, b.rect) {
+                        continue;
+                    }
+                    if self.input.rules && routing_separated(rule, rect, b.rect) {
+                        continue;
+                    }
+                    let shared =
+                        same_net_shapes(tie, net, layer, rect, b) && (routing || rect == b.rect);
+                    if !shared {
+                        return Ok(None);
+                    }
+                    if self.input.rules
+                        && routing
+                        && route_rules::relation(rect, b.rect, rule.spacing)
+                            == route_rules::Relation::Near
+                    {
+                        near = true;
+                    }
                 }
             }
         }
-        victims.sort_unstable();
-        victims.dedup();
-        Ok(Soft::Clear { near, victims })
+        if let Some(instances) = &self.instances {
+            if scratch.instance_scratch.marks.len() != instances.source.len() {
+                scratch
+                    .instance_scratch
+                    .marks
+                    .resize(instances.source.len(), 0);
+            }
+            let rules = self.input.rules;
+            let spacing = rule.spacing;
+            let clear = instances.visit_cells_with_scratch(
+                &mut scratch.instance_scratch,
+                layer,
+                query,
+                work,
+                self.limits,
+                |i, work| {
+                    instances.source.visit_near(
+                        i,
+                        layer,
+                        query,
+                        || {
+                            *work = work
+                                .checked_add(1)
+                                .filter(|&n| n <= self.limits.max_comparisons)
+                                .ok_or_else(|| budget("instance geometry work"))?;
+                            Ok(())
+                        },
+                        |_, b, _| {
+                            if !overlap(query, b.rect) {
+                                return Ok(true);
+                            }
+                            if rules && routing_separated(rule, rect, b.rect) {
+                                return Ok(true);
+                            }
+                            let shared = same_net_shapes(tie, net, layer, rect, &b)
+                                && (routing || rect == b.rect);
+                            if !shared {
+                                return Ok(false);
+                            }
+                            if rules
+                                && routing
+                                && route_rules::relation(rect, b.rect, spacing)
+                                    == route_rules::Relation::Near
+                            {
+                                near = true;
+                            }
+                            Ok(true)
+                        },
+                    )
+                },
+            )?;
+            if !clear {
+                return Ok(None);
+            }
+        }
+        Ok(Some(near))
+    }
+    pub(crate) fn probe_with_scratch_local(
+        &self,
+        scratch: &mut SpatialQueryScratch,
+        work: &mut usize,
+        layer: u32,
+        rect: Rect,
+        net: u32,
+        local_own: &[(u32, Rect)],
+    ) -> Result<Option<bool>> {
+        let Some(mut near) = self.probe_with_scratch(scratch, work, layer, rect, net)? else {
+            return Ok(None);
+        };
+        if !local_own.is_empty() {
+            let rule = &self.input.layers[layer as usize];
+            let query = expand(rect, rule.spacing)?;
+            let routing = rule.vertical.is_some();
+            for &(l, b_rect) in local_own {
+                if l != layer || !overlap(query, b_rect) {
+                    continue;
+                }
+                if self.input.rules && routing_separated(rule, rect, b_rect) {
+                    continue;
+                }
+                if !routing && rect != b_rect {
+                    return Ok(None);
+                }
+                if self.input.rules
+                    && routing
+                    && route_rules::relation(rect, b_rect, rule.spacing)
+                        == route_rules::Relation::Near
+                {
+                    near = true;
+                }
+            }
+        }
+        Ok(Some(near))
+    }
+    pub(crate) fn via_probe_with_scratch(
+        &self,
+        scratch: &mut SpatialQueryScratch,
+        work: &mut usize,
+        kind: usize,
+        at: [i64; 2],
+        net: u32,
+    ) -> Result<Option<bool>> {
+        self.via_probe_with_scratch_local(scratch, work, kind, at, net, &[])
+    }
+    pub(crate) fn via_probe_with_scratch_local(
+        &self,
+        scratch: &mut SpatialQueryScratch,
+        work: &mut usize,
+        kind: usize,
+        at: [i64; 2],
+        net: u32,
+        local_own: &[(u32, Rect)],
+    ) -> Result<Option<bool>> {
+        let mut near = false;
+        for shape in &self.input.vias[kind].shapes {
+            match self.probe_with_scratch_local(
+                scratch,
+                work,
+                shape.layer,
+                shifted(shape.rect, at)?,
+                net,
+                local_own,
+            )? {
+                Some(n) => near |= n,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(near))
+    }
+    pub(crate) fn choose_with_scratch_local(
+        &self,
+        scratch: &mut SpatialQueryScratch,
+        work: &mut usize,
+        kinds: &[usize],
+        at: [i64; 2],
+        net: u32,
+        local_own: &[(u32, Rect)],
+    ) -> Result<Option<usize>> {
+        let mut fallback = None;
+        for &kind in kinds {
+            match self.via_probe_with_scratch_local(scratch, work, kind, at, net, local_own)? {
+                None => {}
+                Some(near) if !near || !self.input.rules => return Ok(Some(kind)),
+                Some(_) => {
+                    fallback = fallback.or(Some(kind));
+                }
+            }
+        }
+        Ok(fallback)
     }
     /// None when blocked; otherwise whether a same-net routing-layer shape is
     /// within spacing without connecting (a potential notch; rules mode only).
@@ -3149,11 +3539,40 @@ pub(crate) fn preflight(input: &RouteInput, limits: &RouteLimits) -> Result<()> 
 pub(crate) fn candidates(t: &Terminal, input: &RouteInput) -> Result<Vec<(u32, [i64; 2])>> {
     quartile_points(&t.shapes, input.grid, Some(input.die))
 }
-/// Fixed-via kinds grouped by connected layer pair, in first-use order.
+/// Fixed-via kinds grouped by connected layer pair, in first-use order, with
+/// pre-sorted escape-search orderings for `(up, area_stacks, direction)`.
 pub(crate) struct ViaPair {
     pub(crate) lower: u32,
     pub(crate) upper: u32,
     pub(crate) kinds: Vec<usize>,
+    escape_order: [Vec<usize>; 12],
+}
+impl ViaPair {
+    #[inline]
+    pub(crate) fn escape_kinds(
+        &self,
+        up: bool,
+        area_stacks: bool,
+        direction: Option<bool>,
+    ) -> &[usize] {
+        let dir_idx = match direction {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        let idx = usize::from(up) * 6 + usize::from(area_stacks) * 3 + dir_idx;
+        &self.escape_order[idx]
+    }
+}
+fn via_pad_along(input: &RouteInput, kind: usize, layer: u32, vertical: bool) -> bool {
+    input.vias[kind]
+        .shapes
+        .iter()
+        .filter(|s| s.layer == layer)
+        .all(|s| {
+            let (w, h) = (s.rect.ux - s.rect.lx, s.rect.uy - s.rect.ly);
+            if vertical { h >= w } else { w >= h }
+        })
 }
 /// Via pairs in first-use order (shared by the lattice and track routers).
 pub(crate) fn via_pairs(input: &RouteInput) -> Vec<ViaPair> {
@@ -3169,7 +3588,42 @@ pub(crate) fn via_pairs(input: &RouteInput) -> Vec<ViaPair> {
                 lower: v.lower,
                 upper: v.upper,
                 kinds: vec![k],
+                escape_order: std::array::from_fn(|_| Vec::new()),
             });
+        }
+    }
+    for p in &mut pairs {
+        for up in [false, true] {
+            let (layer, other) = if up {
+                (p.lower, p.upper)
+            } else {
+                (p.upper, p.lower)
+            };
+            let other_vert = input.layers.get(other as usize).and_then(|l| l.vertical);
+            for area_stacks in [false, true] {
+                for (dir_idx, direction) in [None, Some(false), Some(true)].into_iter().enumerate()
+                {
+                    let mut ordered = p.kinds.clone();
+                    if let Some(vertical) = direction {
+                        let upper = if area_stacks {
+                            other_vert.unwrap_or(vertical)
+                        } else {
+                            vertical
+                        };
+                        ordered.sort_by_key(|&k| {
+                            (
+                                !via_pad_along(input, k, layer, vertical),
+                                !via_pad_along(input, k, other, upper),
+                            )
+                        });
+                    } else {
+                        let vertical = other_vert.unwrap_or(false);
+                        ordered.sort_by_key(|&k| !via_pad_along(input, k, other, vertical));
+                    }
+                    let slot = usize::from(up) * 6 + usize::from(area_stacks) * 3 + dir_idx;
+                    p.escape_order[slot] = ordered;
+                }
+            }
         }
     }
     pairs
@@ -3717,7 +4171,7 @@ pub fn track_memory_estimate(
     crate::troute::estimate_for(input, limits)
 }
 
-pub use crate::troute::PriorRoutes;
+pub use crate::troute::{PriorEscapeCache, PriorRoutes};
 
 /// Track-router ECO: keep the still-valid prior geometry (see
 /// `troute::route_with_prior`); the lattice router has no ECO mode.
@@ -5934,17 +6388,7 @@ mod tests {
             reference.entry((layer, x, y)).or_default().push(id);
         }
         for mode in [BinMode::Dense, BinMode::Sparse, BinMode::Paged] {
-            let mut grid = BinGrid {
-                mode,
-                bx0: -64,
-                by0: -64,
-                nx: 129,
-                ny: 129,
-                cells: vec![Vec::new(); 2],
-                entries: Vec::new(),
-                pages: HashMap::with_hasher(BuildFx),
-                overflow: HashMap::with_hasher(BuildFx),
-            };
+            let mut grid = BinGrid::new(mode, -64, -64, 129, 129, 2);
             for &(layer, x, y, id) in &sequence {
                 grid.push(layer, x, y, id).unwrap();
             }
@@ -6004,7 +6448,7 @@ mod tests {
         let limits = RouteLimits::default();
         let mut spatial = Spatial::new(&input, &limits).unwrap();
         assert!(spatial.bins.mode == BinMode::Paged);
-        assert_eq!(spatial.bins.pages.len(), 1);
+        assert_eq!(spatial.bins.page_pool.len(), 1);
         let fixed = Rect {
             lx: 46,
             ly: 20,
@@ -6025,7 +6469,7 @@ mod tests {
                 net: Some(7),
             })
             .unwrap();
-        assert_eq!(spatial.bins.pages.len(), 2);
+        assert_eq!(spatial.bins.page_pool.len(), 2);
         assert!(!spatial.clear(0, negative, 8).unwrap());
         spatial.remove(id);
         assert!(spatial.clear(0, negative, 8).unwrap());

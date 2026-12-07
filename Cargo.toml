@@ -46,3 +46,4 @@ todo = "deny"
 
 [profile.release]
 debug = "line-tables-only"
+lto = "thin"

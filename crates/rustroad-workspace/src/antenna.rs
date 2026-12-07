@@ -728,7 +728,7 @@ fn prepare(
             ));
         }
         sources.push(source);
-        let thickness = profile.add_rules(&mut layer_rules)?;
+        let thickness = profile.add_rules(&mut layer_rules, i64::from(dbu) * i64::from(dbu))?;
         let contact = profile
             .pin_contact
             .map(|contact| {
@@ -745,9 +745,25 @@ fn prepare(
     } else {
         (HashMap::new(), None)
     };
+    // Passive diode cells (`CLASS CORE ANTENNACELL`) contain no MOSFET poly gate
+    // in silicon/GDS; some PDK LEFs (e.g. SKY130 `diode_2`) erroneously mirror
+    // `ANTENNADIFFAREA` into `ANTENNAGATEAREA`, which would artificially inflate
+    // the gate denominator vs foundry GDS antenna checks.
+    let diode_macros: std::collections::HashSet<&str> = docs
+        .iter()
+        .flat_map(|d| &d.macros)
+        .filter(|m| {
+            m.class.as_deref().is_some_and(|c| {
+                c.split_whitespace()
+                    .any(|tok| tok.eq_ignore_ascii_case("ANTENNACELL"))
+            })
+        })
+        .map(|m| m.name.as_str())
+        .collect();
     let mut pin_area: HashMap<String, HashMap<String, PinArea>> = HashMap::new();
     for d in &docs {
         for p in &d.antenna.pins {
+            let is_diode_cell = diode_macros.contains(p.macro_name.as_str()) && p.diff_area > 0;
             let mut unsupported_qualification = p.layer_qualified && p.values.is_empty();
             // Preserve complete macro quantities in the parser. Until the
             // hierarchical PAR/MAXCAR combination is independently qualified,
@@ -764,6 +780,7 @@ fn prepare(
             let values = p
                 .values
                 .iter()
+                .filter(|v| !(is_diode_cell && v.kind == PinAntennaKind::GateArea))
                 .map(|v| {
                     let rank = v.layer.as_deref().and_then(|name| stack.get(name).copied());
                     unsupported_qualification |= v.layer.is_some() && rank.is_none();
@@ -786,7 +803,7 @@ fn prepare(
             pin_area.entry(p.macro_name.clone()).or_default().insert(
                 p.pin.clone(),
                 PinArea {
-                    gate: p.gate_area,
+                    gate: if is_diode_cell { 0 } else { p.gate_area },
                     diffusion: p.diff_area,
                     values,
                     unsupported_qualification,
@@ -1885,48 +1902,162 @@ fn evaluate_all(
     }
     let mut rows = Rows::new(memory)?;
     let mut worst: BTreeMap<String, (f64, bool)> = BTreeMap::new();
-    for (&net, shapes) in &per_net {
-        let mut net_partial = false;
-        let net_rows = evaluate_net(
-            prep,
-            design,
-            model,
-            net,
-            shapes,
-            request,
-            stats,
-            &mut net_partial,
-            memory,
-        )?;
-        *qualified |= net_partial;
-        for r in &net_rows.data {
-            let w = worst.entry(r.net.clone()).or_insert((0.0, false));
-            w.0 = w.0.max(r.ratio / r.limit);
-            w.1 |= r.violated;
+    let entries: Vec<(u32, &[Shape])> = per_net
+        .iter()
+        .map(|(&net, shapes)| (net, shapes.as_slice()))
+        .collect();
+    if entries.len() >= 16 {
+        use rayon::prelude::*;
+        let threads = rayon::current_num_threads().max(1);
+        let chunk_size = entries.len().div_ceil(threads).max(1);
+        let track_scratch = memory.is_some();
+        let chunk_results: Vec<Result<Vec<(u32, Rows, AntennaStats, bool, usize)>>> = entries
+            .par_chunks(chunk_size)
+            .map(|chunk| {
+                let mut out = Vec::with_capacity(chunk.len());
+                for &(net, shapes) in chunk {
+                    let mut local_stats = AntennaStats::default();
+                    let mut net_partial = false;
+                    let scratch_bytes = if track_scratch {
+                        charge_work(
+                            &mut local_stats.work,
+                            shapes.len() + prep.layer_rules.len(),
+                            request.max_work,
+                        )?;
+                        let bridge_bytes = prep
+                            .sidewall_bridge
+                            .as_ref()
+                            .map_or(0, |_| sidewall_bridge::scratch_bytes(shapes.len()));
+                        report_scratch_bytes(prep, design, model, shapes)?
+                            .checked_add(bridge_bytes)
+                            .ok_or_else(|| {
+                                Error::Budget("ANTENNA: sidewall bridge scratch".into())
+                            })?
+                    } else {
+                        0
+                    };
+                    // Evaluate with `memory = None` to avoid cross-thread atomic CAS
+                    // contention; exact reservation is charged below during merge.
+                    let net_rows = evaluate_net(
+                        prep,
+                        design,
+                        model,
+                        net,
+                        shapes,
+                        request,
+                        &mut local_stats,
+                        &mut net_partial,
+                        None,
+                    )?;
+                    out.push((net, net_rows, local_stats, net_partial, scratch_bytes));
+                }
+                Ok(out)
+            })
+            .collect();
+        let mut entry_idx = 0usize;
+        for chunk in chunk_results {
+            for (net, net_rows, local_stats, net_partial, scratch_bytes) in chunk? {
+                let (_, shapes) = entries[entry_idx];
+                entry_idx += 1;
+                let _scratch_hold = match memory {
+                    Some(m) if scratch_bytes > 0 => Some(m.reserve(scratch_bytes)?),
+                    _ => None,
+                };
+                charge_work(&mut stats.work, local_stats.work, request.max_work)?;
+                stats.nets += local_stats.nets;
+                stats.shapes += local_stats.shapes;
+                stats.partial_nets_checked += local_stats.partial_nets_checked;
+                stats.pair_checks = stats.pair_checks.saturating_add(local_stats.pair_checks);
+                if stats.pair_checks > request.max_pair_checks {
+                    return Err(Error::Budget("ANTENNA: max_pair_checks".into()));
+                }
+                stats.union_cells = stats.union_cells.saturating_add(local_stats.union_cells);
+                if stats.union_cells > request.max_union_cells {
+                    return Err(Error::Budget("ANTENNA: max_union_cells".into()));
+                }
+                stats.cumulative_gate_updates += local_stats.cumulative_gate_updates;
+                stats.report_memory_bytes = stats
+                    .report_memory_bytes
+                    .checked_add(local_stats.report_memory_bytes)
+                    .filter(|&n| memory.is_some() || n <= MAX_REPORT_MEMORY_BYTES)
+                    .ok_or_else(|| Error::Budget("ANTENNA: report memory budget".into()))?;
+                *qualified |= net_partial;
+                for r in &net_rows.data {
+                    let w = worst.entry(r.net.clone()).or_insert((0.0, false));
+                    w.0 = w.0.max(r.ratio / r.limit);
+                    w.1 |= r.violated;
+                }
+                if let Some(coverage) = &mut coverage {
+                    let (gate_terminals, pin_partial) =
+                        gate_info.get(&net).copied().unwrap_or_default();
+                    coverage.push(NetCoverage {
+                        net: model.nets[net as usize].name.clone(),
+                        shapes: shapes.len(),
+                        rows: net_rows.data.len(),
+                        gate_terminals,
+                        observation: if shapes.is_empty() {
+                            NetObservation::NoGeometry
+                        } else if gate_terminals == 0 {
+                            NetObservation::NoGateArea
+                        } else if net_rows.data.is_empty() {
+                            NetObservation::NoApplicableRuleObservation
+                        } else {
+                            NetObservation::Observed
+                        },
+                        model_partial: prep.model_partial || pin_partial || net_partial,
+                    });
+                }
+                if net_rows.data.len() > request.max_rows.saturating_sub(rows.data.len()) {
+                    return Err(Error::Budget("ANTENNA: max_rows".into()));
+                }
+                rows.append_unleased(net_rows, local_stats.report_memory_bytes)?;
+            }
         }
-        if let Some(coverage) = &mut coverage {
-            let (gate_terminals, pin_partial) = gate_info.get(&net).copied().unwrap_or_default();
-            coverage.push(NetCoverage {
-                net: model.nets[net as usize].name.clone(),
-                shapes: shapes.len(),
-                rows: net_rows.data.len(),
-                gate_terminals,
-                observation: if shapes.is_empty() {
-                    NetObservation::NoGeometry
-                } else if gate_terminals == 0 {
-                    NetObservation::NoGateArea
-                } else if net_rows.data.is_empty() {
-                    NetObservation::NoApplicableRuleObservation
-                } else {
-                    NetObservation::Observed
-                },
-                model_partial: prep.model_partial || pin_partial || net_partial,
-            });
+    } else {
+        for &(net, shapes) in &entries {
+            let mut net_partial = false;
+            let net_rows = evaluate_net(
+                prep,
+                design,
+                model,
+                net,
+                shapes,
+                request,
+                stats,
+                &mut net_partial,
+                memory,
+            )?;
+            *qualified |= net_partial;
+            for r in &net_rows.data {
+                let w = worst.entry(r.net.clone()).or_insert((0.0, false));
+                w.0 = w.0.max(r.ratio / r.limit);
+                w.1 |= r.violated;
+            }
+            if let Some(coverage) = &mut coverage {
+                let (gate_terminals, pin_partial) =
+                    gate_info.get(&net).copied().unwrap_or_default();
+                coverage.push(NetCoverage {
+                    net: model.nets[net as usize].name.clone(),
+                    shapes: shapes.len(),
+                    rows: net_rows.data.len(),
+                    gate_terminals,
+                    observation: if shapes.is_empty() {
+                        NetObservation::NoGeometry
+                    } else if gate_terminals == 0 {
+                        NetObservation::NoGateArea
+                    } else if net_rows.data.is_empty() {
+                        NetObservation::NoApplicableRuleObservation
+                    } else {
+                        NetObservation::Observed
+                    },
+                    model_partial: prep.model_partial || pin_partial || net_partial,
+                });
+            }
+            if net_rows.data.len() > request.max_rows.saturating_sub(rows.data.len()) {
+                return Err(Error::Budget("ANTENNA: max_rows".into()));
+            }
+            rows.append(net_rows)?;
         }
-        if net_rows.data.len() > request.max_rows.saturating_sub(rows.data.len()) {
-            return Err(Error::Budget("ANTENNA: max_rows".into()));
-        }
-        rows.append(net_rows)?;
     }
     Ok((rows, worst))
 }

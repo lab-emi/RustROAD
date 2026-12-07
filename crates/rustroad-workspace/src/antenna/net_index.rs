@@ -100,6 +100,14 @@ impl NetIndex {
     pub(super) fn wire_slots(&self, net: u32) -> &[u32] {
         self.wires.of(net)
     }
+    /// Global via slots in the same order as the per-net route view.
+    pub(super) fn via_slots(&self, net: u32) -> &[u32] {
+        self.vias.of(net)
+    }
+    /// Global patch slots in the same order as the per-net route view.
+    pub(super) fn patch_slots(&self, net: u32) -> &[u32] {
+        self.patches.of(net)
+    }
     /// Shapes of one net in the full scan's order: wires, via shapes,
     /// patches, terminal shapes. `None` when the net has none.
     fn shapes(&self, prep: &Prepared, routes: &Routes, net: u32) -> Result<Vec<Shape>> {

@@ -1233,19 +1233,58 @@ pub(crate) fn check_with(
         }
         None => crate::rule_index::RuleIndex::new(input, routes, work, cap)?,
     };
+    let nets = index.nets();
     let mut out = Vec::new();
     let mut diagnostic_shapes = 0;
-    for &net in index.nets() {
-        check_net(
-            input,
-            routes,
-            &index,
-            net,
-            limits,
-            work,
-            &mut out,
-            &mut diagnostic_shapes,
-        )?;
+    if nets.len() >= 16 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        let chunk_size = nets.len().div_ceil(rayon::current_num_threads() * 8).max(1);
+        let parts: Vec<Result<(usize, Vec<Violation>)>> = nets
+            .par_chunks(chunk_size)
+            .map(|chunk| {
+                let mut local_work = 0usize;
+                let mut local_out = Vec::new();
+                let mut local_shapes = 0usize;
+                for &net in chunk {
+                    check_net(
+                        input,
+                        routes,
+                        &index,
+                        net,
+                        limits,
+                        &mut local_work,
+                        &mut local_out,
+                        &mut local_shapes,
+                    )?;
+                }
+                Ok((local_work, local_out))
+            })
+            .collect();
+        for part in parts {
+            let (local_work, local_out) = part?;
+            charge(work, local_work, cap)?;
+            for violation in local_out {
+                push_violation(
+                    &mut out,
+                    &mut diagnostic_shapes,
+                    violation,
+                    limits.max_rule_violations,
+                )?;
+            }
+        }
+    } else {
+        for &net in nets {
+            check_net(
+                input,
+                routes,
+                &index,
+                net,
+                limits,
+                work,
+                &mut out,
+                &mut diagnostic_shapes,
+            )?;
+        }
     }
     Ok(out)
 }
@@ -1755,19 +1794,44 @@ pub(crate) fn wide_check(
     let mut members: Vec<(Vec<Rect>, i64)> = Vec::new();
     let mut member_shapes = 0usize;
     let mut comp = 0usize;
-    for &net in index.nets() {
-        let groups = index.collect(input, routes, net, limits, work)?;
-        for (&(net, layer), shapes) in &groups {
-            let Some(w) = rule(layer) else {
-                continue;
-            };
-            for list in components(shapes, work, cap)? {
-                let rects: Vec<Rect> = list.iter().map(|&i| shapes[i].rect).collect();
-                let wide = wide_parts(&rects, w.width, work, cap)?;
-                if wide.is_empty() {
-                    continue;
+    let nets = index.nets();
+    if nets.len() >= 16 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        let chunk_size = nets.len().div_ceil(rayon::current_num_threads() * 8).max(1);
+        type NetWide = (u32, u32, bool, Vec<Rect>, Vec<Rect>, i64);
+        let chunk_out: Vec<Result<(usize, Vec<NetWide>)>> = nets
+            .par_chunks(chunk_size)
+            .map(|chunk| {
+                let mut local_work = 0usize;
+                let mut local_wide = Vec::new();
+                for &net in chunk {
+                    let groups = index.collect(input, routes, net, limits, &mut local_work)?;
+                    for (&(net, layer), shapes) in &groups {
+                        let Some(w) = rule(layer) else {
+                            continue;
+                        };
+                        for list in components(shapes, &mut local_work, cap)? {
+                            let rects: Vec<Rect> = list.iter().map(|&i| shapes[i].rect).collect();
+                            let wide = wide_parts(&rects, w.width, &mut local_work, cap)?;
+                            if wide.is_empty() {
+                                continue;
+                            }
+                            let patched = list.iter().any(|&i| shapes[i].origin == Origin::Patch);
+                            let mut metal = rects;
+                            charge(&mut local_work, metal.len().saturating_mul(32), cap)?;
+                            metal.sort_unstable_by_key(|r| r.lx);
+                            let widest = metal.iter().map(|r| r.ux - r.lx).max().unwrap_or(0);
+                            local_wide.push((layer, net, patched, wide, metal, widest));
+                        }
+                    }
                 }
-                let patched = list.iter().any(|&i| shapes[i].origin == Origin::Patch);
+                Ok((local_work, local_wide))
+            })
+            .collect();
+        for chunk in chunk_out {
+            let (local_work, local_wide) = chunk?;
+            charge(work, local_work, cap)?;
+            for (layer, net, patched, wide, metal, widest) in local_wide {
                 for rect in wide {
                     parts.push(Part {
                         layer,
@@ -1777,16 +1841,48 @@ pub(crate) fn wide_check(
                         rect,
                     });
                 }
-                let mut metal = rects;
                 member_shapes = member_shapes
                     .checked_add(metal.len())
                     .filter(|&n| n <= limits.max_obstacles)
                     .ok_or_else(|| budget("wide-metal component storage"))?;
-                charge(work, metal.len().saturating_mul(32), cap)?;
-                metal.sort_unstable_by_key(|r| r.lx);
-                let widest = metal.iter().map(|r| r.ux - r.lx).max().unwrap_or(0);
                 members.push((metal, widest));
                 comp += 1;
+            }
+        }
+    } else {
+        for &net in nets {
+            let groups = index.collect(input, routes, net, limits, work)?;
+            for (&(net, layer), shapes) in &groups {
+                let Some(w) = rule(layer) else {
+                    continue;
+                };
+                for list in components(shapes, work, cap)? {
+                    let rects: Vec<Rect> = list.iter().map(|&i| shapes[i].rect).collect();
+                    let wide = wide_parts(&rects, w.width, work, cap)?;
+                    if wide.is_empty() {
+                        continue;
+                    }
+                    let patched = list.iter().any(|&i| shapes[i].origin == Origin::Patch);
+                    for rect in wide {
+                        parts.push(Part {
+                            layer,
+                            net,
+                            comp,
+                            patched,
+                            rect,
+                        });
+                    }
+                    let mut metal = rects;
+                    member_shapes = member_shapes
+                        .checked_add(metal.len())
+                        .filter(|&n| n <= limits.max_obstacles)
+                        .ok_or_else(|| budget("wide-metal component storage"))?;
+                    charge(work, metal.len().saturating_mul(32), cap)?;
+                    metal.sort_unstable_by_key(|r| r.lx);
+                    let widest = metal.iter().map(|r| r.ux - r.lx).max().unwrap_or(0);
+                    members.push((metal, widest));
+                    comp += 1;
+                }
             }
         }
     }

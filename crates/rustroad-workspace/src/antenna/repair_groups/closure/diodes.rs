@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::{Findings, Session, account, bundle, fail, route_state};
+use super::{Findings, Session, account, bundle, fail, headroom, route_state};
 use crate::antenna::{PinAntennaKind, Prepared, charge_work, terminal_info};
 use crate::geometry::ResourceLimits;
 use crate::{Error, Metadata, Result, pdk::PhysicalBundle, physical, routing};
 use rustroad_core::connectivity::{Direction, Master, PinOwner, PinUse};
-use rustroad_core::routing::{self as core_routing, PriorRoutes, RouteInput};
+use rustroad_core::routing::{self as core_routing, PriorEscapeCache, PriorRoutes, RouteInput};
 use rustroad_core::{Cell, Limits, Orientation, Placed};
 use rustroad_formats::eco::{self, DiodeCell, EcoCells, EcoLimits, EcoOp, EcoPlan};
 use rustroad_formats::verilog::VerilogLimits;
@@ -156,6 +156,9 @@ fn place_at(
     let width = diode.master.size[0];
     let can_flip = diode.master.symmetry.iter().any(|symmetry| symmetry == "X");
     let mut best = None;
+    let mut fallback = None;
+    let primary_radius = 16 * u64::from(dbu);
+    let fallback_radius = 40 * u64::from(dbu);
     for (index, slot) in slots.iter().enumerate() {
         if slot.hi - slot.lo < width || (slot.orientation == Orientation::FS && !can_flip) {
             continue;
@@ -169,12 +172,17 @@ fn place_at(
             let distance = (x + width / 2).abs_diff(anchor[0]) + slot.y.abs_diff(anchor[1]);
             // Prefer a nearby receiver's fabrication component.
             let key = (distance, slot.y, x, index);
-            if distance <= 16 * u64::from(dbu) && best.is_none_or(|old| key < old) {
+            if distance <= primary_radius && best.is_none_or(|old| key < old) {
                 best = Some(key);
+            } else if best.is_none()
+                && distance <= fallback_radius
+                && fallback.is_none_or(|old| key < old)
+            {
+                fallback = Some(key);
             }
         }
     }
-    let Some((_, y, x, index)) = best else {
+    let Some((_, y, x, index)) = best.or(fallback) else {
         return Ok(None);
     };
     let mut slot = slots.swap_remove(index);
@@ -241,62 +249,102 @@ fn targets<'a>(
             }
         }
         let id = findings.net_ids[net];
-        let target = session
-            .index
-            .terminals(id)
+        let mut eligible = BTreeMap::<String, (usize, f64, [i64; 2])>::new();
+        for &terminal in session.index.terminals(id) {
+            let terminal = terminal as usize;
+            let t = &prep.input.terminals[terminal];
+            let PinOwner::Instance {
+                instance,
+                terminal: pin,
+            } = model.pins[t.pin as usize].owner
+            else {
+                continue;
+            };
+            let master = &model.masters[model.instance_masters[instance as usize] as usize];
+            let pin = &master.pins[pin as usize];
+            if pin.direction != Some(Direction::Input)
+                || pin.use_ != PinUse::Signal
+                || !master
+                    .class
+                    .as_deref()
+                    .is_some_and(|class| class.split_whitespace().next() == Some("CORE"))
+                || master
+                    .class
+                    .as_deref()
+                    .is_some_and(|class| class.split_whitespace().any(|c| c == "ANTENNACELL"))
+            {
+                continue;
+            }
+            let (label, _, _, _) = terminal_info(prep, design, model, terminal, None);
+            let Some(&(stage, severity)) = by_pin.get(label.as_str()) else {
+                continue;
+            };
+            let Some(shape) = t
+                .shapes
+                .iter()
+                .filter(|s| prep.positions[s.layer as usize] <= stage)
+                .min_by_key(|s| (prep.positions[s.layer as usize], s.rect.lx, s.rect.ly))
+            else {
+                continue;
+            };
+            let r = shape.rect;
+            eligible.insert(
+                label,
+                (stage, severity, [r.lx.midpoint(r.ux), r.ly.midpoint(r.uy)]),
+            );
+        }
+        if eligible.is_empty() {
+            continue;
+        }
+        // Emit one diode target per disjoint violated gate island so multi-island
+        // nets converge in one trial instead of sequential single-diode rounds.
+        let mut row_order: Vec<(usize, f64, usize)> = rows
             .iter()
-            .filter_map(|&terminal| {
-                let terminal = terminal as usize;
-                let t = &prep.input.terminals[terminal];
-                let PinOwner::Instance {
-                    instance,
-                    terminal: pin,
-                } = model.pins[t.pin as usize].owner
-                else {
-                    return None;
-                };
-                let master = &model.masters[model.instance_masters[instance as usize] as usize];
-                let pin = &master.pins[pin as usize];
-                if pin.direction != Some(Direction::Input)
-                    || pin.use_ != PinUse::Signal
-                    || !master
-                        .class
-                        .as_deref()
-                        .is_some_and(|class| class.split_whitespace().next() == Some("CORE"))
-                    || master
-                        .class
-                        .as_deref()
-                        .is_some_and(|class| class.split_whitespace().any(|c| c == "ANTENNACELL"))
-                {
-                    return None;
-                }
-                let (label, _, _, _) = terminal_info(prep, design, model, terminal, None);
-                let &(stage, severity) = by_pin.get(label.as_str())?;
-                let shape = t
-                    .shapes
-                    .iter()
-                    .filter(|s| prep.positions[s.layer as usize] <= stage)
-                    .min_by_key(|s| (prep.positions[s.layer as usize], s.rect.lx, s.rect.ly))?;
-                let r = shape.rect;
-                Some((
-                    stage,
-                    severity,
-                    label,
-                    [r.lx.midpoint(r.ux), r.ly.midpoint(r.uy)],
-                ))
+            .enumerate()
+            .filter_map(|(idx, row)| {
+                let &stage = rank.get(row.layer.as_str())?;
+                Some((stage, row.ratio / row.effective_limit, idx))
             })
-            .min_by(|a, b| {
+            .collect();
+        row_order.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then(a.2.cmp(&b.2))
+        });
+        let mut covered_gates = BTreeSet::<&str>::new();
+        for (_, row_sev, idx) in row_order {
+            let row = &rows[idx];
+            if row.gates.iter().any(|g| covered_gates.contains(g.as_str())) {
+                continue;
+            }
+            let mut candidates: Vec<_> = row
+                .gates
+                .iter()
+                .filter_map(|g| {
+                    eligible
+                        .get(g.as_str())
+                        .map(|&(stage, severity, anchor)| (stage, severity, g.as_str(), anchor))
+                })
+                .collect();
+            candidates.sort_by(|a, b| {
                 a.0.cmp(&b.0)
                     .then_with(|| b.1.total_cmp(&a.1))
-                    .then(a.2.cmp(&b.2))
+                    .then(a.2.cmp(b.2))
             });
-        if let Some((stage, severity, _, anchor)) = target {
-            targets.push(Target {
-                net,
-                anchor,
-                stage,
-                severity,
-            });
+            let take = if row_sev >= 1.8 { 2 } else { 1 };
+            if !candidates.is_empty() {
+                for &(stage, severity, _, anchor) in candidates.iter().take(take) {
+                    targets.push(Target {
+                        net,
+                        anchor,
+                        stage,
+                        severity,
+                    });
+                }
+                for g in &row.gates {
+                    covered_gates.insert(g.as_str());
+                }
+            }
         }
     }
     targets.sort_by(|a, b| {
@@ -311,16 +359,21 @@ fn targets<'a>(
 pub(super) struct DiodeTrial {
     pub metadata: Metadata,
     pub placed: Vec<Placed>,
+    pub input: RouteInput,
     pub count: usize,
     pub nets: Vec<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prior_routes(
+    old_design: &rustroad_core::Design,
     old: &PhysicalBundle,
+    trial_design: &rustroad_core::Design,
     trial: &PhysicalBundle,
     input: &RouteInput,
     routes: &core_routing::Routes,
     first_diode: usize,
+    escape_cache: Option<PriorEscapeCache>,
 ) -> PriorRoutes {
     let new_ids: BTreeMap<_, _> = trial
         .connectivity
@@ -357,6 +410,45 @@ fn prior_routes(
                 .push(core_routing::Via { net, ..v.clone() });
         }
     }
+    fn pin_key<'a>(
+        design: &'a rustroad_core::Design,
+        conn: &'a rustroad_core::connectivity::ConnectedDesign,
+        pin: u32,
+    ) -> Option<(bool, &'a str, u32)> {
+        match conn.pins.get(pin as usize)?.owner {
+            PinOwner::Instance { instance, terminal } => Some((
+                false,
+                design.cells.get(instance as usize)?.name.as_str(),
+                terminal,
+            )),
+            PinOwner::Port { port, bit } => {
+                Some((true, conn.ports.get(port as usize)?.name.as_str(), bit))
+            }
+        }
+    }
+    let mut old_access: std::collections::HashMap<(bool, &str, u32), &core_routing::Access> =
+        std::collections::HashMap::with_capacity(routes.access.len());
+    for acc in &routes.access {
+        if let Some(key) = pin_key(old_design, &old.connectivity, acc.pin) {
+            old_access.insert(key, acc);
+        }
+    }
+    for t in &input.terminals {
+        if let Some(key) = pin_key(trial_design, &trial.connectivity, t.pin)
+            && let Some(&acc) = old_access.get(&key)
+            && map.get(&acc.net) == Some(&t.net)
+        {
+            prior.access.insert(
+                t.pin,
+                core_routing::Access {
+                    pin: t.pin,
+                    net: t.net,
+                    layer: acc.layer,
+                    at: acc.at,
+                },
+            );
+        }
+    }
     prior.preserve_escape_pins = input
         .terminals
         .iter()
@@ -365,6 +457,7 @@ fn prior_routes(
             _ => None,
         })
         .collect();
+    prior.escape_cache = escape_cache;
     prior
 }
 
@@ -377,8 +470,10 @@ pub(super) fn try_insert(
     limits: &Limits,
     resources: &ResourceLimits,
     count_limit: usize,
+    headroom: &headroom::Headroom,
     denied: &mut BTreeSet<String>,
     total_work: &mut usize,
+    escape_cache: Option<&PriorEscapeCache>,
 ) -> Result<Option<DiodeTrial>> {
     let old = bundle(&session.metadata)?;
     let route = route_state(&session.metadata)?;
@@ -404,10 +499,22 @@ pub(super) fn try_insert(
     let mut operations = Vec::new();
     let mut positions = Vec::new();
     let mut nets = Vec::new();
+    let mut cur_sinks: BTreeMap<&str, usize> = BTreeMap::new();
+    for t in prep.input.terminals.iter().filter(|t| !t.driver) {
+        if let Some(net) = old.connectivity.nets.get(t.net as usize) {
+            *cur_sinks.entry(net.name.as_str()).or_default() += 1;
+        }
+    }
+    let mut added_per_net: BTreeMap<&str, usize> = BTreeMap::new();
     let prefix = "rr_antenna_diode_";
     let mut sequence = eco::next_sequence(&old.netlist, prefix);
     for target in targets {
         if denied.contains(target.net) {
+            continue;
+        }
+        let existing = cur_sinks.get(target.net).copied().unwrap_or(0);
+        let added = added_per_net.get(target.net).copied().unwrap_or(0);
+        if existing.saturating_add(added).saturating_add(1) > headroom.max_sinks_for(target.net) {
             continue;
         }
         let Some([x, y]) = place_at(
@@ -432,8 +539,11 @@ pub(super) fn try_insert(
             instance: name.clone(),
             net: target.net.into(),
         });
+        *added_per_net.entry(target.net).or_default() += 1;
         positions.push((name, x, y));
-        nets.push(target.net.to_owned());
+        if nets.last().map(String::as_str) != Some(target.net) {
+            nets.push(target.net.to_owned());
+        }
         if operations.len() == count_limit {
             break;
         }
@@ -538,7 +648,18 @@ pub(super) fn try_insert(
         &route.config,
         route.scope,
     )?;
-    let prior = track.map(|_| prior_routes(old, trial_bundle, &input, &route.routes, first_diode));
+    let prior = track.map(|_| {
+        prior_routes(
+            d,
+            old,
+            &trial.design,
+            trial_bundle,
+            &input,
+            &route.routes,
+            first_diode,
+            escape_cache.cloned(),
+        )
+    });
     input.held_bytes = core_routing::loaded_held_estimate(
         held_workspace,
         &input,
@@ -546,19 +667,20 @@ pub(super) fn try_insert(
     );
     // Reuse ordinary track-router ECO admission and hard routing checks. The
     // old layout stays available for a whole-trial rollback.
+    // Honor routing.json's budgets (only clamping if resources.max_work is larger,
+    // never choking a 25B routing config down to 200M).
     let mut budget = route.config.limits.clone();
-    budget.max_expansions = budget.max_expansions.min(resources.max_work);
-    budget.max_comparisons = budget.max_comparisons.min(resources.max_work);
-    account(
-        total_work,
-        budget.max_comparisons.saturating_add(budget.max_expansions),
-    )?;
+    let work_cap = resources.max_work.max(budget.max_comparisons);
+    budget.max_expansions = budget.max_expansions.min(work_cap);
+    budget.max_comparisons = budget.max_comparisons.min(work_cap);
+    account(total_work, budget.max_expansions)?;
     let rejected = |error: &rustroad_core::Error| match error {
-        rustroad_core::Error::PinAccess { .. } => true,
+        rustroad_core::Error::PinAccess { .. }
+        | rustroad_core::Error::Budget(_)
+        | rustroad_core::Error::Capacity(_) => true,
         rustroad_core::Error::Invalid(detail) => {
             detail.contains("NO_ROUTE") || detail.starts_with("ROUTING_RULE")
         }
-        rustroad_core::Error::Budget(_) | rustroad_core::Error::Capacity(_) => false,
     };
     let search = match &prior {
         Some(prior) => core_routing::route_cpu_ref_with_prior(&input, &budget, prior),
@@ -583,6 +705,7 @@ pub(super) fn try_insert(
     Ok(Some(DiodeTrial {
         metadata: trial,
         placed,
+        input,
         count: plan.operations.len(),
         nets,
     }))

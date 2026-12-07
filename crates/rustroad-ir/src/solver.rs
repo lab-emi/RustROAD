@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 const DIRICHLET: usize = usize::MAX;
-const DIRECT_THRESHOLD: usize = 50_000;
+const DIRECT_THRESHOLD: usize = 250_000;
 const NARROW_BANDWIDTH: usize = 512;
 const PCG_TOLERANCE: f64 = 1e-12;
 const METAL_PCG_TOLERANCE: f64 = 1e-10;
@@ -351,8 +351,15 @@ pub fn solve_with_device(
                 }
             }
         } else {
-            let (iterations, residual) = pcg(&network, &mut x, limits.max_pcg_iterations)?;
-            ("cpu-pcg", iterations, residual)
+            match pcg(&network, &mut x, limits.max_pcg_iterations) {
+                Ok((iterations, residual)) => ("cpu-pcg", iterations, residual),
+                Err(_) if requested == IrSolverKind::Auto && dim <= limits.max_direct_nodes => {
+                    x.fill(0.0);
+                    let direct = factor_and_solve(&network.g, &network.rhs, &mut x)?;
+                    (solver_name(direct.kind), 0, residual(&network, &x))
+                }
+                Err(err) => return Err(err),
+            }
         }
     } else {
         let direct = factor_and_solve(&network.g, &network.rhs, &mut x)?;
