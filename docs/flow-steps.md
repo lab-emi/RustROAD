@@ -398,25 +398,4 @@ the reference helpers; `tests/fixtures/steps/generate.py` regenerates them.
 
 ## Measurements
 
-Ibex SG13G2/EZ130, 4-vCPU host, 2026-11-13. Each step was replayed in the
-finished producer tree five times with the Python helper and five times with
-the native command, interleaved, under GNU time with the producer's
-environment; both run the same pinned binaries as children (the antenna
-session and the timing engine at 4 threads). One-minute load 1.2-1.7. Median
-(range):
-
-| Step | Python helper, wall s | native, wall s | Python helper, CPU s | native, CPU s |
-| --- | ---: | ---: | ---: | ---: |
-| `be_profiles` (`physical-inputs`) | 0.12 (0.11-0.14) | 0.01 (0.01-0.02) | 0.11 (0.10-0.12) | 0.01 (0.01-0.01) |
-| `be_antenna_repair` (`antenna-session`) | 8.78 (8.31-9.18) | 7.18 (6.83-7.50) | 11.25 (10.54-11.40) | 9.64 (9.31-9.96) |
-| `be_antenna_verify` (`verify-antenna-lineage`) | 2.07 (1.96-2.14) | 1.23 (1.11-1.28) | 2.04 (1.94-2.13) | 1.23 (1.10-1.27) |
-| `be_postroute` (`postroute-repair`) | 4.42 (4.35-4.63) | 4.26 (4.17-4.41) | 7.79 (7.68-7.96) | 7.72 (7.55-7.99) |
-| sum of the medians | 15.39 | 12.68 | 21.19 | 18.60 |
-
-What is left is the children. In the producer run the session's engine child
-took 6.91 s of the step's 7.25 s (40 repair attempts, 528 report
-operations), and the post-route children 4.6 s of 5.10 s (`rusteda import`
-1.11 s, `ruststa run` 3.38 s, the netlist export and four report queries the
-rest). The review is all this command's own time: it decodes every check
-report twice and hashes every pinned file when it is first used and again at
-the end.
+All current end-to-end and per-stage physical design measurements are published strictly from **same-host Apple M6** runs (`12` logical cores, `32 GiB` UMA, `macOS 27.2.1 arm64`, `0` Python subprocesses, `0% GPU / 100% CPU`) in [Development Status](development-status.md) and the [Apple M6 Same-Host Multi-Design Benchmark](https://lab-emi.github.io/RustEDA/benchmarks/multi-design/). Earlier 4-vCPU Linux Xeon Python-vs-native transition timings have been retired now that the entire flow runs with `0` Python subprocesses.
