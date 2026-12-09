@@ -323,7 +323,7 @@ pub fn floorplan_with_limits(
             .iter()
             .filter(|i| {
                 i.connections.iter().any(|c| {
-                    c.pin == clock.sink_pin
+                    clock.is_sink_pin(&c.pin)
                         && matches!(&c.signal, verilog::Expr::Ident(n) if *n == clock.port)
                 })
             })

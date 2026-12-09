@@ -219,6 +219,7 @@ fn clock_fixture(max_buffers: usize) -> Fixture {
         input_pin: "A".into(),
         output_pin: "Y".into(),
         sink_pin: "A".into(),
+        extra_sink_pins: Vec::new(),
         max_fanout: 2,
         max_buffers,
         max_work: 1000,
@@ -702,6 +703,7 @@ fn internal_clock_tree_preserves_its_original_driver() {
         input_pin: "A".into(),
         output_pin: "Y".into(),
         sink_pin: "A".into(),
+        extra_sink_pins: Vec::new(),
         max_fanout: 2,
         max_buffers: 32,
         max_work: 1000,
@@ -806,6 +808,7 @@ fn input_trees_preserve_bus_bits_and_clock_ownership_after_replacement() {
             input_pin: "A".into(),
             output_pin: "Y".into(),
             sink_pin: "A".into(),
+            extra_sink_pins: Vec::new(),
             max_fanout: 4,
             max_buffers: 32,
             max_work: 10_000,
@@ -1028,6 +1031,7 @@ PIN VDD DIRECTION INOUT ; USE POWER ; PORT LAYER M1 ; RECT 0 1.9 2 2.1 ; END END
             input_pin: "A".into(),
             output_pin: "Y".into(),
             sink_pin: "A".into(),
+            extra_sink_pins: Vec::new(),
             max_fanout: 2,
             max_buffers: 10,
             max_work: 1000,
@@ -1105,6 +1109,7 @@ fn clock_level_fanout_narrows_upper_levels_only() {
             input_pin: "A".into(),
             output_pin: "Y".into(),
             sink_pin: "A".into(),
+            extra_sink_pins: Vec::new(),
             max_fanout: 4,
             max_buffers: 16,
             max_work: 1000,
@@ -1154,6 +1159,7 @@ PIN VDD DIRECTION INOUT ; USE POWER ; PORT LAYER M1 ; RECT 0 1.9 1 2.1 ; END END
         input_pin: "A".into(),
         output_pin: "Y".into(),
         sink_pin: "A".into(),
+        extra_sink_pins: Vec::new(),
         max_fanout: 2,
         max_buffers: 10,
         max_work: 1000,
@@ -1950,6 +1956,7 @@ fn regroup_clock(clustering: ClockClustering, prefixes: &[&str]) -> ClockConfig 
         input_pin: "A".into(),
         output_pin: "Y".into(),
         sink_pin: "A".into(),
+        extra_sink_pins: Vec::new(),
         max_fanout: 4,
         max_buffers: 8,
         max_work: 10_000,
@@ -2552,4 +2559,158 @@ fn placement_blockages_keep_every_placed_cell_out_and_need_the_analytic_placer()
         );
     }
     assert!(placed >= 3);
+}
+
+#[test]
+fn clock_tree_accepts_extra_sink_pins_for_mixed_edge_flops() {
+    let mut c = config();
+    c.clock = Some(ClockConfig {
+        root_net: None,
+        port: "clk".into(),
+        cell: "BUF".into(),
+        input_pin: "A".into(),
+        output_pin: "Y".into(),
+        sink_pin: "CLK".into(),
+        extra_sink_pins: vec!["CLKN".into()],
+        max_fanout: 2,
+        max_buffers: 32,
+        max_work: 1000,
+        level_cells: Vec::new(),
+        level_fanout: Vec::new(),
+        root_at_driver: false,
+        clustering: Default::default(),
+        regroup_prefixes: Vec::new(),
+        seed_from_placement: false,
+    });
+    let f = Fixture::new(
+        "module chip(input clk, input d, output q0, output q1, output q2); DFFP r0(.CLK(clk),.D(d),.Q(q0)); DFFN r1(.CLKN(clk),.D(d),.Q(q1)); DFFN r2(.CLKN(clk),.D(d),.Q(q2)); endmodule",
+        &c,
+    );
+    let mut lef = library().replace("END LIBRARY\n", "");
+    for (name, cpin) in [("DFFP", "CLK"), ("DFFN", "CLKN")] {
+        lef.push_str(&format!(
+            "MACRO {name}\nCLASS CORE ; ORIGIN 0 0 ; SIZE 1 BY 2 ; SITE s ; SYMMETRY X Y ;\n\
+             PIN {cpin} DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.2 0.4 0.4 0.6 ; END END {cpin}\n\
+             PIN D DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.5 0.4 0.7 0.6 ; END END D\n\
+             PIN Q DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.5 1.3 0.7 1.5 ; END END Q\n\
+             PIN VSS DIRECTION INOUT ; USE GROUND ; PORT LAYER M1 ; RECT 0 -0.1 1 0.1 ; END END VSS\n\
+             PIN VDD DIRECTION INOUT ; USE POWER ; PORT LAYER M1 ; RECT 0 1.9 1 2.1 ; END END VDD\n\
+             END {name}\n"
+        ));
+    }
+    lef.push_str("END LIBRARY\n");
+    fs::write(&f.sources.cell_lef, lef).unwrap();
+    f.import().unwrap();
+    place(&f.workspace, "rev1", &limits()).unwrap();
+    rustroad_workspace::clock::synthesize(&f.workspace, "rev2", &limits()).unwrap();
+    let snapshot = read(&f.workspace, &limits()).unwrap();
+    let bundle = snapshot.metadata().physical.as_ref().unwrap();
+    let report = bundle.clock_tree.as_ref().unwrap();
+    assert_eq!(report.sinks.len(), 3);
+    assert!(
+        report
+            .sinks
+            .iter()
+            .any(|s| s.instance == "r0" && s.pin == "CLK")
+    );
+    assert!(
+        report
+            .sinks
+            .iter()
+            .any(|s| s.instance == "r1" && s.pin == "CLKN")
+    );
+    assert!(
+        report
+            .sinks
+            .iter()
+            .any(|s| s.instance == "r2" && s.pin == "CLKN")
+    );
+    assert_eq!(report.root_net, None);
+}
+
+#[test]
+fn clock_tree_steps_behind_single_clock_root_inverter() {
+    let mut c = config();
+    c.clock = Some(ClockConfig {
+        root_net: None,
+        port: "clk".into(),
+        cell: "BUF".into(),
+        input_pin: "A".into(),
+        output_pin: "Y".into(),
+        sink_pin: "CLK".into(),
+        extra_sink_pins: Vec::new(),
+        max_fanout: 2,
+        max_buffers: 32,
+        max_work: 1000,
+        level_cells: Vec::new(),
+        level_fanout: Vec::new(),
+        root_at_driver: false,
+        clustering: Default::default(),
+        regroup_prefixes: Vec::new(),
+        seed_from_placement: false,
+    });
+    let f = Fixture::new(
+        "module chip(input clk, input d, output q0, output q1, output q2); wire n0; INV g0(.A(clk),.Y(n0)); DFFP r0(.CLK(n0),.D(d),.Q(q0)); DFFP r1(.CLK(n0),.D(d),.Q(q1)); DFFP r2(.CLK(n0),.D(d),.Q(q2)); endmodule",
+        &c,
+    );
+    let mut lef = library().replace("END LIBRARY\n", "");
+    lef.push_str(
+        "MACRO INV\nCLASS CORE ; ORIGIN 0 0 ; SIZE 1 BY 2 ; SITE s ; SYMMETRY X Y ;\n\
+         PIN A DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.3 0.4 0.5 0.6 ; END END A\n\
+         PIN Y DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.5 1.3 0.7 1.5 ; END END Y\n\
+         PIN VSS DIRECTION INOUT ; USE GROUND ; PORT LAYER M1 ; RECT 0 -0.1 1 0.1 ; END END VSS\n\
+         PIN VDD DIRECTION INOUT ; USE POWER ; PORT LAYER M1 ; RECT 0 1.9 1 2.1 ; END END VDD\n\
+         END INV\n\
+         MACRO DFFP\nCLASS CORE ; ORIGIN 0 0 ; SIZE 1 BY 2 ; SITE s ; SYMMETRY X Y ;\n\
+         PIN CLK DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.2 0.4 0.4 0.6 ; END END CLK\n\
+         PIN D DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.5 0.4 0.7 0.6 ; END END D\n\
+         PIN Q DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.5 1.3 0.7 1.5 ; END END Q\n\
+         PIN VSS DIRECTION INOUT ; USE GROUND ; PORT LAYER M1 ; RECT 0 -0.1 1 0.1 ; END END VSS\n\
+         PIN VDD DIRECTION INOUT ; USE POWER ; PORT LAYER M1 ; RECT 0 1.9 1 2.1 ; END END VDD\n\
+         END DFFP\n\
+         END LIBRARY\n",
+    );
+    fs::write(&f.sources.cell_lef, lef).unwrap();
+    f.import().unwrap();
+    place(&f.workspace, "rev1", &limits()).unwrap();
+    rustroad_workspace::clock::synthesize(&f.workspace, "rev2", &limits()).unwrap();
+    let snapshot = read(&f.workspace, &limits()).unwrap();
+    let bundle = snapshot.metadata().physical.as_ref().unwrap();
+    let report = bundle.clock_tree.as_ref().unwrap();
+    assert_eq!(report.root_net.as_deref(), Some("n0"));
+    assert_eq!(report.sinks.len(), 3);
+    // Inverter remains wired clk -> n0, and clock buffers tap n0 (never bypassing clk).
+    let inv = bundle
+        .netlist
+        .instances
+        .iter()
+        .find(|i| i.name == "g0")
+        .unwrap();
+    assert_eq!(
+        inv.connections[0].signal,
+        verilog::Expr::Ident("clk".into())
+    );
+    assert_eq!(inv.connections[1].signal, verilog::Expr::Ident("n0".into()));
+    assert!(
+        bundle
+            .netlist
+            .instances
+            .iter()
+            .filter(|i| i.name.starts_with("rr_clkbuf_"))
+            .any(|i| i
+                .connections
+                .iter()
+                .any(|p| p.pin == "A" && p.signal == verilog::Expr::Ident("n0".into())))
+    );
+    assert!(
+        !bundle
+            .netlist
+            .instances
+            .iter()
+            .filter(|i| i.name.starts_with("rr_clkbuf_"))
+            .any(|i| i
+                .connections
+                .iter()
+                .any(|p| p.pin == "A" && p.signal == verilog::Expr::Ident("clk".into())))
+    );
 }

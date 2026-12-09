@@ -118,6 +118,7 @@ fn config() -> PhysicalConfig {
             input_pin: "A".into(),
             output_pin: "Y".into(),
             sink_pin: "A".into(),
+            extra_sink_pins: Vec::new(),
             max_fanout: 2,
             max_buffers: 10,
             max_work: 1000,

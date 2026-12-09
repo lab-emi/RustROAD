@@ -21,6 +21,10 @@ pub struct ClockConfig {
     pub input_pin: String,
     pub output_pin: String,
     pub sink_pin: String,
+    /// Optional additional sequential clock sink pin names (for example
+    /// negative-edge `CLKN` or `CLK_N` alongside `CLK`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_sink_pins: Vec<String>,
     pub max_fanout: usize,
     pub max_buffers: usize,
     pub max_work: usize,
@@ -344,6 +348,10 @@ fn regroup_trees(
 }
 
 impl ClockConfig {
+    /// True when `pin` matches the primary `sink_pin` or any configured `extra_sink_pins`.
+    pub fn is_sink_pin(&self, pin: &str) -> bool {
+        pin == self.sink_pin || self.extra_sink_pins.iter().any(|extra| extra == pin)
+    }
     /// Master for a tree level counted from the sinks (0 = drives the sinks).
     pub fn cell_for_level(&self, level_from_sinks: usize) -> &str {
         match self.level_cells.len() {
@@ -375,6 +383,14 @@ impl ClockConfig {
             .is_some_and(|n| !rustroad_core::valid_object_name(n))
         {
             return Err(Error::Invalid("invalid internal clock root name".into()));
+        }
+        if self.extra_sink_pins.len() > 16
+            || self
+                .extra_sink_pins
+                .iter()
+                .any(|n| !rustroad_core::valid_object_name(n))
+        {
+            return Err(Error::Invalid("invalid clock extra_sink_pins".into()));
         }
         if self.level_cells.len() > 32
             || self
@@ -456,6 +472,10 @@ pub struct ClockReport {
     /// Validated leaf replacements recorded by the physical timing resizer.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub leaf_masters: BTreeMap<String, String>,
+    /// Resolved internal clock net when CTS stepped past a single-input clock
+    /// root inverter/buffer (e.g. synthesized `negedge clk` on a posedge-only PDK).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_net: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -497,14 +517,20 @@ pub(crate) fn root_net(bundle: &PhysicalBundle, cfg: &ClockConfig) -> Result<u32
             return Err(fail("clock source aliases another top-level port"));
         }
     }
-    let Some(name) = &cfg.root_net else {
+    let internal_name = cfg.root_net.as_deref().or_else(|| {
+        bundle
+            .clock_tree
+            .as_ref()
+            .and_then(|t| t.root_net.as_deref())
+    });
+    let Some(name) = internal_name else {
         return Ok(root);
     };
     let internal = bundle
         .connectivity
         .nets
         .iter()
-        .position(|n| n.aliases.contains(name))
+        .position(|n| n.aliases.iter().any(|a| a == name))
         .map(|n| n as u32)
         .ok_or_else(|| fail("configured internal clock net absent"))?;
     if internal == root {
@@ -529,6 +555,119 @@ pub(crate) fn root_net(bundle: &PhysicalBundle, cfg: &ClockConfig) -> Result<u32
         return Err(fail("internal clock root must have exactly one driver"));
     }
     Ok(internal)
+}
+/// If `port_root` drives exclusively one single-input/single-output non-sink
+/// cell (for example, an inverter synthesized for `negedge clk`) whose output
+/// net is a single-driver internal scalar wire feeding clock sinks, return that
+/// internal net and its wire name.
+fn single_driver_clock_gate_root(
+    bundle: &PhysicalBundle,
+    cfg: &ClockConfig,
+    port_root: u32,
+) -> Option<(u32, String)> {
+    let mut only_receiver: Option<(usize, usize)> = None;
+    for pin in &bundle.connectivity.pins {
+        if pin.net != Some(port_root) {
+            continue;
+        }
+        let PinOwner::Instance { instance, terminal } = pin.owner else {
+            continue;
+        };
+        let m = &bundle.connectivity.masters
+            [bundle.connectivity.instance_masters[instance as usize] as usize];
+        if is_passive_antenna(m) {
+            continue;
+        }
+        let p = &m.pins[terminal as usize];
+        if p.use_.is_supply() || p.direction == Some(Direction::Output) {
+            continue;
+        }
+        if cfg.is_sink_pin(&p.name) || p.direction != Some(Direction::Input) {
+            return None;
+        }
+        if only_receiver
+            .replace((instance as usize, terminal as usize))
+            .is_some()
+        {
+            return None;
+        }
+    }
+    let (gate_inst, in_term) = only_receiver?;
+    let gate_master =
+        &bundle.connectivity.masters[bundle.connectivity.instance_masters[gate_inst] as usize];
+    let mut input_count = 0usize;
+    let mut output_term: Option<usize> = None;
+    for (idx, p) in gate_master.pins.iter().enumerate() {
+        if p.use_.is_supply() {
+            continue;
+        }
+        match p.direction {
+            Some(Direction::Input) => input_count += 1,
+            Some(Direction::Output) => {
+                if output_term.replace(idx).is_some() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if input_count != 1 {
+        return None;
+    }
+    let out_term = output_term?;
+    let _ = in_term;
+    let out_net = bundle.connectivity.pins.iter().find_map(|pin| {
+        matches!(
+            pin.owner,
+            PinOwner::Instance { instance, terminal }
+                if instance as usize == gate_inst && terminal as usize == out_term
+        )
+        .then_some(pin.net)
+        .flatten()
+    })?;
+    if out_net == port_root {
+        return None;
+    }
+    let mut drivers = 0usize;
+    let mut sink_count = 0usize;
+    for pin in &bundle.connectivity.pins {
+        if pin.net != Some(out_net) {
+            continue;
+        }
+        let PinOwner::Instance { instance, terminal } = pin.owner else {
+            return None;
+        };
+        let m = &bundle.connectivity.masters
+            [bundle.connectivity.instance_masters[instance as usize] as usize];
+        if is_passive_antenna(m) {
+            continue;
+        }
+        let p = &m.pins[terminal as usize];
+        if p.use_.is_supply() {
+            continue;
+        }
+        if p.direction == Some(Direction::Output) {
+            drivers += 1;
+        } else if p.direction == Some(Direction::Input) && cfg.is_sink_pin(&p.name) {
+            sink_count += 1;
+        }
+    }
+    if drivers != 1 || sink_count == 0 {
+        return None;
+    }
+    let wire_names: HashSet<&str> = bundle
+        .netlist
+        .wires
+        .iter()
+        .filter(|w| w.range.is_none())
+        .map(|w| w.name.as_str())
+        .collect();
+    let net_name = bundle.connectivity.nets[out_net as usize]
+        .aliases
+        .iter()
+        .find(|a| wire_names.contains(a.as_str()) && rustroad_core::valid_object_name(a))?
+        .clone();
+    Some((out_net, net_name))
 }
 fn master<'a>(
     bundle: &'a PhysicalBundle,
@@ -654,6 +793,13 @@ pub(crate) fn validate_tree(bundle: &PhysicalBundle) -> Result<()> {
         }
         master(bundle, cfg, cell)?;
     }
+    if report
+        .root_net
+        .as_ref()
+        .is_some_and(|n| !rustroad_core::valid_object_name(n))
+    {
+        return Err(fail("invalid clock report root_net"));
+    }
     let model = &bundle.connectivity;
     let root = root_net(bundle, cfg)?;
     // Only clock-tree nets need receiver lists. Collecting every data-net
@@ -749,7 +895,7 @@ pub(crate) fn validate_tree(bundle: &PhysicalBundle) -> Result<()> {
                     depth + 1,
                 ));
             } else {
-                if pin.name != cfg.sink_pin
+                if !cfg.is_sink_pin(&pin.name)
                     || !leaves.contains(&(instance, pin.name.as_str()))
                     || depth != report.levels
                 {
@@ -837,7 +983,27 @@ pub fn synthesize_with_sdc(
     for name in cfg.masters() {
         sizes.insert(name.clone(), master(bundle, &cfg, &name)?.size);
     }
-    let root = root_net(bundle, &cfg)?;
+    let port_root = root_net(bundle, &cfg)?;
+    // When no explicit internal `root_net` is configured and the top clock port
+    // drives solely one single-input/single-output cell (for example, a clock
+    // inverter synthesized for `negedge clk` on a posedge-only library), step
+    // behind that cell so the clock tree balances its output net while
+    // preserving the clock inversion.
+    let (root, root_signal, discovered_root_net) = if cfg.root_net.is_none() {
+        if let Some((internal_net, internal_name)) =
+            single_driver_clock_gate_root(bundle, &cfg, port_root)
+        {
+            (internal_net, internal_name.clone(), Some(internal_name))
+        } else {
+            (port_root, cfg.port.clone(), None)
+        }
+    } else {
+        (
+            port_root,
+            cfg.root_net.as_ref().unwrap_or(&cfg.port).clone(),
+            None,
+        )
+    };
     // The instance driving an internal root net, where `root_at_driver`
     // seeds a rebuilt root buffer (root_net admits exactly one driver).
     let root_driver = if cfg.root_at_driver {
@@ -878,13 +1044,14 @@ pub fn synthesize_with_sdc(
             if p.direction == Some(Direction::Output) {
                 continue;
             }
-            if p.name != cfg.sink_pin || p.direction != Some(Direction::Input) {
+            if !cfg.is_sink_pin(&p.name) || p.direction != Some(Direction::Input) {
                 return Err(fail("clock root drives an unsupported non-clock pin"));
             }
             sinks.push((
                 positions[instance as usize].y,
                 positions[instance as usize].x,
                 instance as usize,
+                p.name.clone(),
             ));
             if sinks.len() > cfg.max_work || sinks.len() > cfg.max_buffers.saturating_mul(fanout) {
                 return Err(budget("clock sink count"));
@@ -936,10 +1103,10 @@ pub fn synthesize_with_sdc(
         .iter()
         .map(|s| ClockSink {
             instance: bundle.netlist.instances[s.2].name.clone(),
-            pin: cfg.sink_pin.clone(),
+            pin: s.3.clone(),
         })
         .collect();
-    let mut current: Vec<_> = sinks.into_iter().map(|s| s.2).collect();
+    let mut current: Vec<(usize, String)> = sinks.into_iter().map(|s| (s.2, s.3)).collect();
     // clear_fillers retains the logical instance order. Remap the sorted sink
     // indices even when a valid loaded revision interleaves generated cells.
     let removed: Vec<usize> = {
@@ -957,7 +1124,7 @@ pub fn synthesize_with_sdc(
             .filter_map(|(i, instance)| generated.contains(instance.name.as_str()).then_some(i))
             .collect()
     };
-    for index in &mut current {
+    for (index, _) in &mut current {
         *index -= removed.partition_point(|removed| removed < index);
     }
     drop(removed);
@@ -1018,16 +1185,16 @@ pub fn synthesize_with_sdc(
                     break (n, w);
                 }
             };
-            let pin = if levels == 1 {
-                &cfg.sink_pin
-            } else {
-                &cfg.input_pin
-            };
-            for instance in group {
+            for (instance, sink_pin) in group {
+                let pin = if levels == 1 {
+                    sink_pin.as_str()
+                } else {
+                    cfg.input_pin.as_str()
+                };
                 bundle.netlist.instances[*instance]
                     .connections
                     .iter_mut()
-                    .find(|c| &c.pin == pin)
+                    .find(|c| c.pin == pin)
                     .ok_or_else(|| fail("clock sink connection absent"))?
                     .signal = verilog::Expr::Ident(net.clone());
             }
@@ -1038,9 +1205,7 @@ pub fn synthesize_with_sdc(
                 connections: vec![
                     verilog::Connection {
                         pin: cfg.input_pin.clone(),
-                        signal: verilog::Expr::Ident(
-                            cfg.root_net.as_ref().unwrap_or(&cfg.port).clone(),
-                        ),
+                        signal: verilog::Expr::Ident(root_signal.clone()),
                     },
                     verilog::Connection {
                         pin: cfg.output_pin.clone(),
@@ -1060,7 +1225,7 @@ pub fn synthesize_with_sdc(
                 height: size[1],
             });
             buffers.push(name);
-            next.push(i);
+            next.push((i, cfg.input_pin.clone()));
         }
         current = next;
         if current.len() == 1 {
@@ -1079,6 +1244,7 @@ pub fn synthesize_with_sdc(
         seed_regrouped: kept.len(),
         root_at_driver: false,
         leaf_masters: BTreeMap::new(),
+        root_net: discovered_root_net,
     });
     let mut root_seeded = false;
     if cfg.clustering == ClockClustering::Hilbert
