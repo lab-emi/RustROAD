@@ -3318,6 +3318,7 @@ mod def_path_tests {
             nets: vec![Net {
                 name: "clk_buf_n3".into(),
                 aliases: Vec::new(),
+                class: None,
                 use_: PinUse::Signal,
             }],
             pins: vec![

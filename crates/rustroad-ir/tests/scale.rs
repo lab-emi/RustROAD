@@ -11,7 +11,12 @@ mod common;
 #[test]
 #[cfg_attr(debug_assertions, ignore = "time budget is measured in release builds")]
 fn hundred_thousand_node_multilayer_pdn_is_fast_and_bit_exact() {
-    let limits = IrLimits::default();
+    // Exercise Auto's iterative branch independently of the direct-solver
+    // crossover (now above this 100k-node PCG regression).
+    let limits = IrLimits {
+        max_direct_nodes: 50_000,
+        ..IrLimits::default()
+    };
     let start = Instant::now();
     let mesh = extract_mesh(
         &common::grid(250, 200, true, 2_000),

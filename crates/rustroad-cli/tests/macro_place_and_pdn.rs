@@ -519,3 +519,71 @@ fn macro_place_cli_is_bit_exact_across_threads_and_closes_downstream_pnr() {
             .any(|v| v["code"] == "CROSS_DOMAIN_POWER_SHORT")
     );
 }
+
+#[test]
+fn pin_plan_locks_on_global_tracks_and_reduces_wirelength() {
+    let f = CliFixture::new("pins");
+    let doc = json!({"schema":"rusteda.macro-abstract.v1","master":"ADC","dbu_per_um":1000,
+        "pdk":"fixture","timing":{},"interface":{"size_dbu":[8000,8000],"pins":[
+         {"name":"A","layer":"M3","use":"ANALOG","edge":"W","locked":false,"rects_dbu":[[0,500,200,700]]},
+         {"name":"B","layer":"M3","use":"SIGNAL","edge":"W","locked":false,"rects_dbu":[[0,900,200,1100]]},
+         {"name":"VDD","layer":"M4","use":"POWER","edge":"N","locked":true,"rects_dbu":[[400,7200,1200,8000]]}
+        ]},"evidence":{},"revs":{}});
+    fs::write(f.p("abstract.json"), doc.to_string()).unwrap();
+    fs::write(
+        f.p("placed.def"),
+        "UNITS DISTANCE MICRONS 1000 ;
+COMPONENTS 2 ; - m ADC + FIXED ( 5100 5100 ) FS ;
+- c BUF + PLACED ( 19000 5300 ) N ; END COMPONENTS
+PINS 1 ; - vin + NET vin + FIXED ( 22000 6200 ) N ; END PINS
+NETS 2 ; - vin ( PIN vin ) ( m A ) ; - sense ( m B ) ( c A ) ; END NETS
+END DESIGN",
+    )
+    .unwrap();
+    let run = || {
+        f.run_ok(&[
+            "pin-plan",
+            "--macro",
+            "ADC",
+            "--def",
+            f.p("placed.def").to_str().unwrap(),
+            "--lef",
+            f.p("tech.lef").to_str().unwrap(),
+            "--lef",
+            f.p("cells.lef").to_str().unwrap(),
+            "--abstract",
+            f.p("abstract.json").to_str().unwrap(),
+            "--out-abstract",
+            f.p("out.json").to_str().unwrap(),
+            "--out-report",
+            f.p("report.json").to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+    };
+    let report = run();
+    let first = fs::read(f.p("out.json")).unwrap();
+    assert_eq!(report, run());
+    assert_eq!(first, fs::read(f.p("out.json")).unwrap());
+    assert_eq!(report["schema"], "rustroad.pin-plan.v1");
+    assert!(
+        report["hpwl_after_dbu"].as_i64().unwrap() < report["hpwl_before_dbu"].as_i64().unwrap()
+    );
+    let out: Value = serde_json::from_slice(&first).unwrap();
+    let pins = &out["interface"]["pins"];
+    assert_eq!(pins[2], doc["interface"]["pins"][2]);
+    assert_eq!(
+        out["evidence"]["contract"]["interface_rev"],
+        out["revs"]["interface_rev"]
+    );
+    let mut tracks = Vec::new();
+    for i in [0, 1] {
+        assert_eq!(pins[i]["edge"], "E");
+        assert_eq!(pins[i]["locked"], true);
+        let r = &pins[i]["rects_dbu"][0];
+        let global = 5100 + 8000 - (r[1].as_i64().unwrap() + r[3].as_i64().unwrap()) / 2;
+        assert_eq!(global % 400, 200);
+        tracks.push(global);
+    }
+    assert!(tracks[0].abs_diff(tracks[1]) >= 400);
+}

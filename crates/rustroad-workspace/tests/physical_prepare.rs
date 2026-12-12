@@ -2714,3 +2714,54 @@ fn clock_tree_steps_behind_single_clock_root_inverter() {
                 .any(|p| p.pin == "A" && p.signal == verilog::Expr::Ident("clk".into())))
     );
 }
+
+#[test]
+fn analog_and_explicit_classes_exclude_input_trees() {
+    use rustroad_core::connectivity::NetClass;
+    for explicit in [false, true] {
+        let mut cfg = config();
+        cfg.input_buffer = Some(input_policy());
+        let f = Fixture::new(&input_logic(17), &cfg);
+        widen_input_fixture(&f);
+        if explicit {
+            let mut floor: serde_json::Value =
+                serde_json::from_slice(&fs::read(&f.sources.floorplan).unwrap()).unwrap();
+            floor["net_classes"] = serde_json::json!({"a":"analog_signal"});
+            fs::write(&f.sources.floorplan, serde_json::to_vec(&floor).unwrap()).unwrap();
+        } else {
+            fs::write(
+                &f.sources.cell_lef,
+                library().replacen("USE SIGNAL", "USE ANALOG", 1),
+            )
+            .unwrap();
+        }
+        let summary = f.import().unwrap();
+        assert_eq!(summary.inserted_input_buffers, Some(0));
+        let snapshot = read(&f.workspace, &limits()).unwrap();
+        let c = &snapshot.metadata().physical.as_ref().unwrap().connectivity;
+        let index = c.nets.iter().position(|n| n.name == "a").unwrap();
+        assert_eq!(c.net_classes()[index], NetClass::AnalogSignal);
+        if !explicit {
+            assert_eq!(c.nets[index].use_, PinUse::Analog);
+        }
+    }
+}
+
+#[test]
+fn only_resolved_and_analog_nets_accept_multiple_drivers_and_inout() {
+    let logic = "module chip(inout a, output y); BUF b(.A(a),.Y(y)); BUF c(.A(a),.Y(y)); endmodule";
+    let f = Fixture::new(logic, &config());
+    assert!(f.import().is_err());
+    let mut floor: serde_json::Value =
+        serde_json::from_slice(&fs::read(&f.sources.floorplan).unwrap()).unwrap();
+    floor["net_classes"] = serde_json::json!({"a":"resolved_bidirectional","y":"analog_signal"});
+    fs::write(&f.sources.floorplan, serde_json::to_vec(&floor).unwrap()).unwrap();
+    f.import().unwrap();
+    let f = Fixture::new(logic, &config());
+    fs::write(
+        &f.sources.cell_lef,
+        library().replacen("USE SIGNAL", "USE ANALOG", 2),
+    )
+    .unwrap();
+    f.import().unwrap();
+}

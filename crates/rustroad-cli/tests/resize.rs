@@ -224,11 +224,22 @@ fn import_and_place(
     verilog: String,
     config: Option<&Path>,
 ) -> PathBuf {
+    import_with_classes(scratch, pdk, suffix, verilog, config, json!({}))
+}
+
+fn import_with_classes(
+    scratch: &Scratch,
+    pdk: &Pdk,
+    suffix: &str,
+    verilog: String,
+    config: Option<&Path>,
+    classes: Value,
+) -> PathBuf {
     let workspace = scratch.0.join(format!("ws-{suffix}"));
     let netlist = scratch.file("chip.v", verilog);
     let [step, height] = pdk.step;
     let floor = scratch.file("floorplan.json", json!({
-        "name":"chip", "units_per_micron":1000,
+        "name":"chip", "units_per_micron":1000, "net_classes":classes,
         "die_area": {"lx":-10000,"ly":-10000,"ux":204*step+10000,"uy":10*height+10000},
         "core_area": {"lx":2*step,"ly":height,"ux":202*step,"uy":9*height},
         "site":{"name":pdk.site,"width":step,"height":height},
@@ -751,4 +762,37 @@ endmodule
         );
     }
     verify_placement(&execute(cli(&workspace).arg("export-def")), &workspace);
+}
+
+#[test]
+fn resize_preserves_an_analog_inout_with_digital_endpoints() {
+    let Some(pdk) = pdk(Process::Sky) else {
+        eprintln!("SKY130A unavailable, skipping analog pad resizer test");
+        return;
+    };
+    let scratch = Scratch::new("analog");
+    let workspace = import_with_classes(
+        &scratch,
+        &pdk,
+        "pad",
+        format!(
+            "module chip(input a, inout pad, output y);
+        {buf} u0(.A(a),.X(pad)); {buf} u1(.A(pad),.X(y)); endmodule",
+            buf = pdk.buf
+        ),
+        None,
+        json!({"pad":"analog_signal"}),
+    );
+    let before = execute(cli(&workspace).arg("export-verilog"));
+    let sdc = scratch.file("pad.sdc",
+        "create_clock -name core -period 3\nset_input_delay -clock core 0.02 [get_ports a]\nset_output_delay -clock core -min -0.5 [get_ports y]\nset_max_fanout 1 [current_design]\n");
+    let report: Value =
+        serde_json::from_str(&execute(&mut resize_cmd(&workspace, &pdk, &sdc, "rev2"))).unwrap();
+    assert_eq!(report["before"], report["after"]);
+    assert_eq!(execute(cli(&workspace).arg("export-verilog")), before);
+    assert!(
+        execute(cli(&workspace).arg("export-def"))
+            .lines()
+            .any(|line| line.starts_with("- pad (") && line.contains("USE ANALOG"))
+    );
 }

@@ -103,6 +103,9 @@ pub struct Floorplan {
     /// Per-master Verilog ranges, bound to the original macro interface by the caller.
     #[serde(default)]
     pub pin_buses: BTreeMap<String, BTreeMap<String, [i64; 2]>>,
+    /// Optional overrides keyed by a scalar net name or alias.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub net_classes: BTreeMap<String, rustroad_core::connectivity::NetClass>,
     /// Automatic cut-row segments around fixed macro halos (`macro-place`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cut_rows: Vec<Row>,
@@ -428,6 +431,10 @@ pub(crate) fn validate_bundle(
     {
         return Err(invalid("physical state without configuration"));
     }
+    // Explicit classes come from the floorplan, outside the Verilog AST.
+    for (net, stored) in nets.iter_mut().zip(&bundle.connectivity.nets) {
+        net.class = stored.class;
+    }
     if ports != bundle.connectivity.ports
         || nets != bundle.connectivity.nets
         || pins != bundle.connectivity.pins
@@ -695,6 +702,7 @@ pub fn import_pdk_bounded(
             connection_limits,
         )?;
     }
+    apply_classes(&mut nets, floor.net_classes)?;
     let connectivity = ConnectedDesign {
         layers: technology.layers.iter().map(|l| l.name.clone()).collect(),
         masters,
@@ -878,6 +886,28 @@ fn select_technology(
         masters,
     ))
 }
+pub(super) fn apply_classes(
+    nets: &mut [Net],
+    mut classes: BTreeMap<String, rustroad_core::connectivity::NetClass>,
+) -> Result<()> {
+    if classes.is_empty() {
+        return Ok(());
+    }
+    for net in nets {
+        for alias in &net.aliases {
+            if let Some(class) = classes.remove(alias)
+                && net.class.replace(class).is_some_and(|old| old != class)
+            {
+                return Err(invalid(format!("conflicting classes on {}", net.name)));
+            }
+        }
+    }
+    if let Some(name) = classes.keys().next() {
+        return Err(invalid(format!("unknown classified net {name}")));
+    }
+    Ok(())
+}
+
 pub(super) fn materialize_master(
     m: &lef::LefMacro,
     buses: BTreeMap<String, [i64; 2]>,
@@ -890,6 +920,7 @@ pub(super) fn materialize_master(
             let use_ = match p.use_.as_deref().unwrap_or("SIGNAL") {
                 "SIGNAL" => PinUse::Signal,
                 "CLOCK" => PinUse::Clock,
+                "ANALOG" => PinUse::Analog,
                 "POWER" => PinUse::Power,
                 "GROUND" => PinUse::Ground,
                 other => return Err(invalid(format!("unsupported LEF pin USE {other}"))),
@@ -1153,6 +1184,7 @@ pub(super) fn link(
             nets.push(Net {
                 name: signals.names[signals.canonical[root]].clone(),
                 aliases: Vec::new(),
+                class: None,
                 use_: PinUse::Signal,
             });
             n
@@ -1303,6 +1335,11 @@ pub(super) fn link(
                     }
                 }
             };
+            if spec.use_ == PinUse::Analog
+                && let Some(n) = net
+            {
+                nets[n as usize].use_ = PinUse::Analog;
+            }
             pins.push(Connection {
                 owner: PinOwner::Instance {
                     instance: ii as u32,

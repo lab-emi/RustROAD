@@ -29,6 +29,7 @@ pub mod metal_fill;
 pub mod netlist_export;
 pub mod pdk;
 pub mod physical;
+pub mod pin_plan;
 pub mod placement_diagnostics;
 pub mod placement_seed;
 mod port_ties;

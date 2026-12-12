@@ -497,6 +497,7 @@ pub fn floorplan_with_limits(
     let design_floor = crate::pdk::FloorplanSpec {
         macro_placements: Default::default(),
         pin_buses: Default::default(),
+        net_classes: Default::default(),
         cut_rows: Vec::new(),
         macro_ring_halos: Vec::new(),
         name: netlist.module.clone(),

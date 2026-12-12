@@ -606,7 +606,7 @@ fn collect_pins<'a>(
                 AbstractPin {
                     net,
                     direction: p.direction,
-                    use_: p.use_,
+                    use_: model.nets[net as usize].effective_use(),
                     shapes,
                 },
             )

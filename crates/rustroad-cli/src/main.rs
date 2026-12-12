@@ -721,6 +721,21 @@ enum Command {
         #[arg(long)]
         max_planner_work: Option<usize>,
     },
+    /// Lock track-aligned macro boundary pins against a placed DEF (files only).
+    PinPlan {
+        #[arg(long)]
+        def: PathBuf,
+        #[arg(long = "lef", required = true)]
+        lefs: Vec<PathBuf>,
+        #[arg(long = "macro")]
+        master: String,
+        #[arg(long = "abstract")]
+        manifest: PathBuf,
+        #[arg(long)]
+        out_abstract: PathBuf,
+        #[arg(long)]
+        out_report: Option<PathBuf>,
+    },
     /// Hierarchical dataflow-aware auto macro placement (files only).
     MacroPlace {
         #[arg(long)]
@@ -972,6 +987,36 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 },
                 &budget.limits(&parser_limits),
             )?);
+        }
+        Command::PinPlan {
+            def,
+            lefs,
+            master,
+            manifest,
+            out_abstract,
+            out_report,
+        } => {
+            use rustroad_workspace::pin_plan::{PinPlanRequest, pin_plan};
+            let report = pin_plan(&PinPlanRequest {
+                def: def.clone(),
+                lefs: lefs.clone(),
+                master: master.clone(),
+                manifest: manifest.clone(),
+                out_abstract: out_abstract.clone(),
+                out_report: out_report.clone(),
+            })?;
+            if ctx.is_json(false) {
+                return emit(&report);
+            }
+            println!(
+                "{}: {} pins locked, HPWL {} -> {} DBU, {}",
+                report.master,
+                report.pins,
+                report.hpwl_before_dbu,
+                report.hpwl_after_dbu,
+                report.interface_rev
+            );
+            return Ok(());
         }
         Command::MacroPlace {
             tech_lef,
@@ -1739,6 +1784,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         | Command::ApplyEco { .. }
         | Command::AntennaEco { .. }
         | Command::Floorplan { .. }
+        | Command::PinPlan { .. }
         | Command::MacroPlace { .. }
         | Command::Schema(_)
         | Command::Pdn(_)

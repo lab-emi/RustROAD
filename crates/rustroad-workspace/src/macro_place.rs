@@ -541,6 +541,7 @@ pub fn macro_place(
         rows: floor.rows.clone(),
         macro_placements: outcome.macro_placements.clone(),
         pin_buses: merged_pin_buses,
+        net_classes: floor.net_classes,
         cut_rows: outcome.cut_rows.clone(),
         macro_ring_halos: outcome.macro_ring_halos.clone(),
     };
@@ -558,6 +559,42 @@ pub fn macro_place(
                 }
             }
             cfg.placement_blockages = merged;
+        }
+        // A single-via spine occupies the same layer as standard-cell
+        // access. Reserve the actual pair at the left of each secondary
+        // channel (see segmented_supply::build), including spacing at both
+        // ends. Otherwise a legal placement can bury every access to a pin.
+        if cfg.placer.is_some()
+            && cfg.rail_via_stack.is_empty()
+            && let (Some(width), Some(gap)) = (cfg.strap_width, cfg.strap_spacing)
+        {
+            let mut halos: Vec<_> = outcome
+                .macro_ring_halos
+                .iter()
+                .map(|m| m.halo_box_dbu)
+                .collect();
+            halos.sort_by_key(|r| r.lx);
+            let mut left = floor.core_area.lx;
+            for right in halos.into_iter().chain([Rect {
+                lx: floor.core_area.ux,
+                ..floor.core_area
+            }]) {
+                let span = width.saturating_mul(2).saturating_add(gap);
+                if left > floor.core_area.lx && right.lx.saturating_sub(left) >= span {
+                    if cfg.placement_blockages.len() >= crate::physical::MAX_PLACEMENT_BLOCKAGES {
+                        return Err(Error::Budget("macro power channel blockages".into()));
+                    }
+                    cfg.placement_blockages.push(Rect {
+                        lx: left.saturating_sub(gap).max(floor.core_area.lx),
+                        ux: left
+                            .saturating_add(span)
+                            .saturating_add(gap)
+                            .min(floor.core_area.ux),
+                        ..floor.core_area
+                    });
+                }
+                left = left.max(right.ux);
+            }
         }
         cfg.validate()?;
         let mut cfg_bytes = serde_json::to_vec_pretty(&cfg)?;

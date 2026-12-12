@@ -319,6 +319,7 @@ pub(crate) fn insert(
     {
         return Err(budget("primary index memory"));
     }
+    let classes = model.net_classes();
     let mut roots: Vec<Root> = reserve(primary_bits)?;
     let mut by_net: HashMap<u32, usize> = HashMap::new();
     by_net
@@ -330,7 +331,7 @@ pub(crate) fn insert(
             continue;
         };
         let p = &model.ports[port as usize];
-        if p.direction != Direction::Input || p.use_.is_supply() {
+        if p.direction != Direction::Input || !classes[net as usize].is_digital() {
             continue;
         }
         if let Some(&index) = by_net.get(&net) {
@@ -729,6 +730,7 @@ pub(crate) fn validate(bundle: &PhysicalBundle) -> Result<()> {
         .try_reserve(primary_bits)
         .map_err(|_| budget("primary validation index"))?;
     let model = &bundle.connectivity;
+    let classes = model.net_classes();
     let passive = passive_masters(model, &mut work)?;
     work.add(model.pins.len())?;
     for p in &model.pins {
@@ -736,7 +738,7 @@ pub(crate) fn validate(bundle: &PhysicalBundle) -> Result<()> {
         match p.owner {
             PinOwner::Port { port, bit } => {
                 let p = &model.ports[port as usize];
-                if p.direction == Direction::Input && !p.use_.is_supply() {
+                if p.direction == Direction::Input && classes[net as usize].is_digital() {
                     let is_clock = bundle
                         .config
                         .as_ref()
@@ -775,6 +777,9 @@ pub(crate) fn validate(bundle: &PhysicalBundle) -> Result<()> {
     let mut output_owner = HashMap::new();
     for (i, output) in outputs.into_iter().enumerate() {
         let net = output.ok_or_else(|| invalid("unconnected buffer output"))?;
+        if !classes[net as usize].is_digital() {
+            return Err(invalid("input buffer drives protected net"));
+        }
         if output_owner.insert(net, i).is_some() || roots.contains_key(&net) {
             return Err(invalid("shared buffer output"));
         }

@@ -15,8 +15,8 @@ use crate::{IrError, IrLimits, Result, read_input, read_json};
 use rusteda_compute::device::DeviceChoice;
 use rustroad_core::fixed::FixedPlacement;
 use rustroad_core::pdn::{
-    GeneratedPdn, PdnContext, PdnMacroInstance, PdnMacroPin, PdnSpec, PdnStructuralViolation,
-    TechLayerInfo, TechViaInfo, generate_pdn,
+    CrossDomainNetSpec, GeneratedPdn, PdnContext, PdnMacroInstance, PdnMacroPin, PdnSpec,
+    PdnStructuralViolation, TechLayerInfo, TechViaInfo, VoltageDomainSpec, generate_pdn,
 };
 use rustroad_core::{Orientation, Rect, def_name};
 use rustroad_formats::lef::{self, LefDocument, LefGeometry, LefLimits, LefMacro, LefVia};
@@ -392,6 +392,250 @@ fn parse_one_def_component(stmt: &str) -> Option<ParsedDefComponent> {
         idx += 1;
     }
     None
+}
+
+#[derive(Clone, Debug)]
+struct ParsedDefNet {
+    name: String,
+    pins: Vec<(String, String)>,
+}
+
+fn parse_def_nets(text: &str, max_nets: usize) -> Vec<ParsedDefNet> {
+    let mut out = Vec::new();
+    let mut in_nets = false;
+    let mut buf = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("NETS ") {
+            in_nets = true;
+            continue;
+        }
+        if trimmed.starts_with("END NETS") {
+            break;
+        }
+        if !in_nets || trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !buf.is_empty() {
+            buf.push(' ');
+        }
+        buf.push_str(trimmed);
+        if trimmed.ends_with(';') {
+            if let Some(net) = parse_one_def_net(&buf) {
+                out.push(net);
+                if out.len() >= max_nets {
+                    break;
+                }
+            }
+            buf.clear();
+        }
+    }
+    out
+}
+
+fn parse_one_def_net(stmt: &str) -> Option<ParsedDefNet> {
+    let tokens: Vec<&str> = stmt.split_whitespace().collect();
+    if tokens.len() < 2 || tokens[0] != "-" {
+        return None;
+    }
+    let name = tokens[1].replace('\\', "");
+    let mut pins = Vec::new();
+    let mut i = 2;
+    while i < tokens.len() {
+        if tokens[i] == "+" {
+            break;
+        }
+        if tokens[i] == "(" && i + 3 < tokens.len() && tokens[i + 3].starts_with(')') {
+            let inst = tokens[i + 1].replace('\\', "");
+            let pin = tokens[i + 2].replace('\\', "");
+            pins.push((inst, pin));
+            i += 4;
+            continue;
+        }
+        i += 1;
+    }
+    Some(ParsedDefNet { name, pins })
+}
+
+fn pdn_pattern_matches(pattern: &str, candidate: &str) -> bool {
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        candidate.starts_with(prefix)
+    } else {
+        pattern == candidate
+    }
+}
+
+fn resolve_component_domain<'a>(
+    comp: &ParsedDefComponent,
+    lm: Option<&LefMacro>,
+    domains: &'a [VoltageDomainSpec],
+) -> Option<&'a VoltageDomainSpec> {
+    if domains.is_empty() {
+        return None;
+    }
+    // 1. Match explicit macro POWER pin name against domain `vdd_net`.
+    if let Some(m) = lm {
+        for pin in &m.pins {
+            if pin
+                .use_
+                .as_deref()
+                .is_some_and(|u| u.eq_ignore_ascii_case("POWER"))
+                && let Some(dom) = domains
+                    .iter()
+                    .find(|d| d.vdd_net.eq_ignore_ascii_case(&pin.name))
+            {
+                return Some(dom);
+            }
+        }
+    }
+    // 2. Match component placement point against explicit domain bounding regions.
+    let cx = comp.at[0].saturating_add(lm.map_or(0, |m| m.size[0] / 2));
+    let cy = comp.at[1].saturating_add(lm.map_or(0, |m| m.size[1] / 2));
+    if let Some(dom) = domains.iter().find(|d| {
+        d.region
+            .is_some_and(|r| cx >= r.lx && cx <= r.ux && cy >= r.ly && cy <= r.uy)
+    }) {
+        return Some(dom);
+    }
+    // 3. Default to the primary (unbounded) domain.
+    domains
+        .iter()
+        .find(|d| d.region.is_none())
+        .or_else(|| domains.first())
+}
+
+/// Derive multi-domain crossings and illegal digital buffers on `USE ANALOG` nets directly
+/// from DEF `NETS` connectivity and LEF pin metadata.
+fn derive_def_connectivity_checks(
+    def_text: Option<&str>,
+    def_comps: &[ParsedDefComponent],
+    lef_macros: &BTreeMap<String, &LefMacro>,
+    spec: &PdnSpec,
+    max_nets: usize,
+) -> (Vec<CrossDomainNetSpec>, Vec<PdnStructuralViolation>) {
+    let Some(text) = def_text else {
+        return (Vec::new(), Vec::new());
+    };
+    let nets = parse_def_nets(text, max_nets);
+    if nets.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let comp_map: BTreeMap<&str, &ParsedDefComponent> =
+        def_comps.iter().map(|c| (c.name.as_str(), c)).collect();
+    let explicit_cross_nets: BTreeSet<&str> = spec
+        .cross_domain_nets
+        .iter()
+        .map(|c| c.net.as_str())
+        .collect();
+
+    let is_approved_boundary_cell = |comp: &ParsedDefComponent, dom: &VoltageDomainSpec| -> bool {
+        dom.level_shifter_cells
+            .iter()
+            .chain(dom.isolation_cells.iter())
+            .any(|p| pdn_pattern_matches(p, &comp.name) || pdn_pattern_matches(p, &comp.master))
+    };
+
+    let mut derived_crossings = Vec::new();
+    let mut analog_buffer_violations = Vec::new();
+
+    for net in &nets {
+        let mut has_analog_pin = false;
+        let mut std_cells_on_net: Vec<(&ParsedDefComponent, &LefMacro)> = Vec::new();
+        let mut drivers: Vec<(&ParsedDefComponent, &VoltageDomainSpec)> = Vec::new();
+        let mut sinks: Vec<(&ParsedDefComponent, &VoltageDomainSpec)> = Vec::new();
+        let mut all_doms: Vec<(&ParsedDefComponent, &VoltageDomainSpec)> = Vec::new();
+
+        for (inst_name, pin_name) in &net.pins {
+            if inst_name == "PIN" {
+                continue;
+            }
+            let Some(&comp) = comp_map.get(inst_name.as_str()) else {
+                continue;
+            };
+            let lm = lef_macros.get(&comp.master).copied();
+            let pin_def = lm.and_then(|m| {
+                m.pins
+                    .iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(pin_name))
+            });
+            if let Some(pin) = pin_def
+                && pin
+                    .use_
+                    .as_deref()
+                    .is_some_and(|u| u.eq_ignore_ascii_case("ANALOG"))
+            {
+                has_analog_pin = true;
+            }
+            if let Some(m) = lm
+                && !is_block(m)
+            {
+                std_cells_on_net.push((comp, m));
+            }
+            if let Some(dom) = resolve_component_domain(comp, lm, &spec.domains) {
+                all_doms.push((comp, dom));
+                match pin_def.and_then(|p| p.direction.as_deref()) {
+                    Some(d) if d.eq_ignore_ascii_case("OUTPUT") => drivers.push((comp, dom)),
+                    Some(d) if d.eq_ignore_ascii_case("INPUT") => sinks.push((comp, dom)),
+                    _ => {
+                        drivers.push((comp, dom));
+                        sinks.push((comp, dom));
+                    }
+                }
+            }
+        }
+
+        // Rule A: Reject any standard-cell digital buffer/gate attached to an ANALOG net.
+        if has_analog_pin {
+            for (comp, _m) in &std_cells_on_net {
+                analog_buffer_violations.push(PdnStructuralViolation {
+                    code: "ILLEGAL_ANALOG_BUFFER".into(),
+                    domain: None,
+                    net_a: Some(net.name.clone()),
+                    net_b: None,
+                    layer: None,
+                    bbox_dbu: None,
+                    message: format!(
+                        "analog net {} is illegally attached to digital standard cell {} ({})",
+                        net.name, comp.name, comp.master
+                    ),
+                });
+            }
+        }
+
+        // Rule B: Synthesize cross-domain checks directly from DEF connectivity.
+        if spec.domains.len() < 2 || explicit_cross_nets.contains(net.name.as_str()) {
+            continue;
+        }
+        let mut emitted_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
+        for &(drv, src_dom) in &drivers {
+            for &(snk, dst_dom) in &sinks {
+                if drv.name == snk.name || src_dom.name == dst_dom.name {
+                    continue;
+                }
+                if !emitted_pairs.insert((src_dom.name.as_str(), dst_dom.name.as_str())) {
+                    continue;
+                }
+                let boundary = all_doms.iter().find_map(|&(c, _)| {
+                    (is_approved_boundary_cell(c, src_dom) || is_approved_boundary_cell(c, dst_dom))
+                        .then_some(c)
+                });
+                derived_crossings.push(CrossDomainNetSpec {
+                    net: net.name.clone(),
+                    source_domain: src_dom.name.clone(),
+                    sink_domain: dst_dom.name.clone(),
+                    driver_instance: drv.name.clone(),
+                    sink_instance: snk.name.clone(),
+                    via_cell: boundary.map(|c| c.name.clone()),
+                    via_master: boundary.map(|c| c.master.clone()),
+                });
+            }
+        }
+    }
+
+    analog_buffer_violations.sort();
+    analog_buffer_violations.dedup();
+    (derived_crossings, analog_buffer_violations)
 }
 
 fn macro_from_lef(name: String, m: &LefMacro, placement: FixedPlacement) -> PdnMacroInstance {
@@ -896,6 +1140,14 @@ pub fn run_pdn_with_device(
         .unwrap_or(1)
         .max(1);
 
+    let (derived_crossings, analog_buffer_violations) = derive_def_connectivity_checks(
+        def_text.as_deref(),
+        &def_comps,
+        &lef_macros,
+        &spec,
+        ir_limits.max_instances.max(65_536),
+    );
+
     let ctx = PdnContext {
         design_name: floor.name.clone(),
         units_per_micron: dbu,
@@ -908,11 +1160,16 @@ pub fn run_pdn_with_device(
         vias: tech_vias.clone(),
         macros: macro_instances.clone(),
         extra_obstructions: Vec::new(),
-        extra_cross_domain_nets: Vec::new(),
+        extra_cross_domain_nets: derived_crossings,
     };
 
     // 1. Synthesize exact-DBU multi-VDD PDN geometry + structural checks.
-    let pdn = generate_pdn(&spec, &ctx).map_err(|e| IrError::new("PDN_GENERATE", e.to_string()))?;
+    let mut pdn =
+        generate_pdn(&spec, &ctx).map_err(|e| IrError::new("PDN_GENERATE", e.to_string()))?;
+    pdn.domain_crossing_violations
+        .extend(analog_buffer_violations);
+    pdn.domain_crossing_violations.sort();
+    pdn.domain_crossing_violations.dedup();
 
     // 2. Load or synthesize `IrTech` and optional power report.
     let ir_tech = load_or_synthesize_ir_tech(

@@ -57,10 +57,38 @@ pub enum PinUse {
     #[default]
     Signal,
     Clock,
+    Analog,
     Power,
     Ground,
 }
+/// Only digital signals have a unique logical driver and are editable by CTS/ECO.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetClass {
+    #[default]
+    DigitalSignal,
+    AnalogSignal,
+    ResolvedBidirectional,
+    Power,
+    Ground,
+}
+
+impl NetClass {
+    pub fn is_digital(self) -> bool {
+        self == Self::DigitalSignal
+    }
+}
+
 impl PinUse {
+    pub fn net_class(self) -> NetClass {
+        match self {
+            Self::Power => NetClass::Power,
+            Self::Ground => NetClass::Ground,
+            Self::Analog => NetClass::AnalogSignal,
+            Self::Signal | Self::Clock => NetClass::DigitalSignal,
+        }
+    }
+
     pub fn is_supply(self) -> bool {
         matches!(self, Self::Power | Self::Ground)
     }
@@ -68,6 +96,7 @@ impl PinUse {
         match self {
             Self::Signal => "SIGNAL",
             Self::Clock => "CLOCK",
+            Self::Analog => "ANALOG",
             Self::Power => "POWER",
             Self::Ground => "GROUND",
         }
@@ -127,8 +156,22 @@ impl Master {
 pub struct Net {
     pub name: String,
     pub aliases: Vec<String>,
+    /// Optional explicit policy. Older snapshots derive it from their terminals.
+    #[serde(default, alias = "net_class", skip_serializing_if = "Option::is_none")]
+    pub class: Option<NetClass>,
     #[serde(default)]
     pub use_: PinUse,
+}
+impl Net {
+    /// An explicit analog policy must survive physical export even with a
+    /// signal-only LEF (for example a bidirectional pad).
+    pub fn effective_use(&self) -> PinUse {
+        if self.class == Some(NetClass::AnalogSignal) && !self.use_.is_supply() {
+            PinUse::Analog
+        } else {
+            self.use_
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -275,6 +318,39 @@ impl PinIndex {
 }
 
 impl ConnectedDesign {
+    /// Resolve once per pass in O(nets + pins), independent of pin order. No
+    /// override may make a net touching an analog terminal digitally editable.
+    pub fn net_classes(&self) -> Vec<NetClass> {
+        let mut classes: Vec<_> = self
+            .nets
+            .iter()
+            .map(|n| match n.use_ {
+                PinUse::Signal | PinUse::Clock => n.class.unwrap_or_default(),
+                u => u.net_class(),
+            })
+            .collect();
+        for pin in &self.pins {
+            let Some(class) = pin.net.and_then(|n| classes.get_mut(n as usize)) else {
+                continue;
+            };
+            let usage = match pin.owner {
+                PinOwner::Instance { instance, terminal } => self
+                    .instance_masters
+                    .get(instance as usize)
+                    .and_then(|&m| self.masters.get(m as usize))
+                    .and_then(|m| m.pins.get(terminal as usize))
+                    .map(|p| p.use_),
+                PinOwner::Port { port, .. } => self.ports.get(port as usize).map(|p| p.use_),
+            };
+            if usage == Some(PinUse::Analog)
+                && !matches!(*class, NetClass::Power | NetClass::Ground)
+            {
+                *class = NetClass::AnalogSignal;
+            }
+        }
+        classes
+    }
+
     pub fn validate(&self, design: &Design, limits: &ConnectivityLimits) -> Result<()> {
         design.validate(&crate::Limits {
             max_cells: limits.max_instances,
@@ -296,6 +372,12 @@ impl ConnectedDesign {
         let mut aliases = 0usize;
         let mut names = std::collections::HashMap::new();
         for (net_index, net) in self.nets.iter().enumerate() {
+            if let Some(class) = net.class
+                && (net.use_.is_supply() || matches!(class, NetClass::Power | NetClass::Ground))
+                && class != net.use_.net_class()
+            {
+                return Err(Error::Invalid("net class conflicts with supply use".into()));
+            }
             aliases = aliases
                 .checked_add(net.aliases.len())
                 .ok_or_else(|| Error::Budget("alias count overflow".into()))?;
@@ -477,6 +559,7 @@ impl ConnectedDesign {
         // The common contiguous representation is checked with owner ranges;
         // valid permutations retain the same bounded validation semantics.
         drop(PinIndex::new(self, limits)?);
+        let classes = self.net_classes();
         let mut drivers = vec![0u32; self.nets.len()];
         let mut sinks = vec![0u32; self.nets.len()];
         for pin in &self.pins {
@@ -537,6 +620,9 @@ impl ConnectedDesign {
                         "signal pin is shorted to supply without a tie cell".into(),
                     ));
                 }
+                continue;
+            }
+            if !classes[net_index].is_digital() {
                 continue;
             }
             let driver = match direction {
@@ -698,10 +784,11 @@ pub fn write_connected_def(
             let net = pin.net.expect("validated connected port");
             writeln!(
                 output,
-                "- {} + NET {} + DIRECTION {} + USE SIGNAL ;",
+                "- {} + NET {} + DIRECTION {} + USE {} ;",
                 def_name(&spec.bits[bit as usize]),
                 def_name(&model.nets[net as usize].name),
-                spec.direction.def()
+                spec.direction.def(),
+                model.nets[net as usize].effective_use().def()
             )?;
         }
     }
@@ -726,7 +813,7 @@ pub fn write_connected_def(
                 )?,
             }
         }
-        writeln!(output, " + USE SIGNAL ;")?;
+        writeln!(output, " + USE {} ;", net.effective_use().def())?;
     }
     writeln!(output, "END NETS\nEND DESIGN")
 }
@@ -802,6 +889,24 @@ mod pin_index_tests {
                 .map(|owner| Connection { owner, net: None })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn legacy_classification_and_explicit_overrides() {
+        let mut design = model();
+        let legacy = r#"{"name":"a","aliases":["a"],"use_":"signal"}"#;
+        design.nets.push(serde_json::from_str(legacy).unwrap());
+        design.pins[2].net = Some(0);
+        assert_eq!(design.net_classes(), [NetClass::DigitalSignal]);
+        assert_eq!(serde_json::to_string(&design.nets[0]).unwrap(), legacy);
+        design.nets[0].class = Some(NetClass::ResolvedBidirectional);
+        assert_eq!(design.net_classes(), [NetClass::ResolvedBidirectional]);
+        design.nets[0].class = Some(NetClass::AnalogSignal);
+        assert_eq!(design.nets[0].effective_use(), PinUse::Analog);
+        assert_eq!(design.net_classes(), [NetClass::AnalogSignal]);
+        design.nets[0].class = Some(NetClass::DigitalSignal);
+        design.masters[0].pins[0].use_ = PinUse::Analog;
+        assert_eq!(design.net_classes(), [NetClass::AnalogSignal]);
     }
 
     #[test]

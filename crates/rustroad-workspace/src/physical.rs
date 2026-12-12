@@ -591,6 +591,7 @@ pub(super) fn attach_supplies(
         nets.push(Net {
             name: name.clone(),
             aliases: vec![name.clone()],
+            class: None,
             use_,
         });
         let port = ports.len() as u32;
@@ -1086,7 +1087,11 @@ pub(super) fn isolate_output_ports(
         }
     }
     let mut ports = Vec::new();
-    for (_, (has_input, outputs)) in by_net {
+    let classes = model.net_classes();
+    for (net, (has_input, outputs)) in by_net {
+        if !classes[net as usize].is_digital() {
+            continue;
+        }
         for (port, bit) in outputs.into_iter().skip(usize::from(!has_input)) {
             let p = &bundle.netlist.ports[port as usize];
             ports.push(match p.range {
@@ -1182,10 +1187,14 @@ pub(super) fn validate_output_ports(bundle: &PhysicalBundle) -> Result<()> {
         return Err(Error::Budget("output-port buffer count".into()));
     }
     let mut seen = HashMap::new();
+    let classes = bundle.connectivity.net_classes();
     for pin in &bundle.connectivity.pins {
         let (Some(net), PinOwner::Port { port, .. }) = (pin.net, pin.owner) else {
             continue;
         };
+        if !classes[net as usize].is_digital() {
+            continue;
+        }
         let output = bundle.connectivity.ports[port as usize].direction == Direction::Output;
         if let Some(previous_output) = seen.insert(net, output)
             && (previous_output || output)
@@ -1341,7 +1350,10 @@ pub(super) fn relink(bundle: &mut PhysicalBundle) -> Result<()> {
     // before allocating its replacement; failed edits never publish metadata.
     bundle.connectivity.instance_masters = Vec::new();
     bundle.connectivity.ports = Vec::new();
-    bundle.connectivity.nets = Vec::new();
+    let classes = std::mem::take(&mut bundle.connectivity.nets)
+        .into_iter()
+        .filter_map(|n| n.class.map(|class| (n.name, class)))
+        .collect();
     bundle.connectivity.pins = Vec::new();
     let lookup: HashMap<_, _> = bundle
         .connectivity
@@ -1378,6 +1390,7 @@ pub(super) fn relink(bundle: &mut PhysicalBundle) -> Result<()> {
             &connection_limits,
         )?;
     }
+    crate::pdk::apply_classes(&mut nets, classes)?;
     bundle.connectivity.instance_masters = im;
     bundle.connectivity.ports = ports;
     bundle.connectivity.nets = nets;
@@ -3336,7 +3349,7 @@ pub(super) fn export_def(
                 def_name(name),
                 def_name(&model.nets[ni].name),
                 p.direction.def(),
-                p.use_.def(),
+                model.nets[ni].effective_use().def(),
                 def_name(layer),
                 rect.ux - rect.lx,
                 rect.uy - rect.ly,
@@ -3439,7 +3452,7 @@ pub(super) fn export_def(
                     )?,
                 }
             }
-            write!(output, " + USE {}", net.use_.def())?;
+            write!(output, " + USE {}", net.effective_use().def())?;
             if !special && let Some(routing) = &bundle.routing {
                 crate::routing::write_def_paths(
                     routing,

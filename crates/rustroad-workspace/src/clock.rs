@@ -191,6 +191,16 @@ fn regroup_trees(
         .iter()
         .map(|p| p.name.clone())
         .collect();
+    for (net, class) in bundle
+        .connectivity
+        .nets
+        .iter()
+        .zip(bundle.connectivity.net_classes())
+    {
+        if !class.is_digital() {
+            pinned.extend(net.aliases.iter().cloned());
+        }
+    }
     fn names(e: &verilog::Expr, out: &mut HashSet<String>) {
         match e {
             verilog::Expr::Ident(n) => {
@@ -509,6 +519,10 @@ pub(crate) fn root_net(bundle: &PhysicalBundle, cfg: &ClockConfig) -> Result<u32
         .position(|n| n.aliases.contains(&cfg.port))
         .map(|n| n as u32)
         .ok_or_else(|| fail("clock source net absent"))?;
+    let classes = bundle.connectivity.net_classes();
+    if !classes[root as usize].is_digital() {
+        return Err(fail("CTS requires a digital source net"));
+    }
     for pin in &bundle.connectivity.pins {
         if pin.net == Some(root)
             && let PinOwner::Port { port, .. } = pin.owner
@@ -533,6 +547,9 @@ pub(crate) fn root_net(bundle: &PhysicalBundle, cfg: &ClockConfig) -> Result<u32
         .position(|n| n.aliases.iter().any(|a| a == name))
         .map(|n| n as u32)
         .ok_or_else(|| fail("configured internal clock net absent"))?;
+    if !classes[internal as usize].is_digital() {
+        return Err(fail("CTS requires a digital internal net"));
+    }
     if internal == root {
         return Ok(root);
     }
@@ -1004,6 +1021,9 @@ pub fn synthesize_with_sdc(
             None,
         )
     };
+    if !bundle.connectivity.net_classes()[root as usize].is_digital() {
+        return Err(fail("CTS cannot buffer a protected net"));
+    }
     // The instance driving an internal root net, where `root_at_driver`
     // seeds a rebuilt root buffer (root_net admits exactly one driver).
     let root_driver = if cfg.root_at_driver {

@@ -44,13 +44,21 @@ impl<'a> Model<'a> {
     ) -> Result<(Self, GateNetlist)> {
         let c = &bundle.connectivity;
         let mut netlist = GateNetlist::new(&bundle.netlist.module)?;
+        let classes = c.net_classes();
+        let mut reserved_names = BTreeSet::new();
         let mut aliases = BTreeMap::new();
         let mut port_bit = BTreeMap::new();
         for (i, p) in bundle.netlist.ports.iter().enumerate() {
             let dir = match p.direction {
                 verilog::Direction::Input => PortDir::Input,
                 verilog::Direction::Output => PortDir::Output,
-                verilog::Direction::Inout => PortDir::Inout,
+                // Inouts are only legal on non-digital nets. An isolated
+                // inout is both driver and load in STA and would require a
+                // fictitious SPEF tree even without instance connections.
+                verilog::Direction::Inout => {
+                    reserved_names.insert(names::escape_segment(&p.name));
+                    continue;
+                }
             };
             let name = names::escape_segment(&p.name);
             let port = netlist.add_port(&name, dir, range(p.range)?)?;
@@ -62,7 +70,7 @@ impl<'a> Model<'a> {
                 .enumerate()
             {
                 aliases.insert(bit.clone(), (id, expression(&p.name, p.range, j)));
-                port_bit.insert((i as u32, j as u32), position + j as u32);
+                port_bit.insert((i as u32, j as u32), (position + j as u32, dir));
             }
         }
         for w in &bundle.netlist.wires {
@@ -87,10 +95,11 @@ impl<'a> Model<'a> {
         }
         let mut initial_nets = Vec::new();
         let mut wires = BTreeMap::new();
-        for n in &c.nets {
-            let rep = (!n.use_.is_supply())
-                .then(|| aliases.get(&n.name))
-                .flatten();
+        // The digital timing/repair graph ends at analog and resolved
+        // terminals. finish() applies edits to the original physical AST,
+        // preserving every electrical connection omitted from this graph.
+        for (n, class) in c.nets.iter().zip(&classes) {
+            let rep = class.is_digital().then(|| aliases.get(&n.name)).flatten();
             initial_nets.push(rep.map(|p| p.0));
             if let Some((id, expr)) = rep {
                 wires.insert(*id, expr.clone());
@@ -138,7 +147,6 @@ impl<'a> Model<'a> {
             offsets.insert(m.name.clone(), offsets_for_master);
         }
         let mut instances = Vec::new();
-        let mut reserved_names = BTreeSet::new();
         for (i, instance) in bundle.netlist.instances.iter().enumerate() {
             let name = names::escape_segment(&instance.name);
             reserved_names.insert(name.clone());
@@ -205,7 +213,17 @@ impl<'a> Model<'a> {
         let mut scalar_pins = FxHashSet::default();
         let mut initial_pin_nets = FxHashMap::default();
         for (i, p) in c.pins.iter().enumerate() {
-            let Some(net) = p.net.and_then(|idx| initial_nets[idx as usize]) else {
+            let Some(index) = p.net.map(|n| n as usize) else {
+                continue;
+            };
+            let Some(net) = initial_nets[index] else {
+                if !c.nets[index].use_.is_supply()
+                    && !classes[index].is_digital()
+                    && let PinOwner::Instance { instance, .. } = p.owner
+                    && let Some(id) = instances[instance as usize]
+                {
+                    protected_cells.insert(instance_name(&netlist, id).to_owned());
+                }
                 continue;
             };
             match p.owner {
@@ -242,14 +260,14 @@ impl<'a> Model<'a> {
                     }
                 }
                 PinOwner::Port { port, bit } => {
-                    let p = &netlist.ports()[port as usize];
+                    let (position, direction) = port_bit[&(port, bit)];
                     let label = &c.ports[port as usize].bits[bit as usize];
                     ports.entry(net).or_default().push(PortTerminal {
                         name: label.clone(),
-                        direction: p.dir,
+                        direction,
                         at: io.get(label.as_str()).copied(),
                         physical_pin: i as u32,
-                        bit: port_bit[&(port, bit)],
+                        bit: position,
                     });
                 }
             }
