@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/rustroad-core", "crates/rustroad-formats", "crates/rustroad-workspace", "crates/rustroad-flow", "crates/rustroad-cli", "crates/rustroad-pyjson", "crates/rustroad-antenna-verify", "crates/rustroad-ir", "crates/rustroad-resizer"]
+members = ["crates/rustroad-core", "crates/rustroad-formats", "crates/rustroad-workspace", "crates/rustroad-flow", "crates/rustroad-cli", "crates/rustroad-pyjson", "crates/rustroad-antenna-verify", "crates/rustroad-ir", "crates/rustroad-resizer", "crates/rustroad-render", "crates/rustroad-app"]
 resolver = "3"
 
 [workspace.package]
@@ -18,6 +18,8 @@ rustroad-pyjson = { path = "crates/rustroad-pyjson" }
 rustroad-antenna-verify = { path = "crates/rustroad-antenna-verify" }
 rustroad-ir = { path = "crates/rustroad-ir" }
 rustroad-resizer = { path = "crates/rustroad-resizer" }
+rustroad-render = { path = "crates/rustroad-render" }
+rustroad-app = { path = "crates/rustroad-app" }
 # Shared RustRCX submodule crates (switch to git + rev pin once lab-emi/RustRCX is published).
 rustrcx-core = { git = "https://github.com/lab-emi/RustRCX.git", rev = "1fcbe1f2566baad509b0239cdc036deaac734eda" }
 rustrcx-formats = { git = "https://github.com/lab-emi/RustRCX.git", rev = "1fcbe1f2566baad509b0239cdc036deaac734eda" }
@@ -36,6 +38,17 @@ memmap2 = "=0.9.11"
 fs2 = "=0.4.3"
 clap = { version = "=4.6.7", features = ["derive", "env"] }
 xxhash-rust = { version = "=0.8.19", default-features = false, features = ["xxh3"] }
+bytemuck = { version = "=1.25.2", features = ["derive"] }
+egui = { version = "=0.37.0", features = ["default_fonts"] }
+egui-wgpu = "=0.37.0"
+egui-winit = "=0.37.0"
+egui_dock = "=0.22.0"
+png = "=0.18.1"
+pollster = "=1.0.3"
+rfd = "=0.18.0"
+sha2 = "=0.10.9"
+wgpu = "=30.0.2"
+winit = "=0.30.13"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

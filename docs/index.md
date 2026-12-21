@@ -5,7 +5,7 @@ description: Clean-room pure-Rust physical implementation engine (OpenROAD alter
 
 # RustROAD
 
-Clean-room physical implementation in pure Rust with exact `i64` database units: **auto macro placement (`macro-place`)**, **multi-VDD hierarchical PDN (`pdn`)**, **electrostatic placement**, **CTS**, **in-memory timing/DRV resizer (`resize`)**, **14.3×–42.3× faster global/detailed routing + antenna closure vs. native Apple M6 `OpenROAD 26Q4` (`0% GPU`)**, **static/transient IR-drop & EM (`ir-drop`, Metal GPU on `≥ 250k`-node PDNs)**, **metal fill**, **LEF/DEF/GDSII export (`217×` vs Magic)**, and **106k–526k cell scale** under `0.55 GiB` RAM.
+Clean-room physical implementation in pure Rust with exact `i64` database units: **auto macro placement (`macro-place`)**, **multi-VDD hierarchical PDN (`pdn`)**, **electrostatic placement**, **CTS**, **in-memory timing/DRV resizer (`resize`)**, **14.3×–42.3× faster global/detailed routing + antenna closure vs. native Apple M6 `OpenROAD 26Q4` (`0% GPU`)**, **static/transient IR-drop & EM (`ir-drop`, Metal GPU on `≥ 250k`-node PDNs)**, **metal fill**, **LEF/DEF/GDSII export (`217×` vs Magic)**, **106k–526k cell scale** under `0.55 GiB` RAM, and a **native `wgpu` + `egui_dock` P&R workbench (`rustroad view` / `render` / `bench`)** featuring 7 P&R heatmaps/overlays, Stage Timeline & Revision Delta, interactive Floorplan/Macro editing, and bi-directional `rusteda.focus.v1` cross-probing.
 
 [All RustEDA modules](https://lab-emi.github.io/RustEDA/) · [Apple M6 Benchmarks](https://lab-emi.github.io/RustEDA/benchmarks/multi-design/) · [Phase 10 Campaign](https://lab-emi.github.io/RustEDA/benchmarks/phase10-pure-rust-campaign/) · [Development status](development-status.md)
 
@@ -26,6 +26,7 @@ Clean-room physical implementation in pure Rust with exact `i64` database units:
 | **In-memory `resize` + `pdn` + `ir-drop`** | **3.04×–3.15×** incr. | Cold reload / oracles | **0 DRVs**, `5/5` PDN & `10/10` IR mutants | **CPU (0% GPU)** |
 | **Metal GPU `ir-drop` PCG** (`250k` nodes) | **92.7 ms** (Metal) | `305.9` (12T) / `372.6 ms` (2T) CPU | **3.30× vs 12T · 4.02× vs 2T**, `1.11e-16 V` diff | **Apple M6 Metal GPU** |
 | **106k flat / 526k hier. scale** (IHP SG13G2) | **3.24 s / 1.16 s place** | `≤ 8 GiB` gate | **540.5 / 356.4 MiB RSS**, bit-exact `1/2/4T` | **CPU (0% GPU)** |
+| **P&R GUI `bench`** (`100k` / `526k` cells, `3024×1964`, 600f) | **1.40 ms (`713 FPS`)** / **1.80 ms (`556 FPS`)** | `≤ 4.0 / ≤ 8.3 ms` gate | **`1.26–1.58 ms`** layer toggle, **`100.0%`** GPU/CPU IoU | **Apple M6 Metal GPU** |
 
 ## Technical Guides
 

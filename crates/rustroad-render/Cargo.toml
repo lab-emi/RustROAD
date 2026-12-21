@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 RustEDA contributors
+
+[package]
+name = "rustroad-render"
+description = "GUI-agnostic wgpu & Rayon CPU physical-design renderer, 7-mode P&R heatmap/overlay engine, and Paper & Ink SVG/PNG exporter for RustROAD"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["gpu"]
+gpu = ["dep:wgpu", "dep:pollster"]
+
+[dependencies]
+rustroad-core.workspace = true
+rustroad-formats.workspace = true
+rustroad-workspace.workspace = true
+bytemuck.workspace = true
+png.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+wgpu = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
+
+[dev-dependencies]
+rustroad-ir.workspace = true
+
+[lints]
+workspace = true

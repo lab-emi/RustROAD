@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 RustEDA contributors
+
+[package]
+name = "rustroad-app"
+description = "Interactive Signal Forge v2 & Paper & Ink P&R desktop workbench for RustROAD (winit + wgpu + egui_dock)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rustroad-core.workspace = true
+rustroad-formats.workspace = true
+rustroad-workspace.workspace = true
+rustroad-render = { workspace = true, features = ["gpu"] }
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+egui_dock.workspace = true
+pollster.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+
+[lints]
+workspace = true

@@ -12,6 +12,7 @@ mod pdn;
 mod resize;
 mod schema;
 mod steps;
+mod view_cmd;
 
 const QUICK_START_HELP: &str = "\
 Quick Start (RTL-to-GDS workflow):
@@ -825,6 +826,12 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Open the interactive P&R workbench (GPU desktop window; needs the `gui` feature).
+    View(view_cmd::ViewArgs),
+    /// Render a workspace revision or DEF to PNG / SVG with a `rusteda.v1` receipt.
+    Render(view_cmd::RenderArgs),
+    /// Benchmark GPU scene rendering (workspace revision or synthetic stress scene).
+    Bench(view_cmd::BenchArgs),
     #[command(flatten)]
     Step(steps::StepCommand),
     #[command(flatten)]
@@ -898,6 +905,30 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 max_expansions: cli.max_expansions,
             };
             return command.run(cli.workspace.as_deref(), &limits, ctx);
+        }
+        Command::View(args) => {
+            let limits = Limits {
+                max_cells: cli.max_cells,
+                max_rows: cli.max_rows,
+                max_expansions: cli.max_expansions,
+            };
+            return view_cmd::run_view(args, cli.workspace.as_deref(), &limits, ctx);
+        }
+        Command::Render(args) => {
+            let limits = Limits {
+                max_cells: cli.max_cells,
+                max_rows: cli.max_rows,
+                max_expansions: cli.max_expansions,
+            };
+            return view_cmd::run_render(args, cli.workspace.as_deref(), &limits, ctx);
+        }
+        Command::Bench(args) => {
+            let limits = Limits {
+                max_cells: cli.max_cells,
+                max_rows: cli.max_rows,
+                max_expansions: cli.max_expansions,
+            };
+            return view_cmd::run_bench(args, cli.workspace.as_deref(), &limits, ctx);
         }
         command => Cli { command, ..cli },
     };
@@ -1790,7 +1821,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         | Command::Pdn(_)
         | Command::IrDrop(_)
         | Command::Step(_)
-        | Command::Layout(_) => {
+        | Command::Layout(_)
+        | Command::View(_)
+        | Command::Render(_)
+        | Command::Bench(_) => {
             unreachable!("file-only commands return before the workspace check")
         }
     }
@@ -1832,7 +1866,10 @@ fn main() {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(num_threads)
         .build();
+    // The GUI event loop must own the process main thread (winit / macOS AppKit), so `view`
+    // runs outside the rayon pool; every other command is unchanged.
     let outcome = match pool {
+        Ok(_) if matches!(&cli.command, Command::View(_)) => run(cli).map_err(|e| e.to_string()),
         Ok(pool) => pool.install(|| run(cli).map_err(|e| e.to_string())),
         Err(error) => Err(error.to_string()),
     };

@@ -605,6 +605,129 @@ pub fn read_with(path: &Path, limits: &Limits, options: ReadOptions) -> Result<S
     )
 }
 
+/// Read the workspace's current `HEAD` revision label (`rev0`, `rev1`, ...) under a brief shared lock.
+///
+/// The lock is dropped before returning so external CLI commands and `rusteda flow` are never blocked.
+pub fn head_revision(path: &Path) -> Result<String> {
+    let _lock = lock(path, false, false)?;
+    head(path)
+}
+
+/// List published revision labels (`rev1..revN`) present under `revisions/`, sorted numerically.
+///
+/// The shared lock is released immediately before returning.
+pub fn list_revisions(path: &Path) -> Result<Vec<String>> {
+    let _lock = lock(path, false, false)?;
+    let revisions_dir = path.join("revisions");
+    if !revisions_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut pairs: Vec<(u64, String)> = Vec::new();
+    for entry in fs::read_dir(&revisions_dir)? {
+        let entry = entry?;
+        if pairs.len() >= 10_000 {
+            return Err(Error::Budget("workspace revision listing limit".into()));
+        }
+        let name = entry.file_name();
+        let Some(label) = name.to_str() else {
+            continue;
+        };
+        if !rustroad_core::valid_handle(label) || !entry.path().join("design.json").is_file() {
+            continue;
+        }
+        if let Ok(num) = revision_number(label)
+            && num >= 1
+        {
+            pairs.push((num, label.to_owned()));
+        }
+    }
+    pairs.sort_by_key(|(num, _)| *num);
+    Ok(pairs.into_iter().map(|(_, label)| label).collect())
+}
+
+/// Open a specific published historical revision (`rev1..revN`) under a shared lock.
+///
+/// Callers in interactive viewers should extract owned display state and drop the returned
+/// [`Snapshot`] immediately so writers are not blocked by the shared lock.
+pub fn read_revision_with(
+    path: &Path,
+    revision: &str,
+    limits: &Limits,
+    options: ReadOptions,
+) -> Result<Snapshot> {
+    if !rustroad_core::valid_handle(revision) || revision_number(revision)? == 0 {
+        return Err(Error::Invalid(format!(
+            "invalid revision label: {revision}"
+        )));
+    }
+    let lock = lock(path, false, false)?;
+    load_revision_with(
+        path,
+        revision,
+        lock,
+        limits,
+        None,
+        LoadOptions {
+            routes: options.routes,
+            force: false,
+        },
+    )
+}
+
+/// Atomically commit updated fixed macro placements under `--base-rev` optimistic locking.
+///
+/// Resets any downstream placement/routing state back to [`Stage::Imported`] with fresh unplaced
+/// records so a subsequent `place` / `route` pass runs cleanly over the new macro floorplan.
+pub fn commit_fixed_placements(
+    path: &Path,
+    base_rev: &str,
+    updates: &std::collections::BTreeMap<String, Option<rustroad_core::fixed::FixedPlacement>>,
+    limits: &Limits,
+) -> Result<Summary> {
+    if updates.is_empty() {
+        return Err(Error::Invalid("no fixed placement updates supplied".into()));
+    }
+    let lock = lock(path, false, true)?;
+    let snapshot = load_with(
+        path,
+        lock,
+        limits,
+        None,
+        LoadOptions {
+            routes: false,
+            force: false,
+        },
+    )?;
+    let current = snapshot.metadata.revision.clone();
+    check_base(base_rev, &current)?;
+    let (_lock, mut metadata) = snapshot.into_metadata();
+    let mut matched = 0usize;
+    for cell in &mut metadata.design.cells {
+        if let Some(next_fixed) = updates.get(&cell.name) {
+            cell.fixed = *next_fixed;
+            matched += 1;
+        }
+    }
+    if matched != updates.len() {
+        return Err(Error::Invalid(
+            "one or more fixed placement target cells do not exist in design".into(),
+        ));
+    }
+    metadata.design.validate(limits)?;
+    rustroad_core::fixed::validate(&metadata.design, limits.max_expansions)?;
+    metadata.parent_revision = current;
+    metadata.revision.clear();
+    metadata.stage = Stage::Imported;
+    metadata.expansions = 0;
+    if let Some(physical) = metadata.physical.as_mut() {
+        physical.state = None;
+        physical.routing = None;
+        physical.placement = None;
+    }
+    let records = rustroad_core::snapshot_records(&metadata.design, limits)?;
+    commit(path, metadata, &records)
+}
+
 /// Outcome of `verify_workspace`.
 #[derive(Debug, Serialize)]
 pub struct VerifyReport {
@@ -864,6 +987,18 @@ fn load_with(
     options: LoadOptions,
 ) -> Result<Snapshot> {
     let current = head(path)?;
+    load_revision_with(path, &current, lock, limits, caps, options)
+}
+
+fn load_revision_with(
+    path: &Path,
+    target_rev: &str,
+    lock: File,
+    limits: &Limits,
+    caps: Option<SnapshotCaps>,
+    options: LoadOptions,
+) -> Result<Snapshot> {
+    let current = target_rev.to_owned();
     if current == "rev0" {
         return Err(Error::Invalid("workspace has no published revision".into()));
     }

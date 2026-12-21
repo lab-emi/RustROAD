@@ -27,6 +27,7 @@ In native open-source RTL-to-GDS stacks (**OpenROAD 26Q4** + **KLayout** / **Mag
 - **In-Memory Physical Resizer (`rustroad resize`, CPU `0% GPU`)**: Couples directly to `RustSTA`'s zero-clone `Arc<TimingLib>` engine (`3.04×–3.15×` incremental speedup, `< 30 µs` local legalization) to close SS setup, hold, and max-cap/slew/fanout DRVs across all three PDKs.
 - **106k–526k Cell Scale Under 0.55 GiB RAM (CPU `0% GPU`)**: Places **106,161 stdcells + 16 foundry SRAMs (`333,250` placed cells w/ fillers)** in **3.24 s @ 4T** (`540.5 MiB` max peak RSS, bit-exact `1/2/4T`) and assembles **526,080 equivalent cells** (`20×` hardened `25k`-cell `export-lef` blocks + `25.6k` top glue) in **`356.4 MiB` peak RSS**.
 - **Mixed-Signal Virtual-Abstract Planning (`PinUse::Analog`, `NetClass`, `rustroad pin-plan`)**: Supports `PinUse::Analog` boundary pins, analog buffer protection (never inserting digital buffers or CTS on analog nets), connectivity-derived multi-domain PDN crossings (`AVDD`/`DVDD`), and deterministic track-aligned pin-slot negotiation (`rustroad pin-plan`) reducing macro boundary HPWL by **28.6%–36.2%** across **IHP SG13G2**, **SKY130A**, and **GF180MCU D** with zero drawn analog polygons (Tier 0 → Tier 1 virtual abstracts).
+- **Native Pure-Rust P&R GUI (`rustroad view`), Headless Renderer (`rustroad render`) & GPU Bench (`rustroad bench`)**: Built on `winit 0.30` + `wgpu 30` + `egui 0.37` + `egui_dock 0.22` (`#![deny(unsafe_code)]`, `ControlFlow::Wait` 0% idle CPU/GPU, Signal Forge v2 dark & Paper & Ink light themes) with optional `--no-default-features` headless compilation (zero GUI/GPU deps while keeping Rayon CPU `rustroad render` PNG/SVG intact). Features multi-revision **Stage Timeline Scrubber & Revision Delta** (`rev1..revN` displacement vectors & ECO highlights), lock-free `--watch` live tracking, **7 P&R analysis overlays** (Placement Density, Routing Congestion, IR-Drop & EM via `rustlayout.overlay.v1`, CTS tree & skew histogram, Timing critical paths, Macro dataflow/Pin-Plan flylines, Antenna/PinAccess markers), virtualized 100k+ object browser, bi-directional **`rusteda.focus.v1`** cross-probing (`RustLayout` / `RustSchem` / `RustEDA Studio`), interactive **512-step undo/redo Floorplan/Macro/Blockage/Pin-Slot editor** (`--base-rev` commit & `floorplan.json` export), and non-blocking `BackgroundJobs`. Measured on Apple M6 Metal (`3024×1964`, 600 frames): **P50 `1.40 ms` (`713 FPS`) at 100k cells** and **P50 `1.80 ms` (`556 FPS`) at 526k cells**, **`1.26–1.58 ms`** layer toggles, **`100.00%`** GPU/CPU IoU, and **`6.6–7.3 ms`** CPU rasterization on routed `ihp_picorv32_top` (`16.6k` cells / `188.3k` wires / `147.2k` vias).
 - **Unified Suite CLI, Self-Documenting Schemas & `--device auto`**: Exposes global `--device <auto|cpu|gpu|metal|cuda>` (default `auto`, honoring `$RUSTEDA_DEVICE`, guaranteed CPU fallback), `--threads 0`, `--format <text|json>`, case-insensitive `--pdk` aliases, and built-in `rustroad schema <floorplan|physical-config|routing-config|pdn-spec> [--json]` templates.
 
 ---
@@ -46,6 +47,7 @@ All measurements come from same-host Apple M6 (`12` cores, `32 GiB` UMA, `macOS 
 | **Large-scale `ir-drop` PCG** (`250k`-node PDN) | **92.7 ms** (Metal) | `305.9 ms` (12T) / `372.6 ms` (2T) CPU | **3.30× vs 12T · 4.02× vs 2T**, `1.11e-16 V` diff | **Apple M6 Metal GPU** |
 | **106k stdcells + 16 SRAMs** (`333k` w/ fillers) | **3.24 s place (4T)** | `≤ 8 GiB` scale gate | **540.5 MiB RSS**, bit-exact `1/2/4T` | **CPU (0% GPU)** |
 | **526k eq. cells hierarchical** (`20× 25k` `export-lef`) | **1.16 s top place** | `≤ 8 GiB` scale gate | **356.4 MiB RSS**, `42,466` PDN vias | **CPU (0% GPU)** |
+| **P&R GUI `bench`** (`100k` / `526k` cells, `3024×1964`, 600f) | **1.40 ms (`713 FPS`)** / **1.80 ms (`556 FPS`)** | `≤ 4.0 / ≤ 8.3 ms` gate | **`1.26–1.58 ms`** layer toggle, **`100.0%`** GPU/CPU IoU | **Apple M6 Metal GPU** |
 
 ---
 
@@ -76,6 +78,11 @@ target/release/rustroad --device auto resize --workspace ./ws --base-rev rev3 --
   --repair-drv --repair-setup --repair-hold --format json
 target/release/rustroad route --workspace ./ws --base-rev rev4 --config routing.json
 target/release/rustroad close-antenna --workspace ./ws --base-rev rev5 --pdk sky130 --routing-config routing.json --format json
+
+# Interactive P&R workbench (GUI enabled by default; build headless with --no-default-features)
+target/release/rustroad -w ./ws view --watch --watch-focus .rusteda/focus.json
+target/release/rustroad -w ./ws render --rev rev5 --heatmap congestion --theme paper-light --out chip.png --format json
+target/release/rustroad bench --synthetic-cells 100000 --synthetic-macros 16 --frames 600 --format json
 ```
 
 See [RTL-to-GDS Guide](docs/rtl2gds.md), [Architecture](docs/architecture.md), [Routing Convergence](docs/routing-convergence.md), and [Extraction](docs/extraction.md).
