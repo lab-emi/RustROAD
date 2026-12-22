@@ -84,7 +84,7 @@ impl From<DeviceArg> for DeviceChoice {
 #[command(
     name = "rustroad",
     version,
-    about = "Bounded clean-room physical-design workspace",
+    about = "Physical design workspace implemented in Rust",
     after_help = QUICK_START_HELP
 )]
 struct Cli {

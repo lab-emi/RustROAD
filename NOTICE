@@ -1,0 +1,24 @@
+RustROAD
+Copyright 2026 RustEDA contributors
+
+RustROAD project code is licensed under the Apache License, Version 2.0.
+
+# SERV source notices
+
+These files are inputs for the stretch verification design, from SERV revision
+`f200eb2ed7b69ac1c6b8eddd47654522aeee5ce8`. They are not RustEDA implementations.
+
+Most files carry Olof Kindgren's ISC notice; see `LICENSE` and each source
+header. `serv_compdec.v` instead carries Apache-2.0 and these upstream notices:
+
+- Copyright lowRISC contributors.
+- Copyright 2018 ETH Zurich and University of Bologna.
+- Adapted to SERV by @Abdulwadoodd during the spring 2022 LFX Mentorship program.
+
+Its Apache-2.0 license text is provided in `LICENSE.Apache-2.0`. The original
+source header and its `CREDITS.md` reference are retained verbatim.
+
+GUI builds use epaint_default_fonts. Retain the Hack, Google Noto Emoji,
+Canonical Ubuntu and John Slegers icon notices under third-party/epaint_default_fonts.
+
+See THIRD_PARTY_NOTICES.md for sources, credits and distribution limits.

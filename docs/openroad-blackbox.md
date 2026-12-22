@@ -1,4 +1,6 @@
-# OpenROAD: clean-room public-interface study with REA
+# OpenROAD: public-interface study with REA
+
+Set `REA_SCRIPT` to the installed path of the external script.
 
 Date: 2026-10-23. This is a bounded interface study, a small external placement
 oracle, and a RustROAD design proposal. It is not a reproduction of OpenROAD
@@ -99,7 +101,7 @@ of OpenROAD's internal implementation.
 The [global-placement user guide](https://openroad.readthedocs.io/en/latest/main/src/gpl/README.html)
 exposes timing and routability tradeoffs. RustROAD can define these as explicit
 objectives and budgets without copying the reference's numerical method. Start
-with a deterministic pure-Rust CPU reference, then measure SoA/CSR lowering,
+with a deterministic Rust CPU reference, then measure SoA/CSR lowering,
 iterations and synchronization before adding CUDA or Metal/Accelerate.
 
 The [detailed-placement contract](https://openroad.readthedocs.io/en/latest/main/src/dpl/README.html)
@@ -193,7 +195,7 @@ To reproduce a captured scenario with the observed cached REA runtime:
 ```sh
 ulimit -v 8388608
 /usr/bin/time -v timeout 60s \
-  node /home/cgao/.npm/_npx/a1722018f28f9df2/node_modules/rea-agents/scripts/rea.mjs \
+  node "$REA_SCRIPT" \
   capture-process evidence/rea/openroad-public-contract.scenario.json --json
 ```
 

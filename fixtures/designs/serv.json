@@ -1,7 +1,7 @@
 {
   "schema": "rustroad.design.v3",
   "name": "serv",
-  "description": "SERV bit-serial RV32I core with its register file (serv_rf_top, upstream f200eb2, ISC); stretch.",
+  "description": "SERV bit-serial RV32I core with its register file (serv_rf_top, upstream f200eb2). ISC for 17 files and Apache-2.0 for serv_compdec.v. See rtl/serv/NOTICE.md.",
   "top": "serv_rf_top",
   "rtl": [
     {

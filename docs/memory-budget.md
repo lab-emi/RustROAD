@@ -50,7 +50,7 @@ mkdir -p .work
 ulimit -v 8388608
 export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 RAYON_NUM_THREADS=2
 /usr/bin/time -v -o .work/test.time timeout 180s \
-  /home/cgao/.cargo/bin/cargo test --workspace
+  $HOME/.cargo/bin/cargo test --workspace
 ```
 
 This is a CPU-only 8 GiB virtual-address guard. Do not reuse it for CUDA/Metal

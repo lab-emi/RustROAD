@@ -34,7 +34,7 @@ rustroad check-latchup --gds chip.gds --pdk ihp-sg13g2 \
   --top chip --exclude-cell RAM --json
 ```
 
-The checker certifies continuous Manhattan distance to contacted tie points. LU.a also requires that every certified path stay inside its connected n-well domain. A named exclusion removes that subtree's target and tie shapes while keeping its well geometry. Custom `--rules` can use the format of the [IHP latch-up preset](../fixtures/pdk/ihp-latchup-rules.json). A layer role accepts a single purpose pair or an array of pairs. `--max-distance-dbu` overrides the preset distance. The GF180 and SKY130 presets set distance limits for the contacted-tie coverage check.
+The checker certifies continuous Manhattan distance to contacted tie points. LU.a also requires that every validated path stay inside its connected n-well domain. A named exclusion removes that subtree's target and tie shapes while keeping its well geometry. Custom `--rules` can use the format of the [IHP latch-up preset](../fixtures/pdk/ihp-latchup-rules.json). A layer role accepts a single purpose pair or an array of pairs. `--max-distance-dbu` overrides the preset distance. The GF180 and SKY130 presets set distance limits for the contacted-tie coverage check.
 
 ## Density
 

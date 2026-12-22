@@ -238,7 +238,7 @@ reversed or cut-layer limits are rejected.
    A* on the GCell grid; for `global_iterations` (20) rounds every net using
    an overflowed edge is ripped up and re-routed with cost
    `(1 + history/2 + 4 * round * overflow)`, history growing on overflowed
-   edges (negotiated congestion, clean-room). The dilated GCell set of each
+   edges (negotiated congestion). The dilated GCell set of each
    net (`guide_margin` 1) is its guide.
 4. **Detailed routing.** Nets in order of guide size. Each sink: A* from its
    escape top to the net's tree. A bounded spatial index finds the distance
@@ -486,7 +486,7 @@ final round every track design also goes through `scripts/rtl2gds.py`
 ## Reproduction
 
 ```sh
-export PATH=/home/cgao/.cargo/bin:$PATH; free -h
+export PATH=$HOME/.cargo/bin:$PATH; free -h
 systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=2G --setenv=PATH=$PATH \
   env CARGO_BUILD_JOBS=4 cargo build --release
 # manifests (only when RTL, profiles or the floorplan code change)

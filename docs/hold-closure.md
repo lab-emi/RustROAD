@@ -105,7 +105,7 @@ The input receipt records the schema hash. These additions retain the
 ## Delay-cell profiles (`fixtures/pdk/<pdk>-delay-cells.json`)
 
 `scripts/build_delay_cells.py` reads the three owner-fixed corner Liberty
-files with a clean-room Liberty group reader (`scripts/liberty_lite.py`).
+files with a Liberty group reader (`scripts/liberty_lite.py`).
 
 - Candidates are the cell policy's `post_synthesis_insertable.cts_hold` globs
   minus the clock-tree cells (`clkbuf*`, `clkinv*`), plus the logic buffers

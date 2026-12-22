@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Minimal, bounded Liberty group reader (clean-room, standard-format data only).
+"""Minimal, bounded Liberty group reader (standard-format data only).
 
 Only what the delay-cell profile needs: library units, lu_table_template
 groups and selected `cell` groups parsed into nested dicts. Cell groups are

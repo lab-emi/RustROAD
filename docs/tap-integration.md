@@ -108,12 +108,12 @@ reaches that side) was evaluated on the IHP Ibex layout and removed again
    comb, the ties of the neighbouring strips, 6.72 µm away across the
    p-substrate gap, certify a strip that has none. With the n-tie contacts of
    all 54 taps of one full-width strip removed, the certificate passed the
-   bridged copy and failed the unbridged copy (32 uncertified boxes, its report
+   bridged copy and failed the unbridged copy (32 unresolved boxes, its report
    cap). The IHP LU.a definition grows the ties inside the NWell
    (`ext_enlarge_inside`), so that strip violates it in both copies.
 2. **Its speed-up came from certifying less.** The certificate ran faster on
    the bridged layout (109 LU.a domains with targets instead of 251) only
-   because it then certified 143 strips as one domain.
+   because it then validated 143 strips as one domain.
 3. **It had no measured electrical benefit.** Each stub touched only the
    0.205 µm well overhang of its strip's edge WELLTAP, so a strip that loses
    that tap is cut off from the spine again, and the 0.84 µm wide, 956 µm long

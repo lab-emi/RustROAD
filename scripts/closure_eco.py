@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Timing-closure ECO planners of the track-recipe closure loop (clean-room).
+"""Timing-closure ECO planners of the track-recipe closure loop.
 
 Used by scripts/hold_closure.Flow (track recipe, `sizing_profile` set). Every
 planner reads RustSTA 0.4 JSON reports of the current layout (the timing

@@ -1,5 +1,7 @@
 # Integration fixes and dual-PDK requalification on the native GDS
 
+Set `RUSTROAD_ROOT` to the absolute path of this checkout.
+
 Stream b0, branch `feat/rtl2gds-b0` (from `feat/rtl2gds` b813c34), 2026-10-24.
 Scope is block/macro level: no pad ring, no seal ring; IR/EM/SI/OCV/CPPR are
 `unchecked`; density is reported separately and is never folded into DRC.
@@ -129,10 +131,10 @@ harness; no run above 4 GiB, so no scale lock.
 
 ```sh
 free -h
-export PATH=/home/cgao/.cargo/bin:$PATH
+export PATH=$HOME/.cargo/bin:$PATH
 systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=2G --setenv=PATH=$PATH \
   timeout 1200s cargo build -j 4 --release --workspace
-STA=/mnt/data2/cgao/git/RustROAD/.work/sta-signoff/bin
+STA=$RUSTROAD_ROOT/.work/sta-signoff/bin
 python3 scripts/verify_routing.py --workspace .work/runs/r1 --base-rev empty \
   --rustroad target/release/rustroad --rusteda $STA/rusteda --ruststa $STA/ruststa \
   --producer policy --signoff-reference

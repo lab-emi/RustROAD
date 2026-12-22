@@ -1,5 +1,7 @@
 # RTL-to-GDS on SKY130 and GF180 (`scripts/rtl2gds.py`)
 
+Set `RUSTROAD_ROOT` to the absolute path of this checkout.
+
 Current small-block qualification verdicts: [2026-10-25 closeout](closeout-2026-10-25.md).
 Receipts of earlier rounds (`docs/evidence/rtl2gds-*.json`) are historical
 evidence kept for reproducibility, not current benchmarks.
@@ -129,20 +131,20 @@ policy (GF180: those 10 families removed).
 ## How to run
 
 ```sh
-export PATH=/home/cgao/.cargo/bin:$PATH
+export PATH=$HOME/.cargo/bin:$PATH
 # Release binary (Rule 9: about 0.9 GiB, 4 jobs)
 systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=2G --setenv=PATH=$PATH \
   --setenv=CARGO_BUILD_JOBS=4 cargo build --release --locked --bins
 # Private copy of the pinned RustSTA pair (the shared directory is replaced by other streams)
 mkdir -p .work/tools/sta-gate
-cp /mnt/data2/cgao/git/RustROAD/.work/sta-signoff/bin/{rusteda,ruststa,SHA256SUMS} .work/tools/sta-gate/
+cp $RUSTROAD_ROOT/.work/sta-signoff/bin/{rusteda,ruststa,SHA256SUMS} .work/tools/sta-gate/
 (cd .work/tools/sta-gate && sha256sum -c SHA256SUMS)   # and equal to fixtures/flow/rtl2gds-tools.json
 # Owner-rule inputs (only after a Liberty, cell-policy, RTL or RustSTA-pin change; in this order)
 python3 scripts/derive_drv_dont_use.py && python3 scripts/cell_policy.py generate \
   --producer-receipt .work/tools/rustsys-c5ec23c.build.json && python3 scripts/build_sizing_profile.py
 python3 scripts/derive_clock_period.py --work .work/period-new --write     # --check to verify
 python3 scripts/scale_manifests.py --rustroad target/release/rustroad \
-  --rustsys /mnt/data2/cgao/git/RustROAD/.work/tools/rustsys-target/release/rustsys --design <name> ...
+  --rustsys $RUSTROAD_ROOT/.work/tools/rustsys-target/release/rustsys --design <name> ...
 python3 scripts/scale_manifests.py --refresh-manifest --design pipeline
 git commit ...                                 # manifests must be at HEAD (manifest_provenance)
 # One design, both PDKs, controls and determinism rebuild included

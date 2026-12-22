@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: lab-emi/RustSTA
-          ref: d568db88e8c9dc8d8908e7b2411389b60d148251
+          ref: 8753ffef5f6eb19af442593442b6aca0da81240c
           path: RustSTA
           persist-credentials: false
       - name: Replay grouped antenna repairs with the bounded verifier

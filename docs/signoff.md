@@ -1,5 +1,7 @@
 # Block-level foundry signoff harness
 
+Set `RUSTROAD_ROOT` to the absolute path of this checkout.
+
 This harness runs foundry DRC, antenna, density and LVS for RustROAD layouts on
 SkyWater 130 (`sky130_fd_sc_hd`, sky130A) and GlobalFoundries 180
 (`gf180mcu_fd_sc_mcu7t5v0`, gf180mcuD). The tools run as black boxes in one
@@ -518,14 +520,14 @@ definitive DRC failure still gives `failed`/exit 1.
 `29c83bbc…`). It was built with this command:
 
 ```
-CARGO_TARGET_DIR=/mnt/data2/cgao/git/RustROAD/.work/tools/rustsys-target cargo build --locked --offline --release -p rustsys-cli
+CARGO_TARGET_DIR=$RUSTROAD_ROOT/.work/tools/rustsys-target cargo build --locked --offline --release -p rustsys-cli
 ```
 
 The build ran under `systemd-run MemoryMax=8G` with 4 jobs. Neither the
 RustSys tree nor its targets were touched.
 
 **Producer pin.** The binary is
-`/mnt/data2/cgao/git/RustROAD/.work/tools/rustsys-target/release/rustsys`,
+`$RUSTROAD_ROOT/.work/tools/rustsys-target/release/rustsys`,
 sha256 `3de13b3a87deb103f89a3c7456ce9196ccdbf52fd145eab546c1c6e4732be4ae`,
 70,962,888 bytes. Compared with the gf180-audit binary `cded9f8b…`:
 
@@ -625,7 +627,7 @@ The script covers:
 All container runs use a 4 GiB cap (2 GiB for probes; the OOM control
 deliberately uses 24 MiB). The Rust worktree checks (`cargo build --release`,
 `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test
---workspace`) run with `PATH=/home/cgao/.cargo/bin` first (the host
+--workspace`) run with `PATH=$HOME/.cargo/bin` first (the host
 `/usr/bin/rustc` 1.93.1 fails with E0514) under `systemd-run MemoryMax=8G`,
 see `.work/build-check.sh`.
 

@@ -398,4 +398,4 @@ the reference helpers; `tests/fixtures/steps/generate.py` regenerates them.
 
 ## Measurements
 
-All current end-to-end and per-stage physical design measurements are published strictly from **same-host Apple M6** runs (`12` logical cores, `32 GiB` UMA, `macOS 27.3 arm64`, `0` Python subprocesses, `0% GPU / 100% CPU`) in [Development Status](development-status.md) and the [Apple M6 Same-Host Multi-Design Benchmark](https://lab-emi.github.io/RustEDA/benchmarks/multi-design/). Earlier 4-vCPU Linux Xeon Python-vs-native transition timings have been retired now that the entire flow runs with `0` Python subprocesses.
+The compiled native flow needs no Python during execution. Fixture generation and repository setup still use Python. See [the comparison limits](development-status.md).
