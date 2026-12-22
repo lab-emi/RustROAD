@@ -13,6 +13,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  antenna-lineage:
+    # The independent verifier installs a process-wide Linux RLIMIT_AS before
+    # reading evidence. Exercise the accepted session and all rejection codes.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: RustROAD
+          persist-credentials: false
+      # Cargo resolves the resizer's sibling dependency for the whole workspace.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: lab-emi/RustSTA
+          ref: d568db88e8c9dc8d8908e7b2411389b60d148251
+          path: RustSTA
+          persist-credentials: false
+      - name: Replay grouped antenna repairs with the bounded verifier
+        working-directory: RustROAD
+        run: cargo test --locked -p rustroad-antenna-verify --test review_reference -- --test-threads=1
+
   python-helpers:
     runs-on: ubuntu-latest
     timeout-minutes: 5
