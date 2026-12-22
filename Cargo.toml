@@ -25,10 +25,10 @@ rustrcx-core = { git = "https://github.com/lab-emi/RustRCX.git", rev = "1fcbe1f2
 rustrcx-formats = { git = "https://github.com/lab-emi/RustRCX.git", rev = "1fcbe1f2566baad509b0239cdc036deaac734eda" }
 rustspice-core = { git = "https://github.com/lab-emi/RustSpice.git", rev = "5958829ab3272c4c7b7229b1ef3ac4a2998d763f" }
 rustspice-solver = { git = "https://github.com/lab-emi/RustSpice.git", rev = "5958829ab3272c4c7b7229b1ef3ac4a2998d763f" }
-rusteda-core = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "c984e26d40d5d1454f9704842bc3f93453384760" }
-rusteda-formats = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "c984e26d40d5d1454f9704842bc3f93453384760" }
-rusteda-workspace = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "c984e26d40d5d1454f9704842bc3f93453384760" }
-rusteda-compute = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "c984e26d40d5d1454f9704842bc3f93453384760", features = ["metal"] }
+rusteda-core = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "66f2a72f422b8f8d5ed8f8e33e73bf9a2988b77e" }
+rusteda-formats = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "66f2a72f422b8f8d5ed8f8e33e73bf9a2988b77e" }
+rusteda-workspace = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "66f2a72f422b8f8d5ed8f8e33e73bf9a2988b77e" }
+rusteda-compute = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "66f2a72f422b8f8d5ed8f8e33e73bf9a2988b77e", features = ["metal"] }
 serde = { version = "=1.0.228", features = ["derive", "rc"] }
 serde_json = { version = "=1.0.157", features = ["raw_value"] }
 thiserror = "=2.0.18"
