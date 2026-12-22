@@ -2673,10 +2673,38 @@ fn clock_tree_steps_behind_single_clock_root_inverter() {
     fs::write(&f.sources.cell_lef, lef).unwrap();
     f.import().unwrap();
     place(&f.workspace, "rev1", &limits()).unwrap();
-    rustroad_workspace::clock::synthesize(&f.workspace, "rev2", &limits()).unwrap();
+    assert!(rustroad_workspace::clock::synthesize(&f.workspace, "rev2", &limits()).is_err());
+    let liberty = f.root.join("cells.lib");
+    let synth = || {
+        rustroad_workspace::clock::synthesize_with_liberty(
+            &f.workspace,
+            "rev2",
+            &limits(),
+            None,
+            Some(&liberty),
+        )
+    };
+    for function in ["0", "A ^ A", "B", "!(A)"] {
+        fs::write(
+            &liberty,
+            format!(
+                r#"library (test) {{ cell (INV) {{
+            pin(A) {{ direction : input; }}
+            pin(Y) {{ direction : output; function : "{function}"; }}
+        }} }}"#
+            ),
+        )
+        .unwrap();
+        if function == "!(A)" {
+            synth().unwrap();
+        } else {
+            assert!(synth().is_err());
+        }
+    }
     let snapshot = read(&f.workspace, &limits()).unwrap();
     let bundle = snapshot.metadata().physical.as_ref().unwrap();
     let report = bundle.clock_tree.as_ref().unwrap();
+    assert!(report.root_function.as_ref().unwrap().inverted);
     assert_eq!(report.root_net.as_deref(), Some("n0"));
     assert_eq!(report.sinks.len(), 3);
     // Inverter remains wired clk -> n0, and clock buffers tap n0 (never bypassing clk).

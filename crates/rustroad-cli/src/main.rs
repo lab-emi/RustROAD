@@ -255,6 +255,9 @@ enum Command {
         /// Strict primary-clock SDC; unsupported timing semantics fail explicitly.
         #[arg(long)]
         sdc: Option<PathBuf>,
+        /// Standard-cell Liberty used to prove an inferred clock-root buffer/inverter.
+        #[arg(long)]
+        liberty: Option<PathBuf>,
     },
     /// Bounded obstacle-aware routing with explicit technology and search limits.
     Route {
@@ -1277,14 +1280,17 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             &out_base_rev,
             &limits,
         )?),
-        Command::ClockTree { base_rev, sdc } => {
-            emit(&rustroad_workspace::clock::synthesize_with_sdc(
-                &workspace,
-                &base_rev,
-                &limits,
-                sdc.as_deref(),
-            )?)
-        }
+        Command::ClockTree {
+            base_rev,
+            sdc,
+            liberty,
+        } => emit(&rustroad_workspace::clock::synthesize_with_liberty(
+            &workspace,
+            &base_rev,
+            &limits,
+            sdc.as_deref(),
+            liberty.as_deref(),
+        )?),
         Command::Route {
             base_rev,
             config,
@@ -1342,7 +1348,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         rustroad_workspace::netlist_export::SupplyMode::Logical,
                         &rustroad_workspace::netlist_export::ExportLimits {
                             verilog: syntax,
-                            memory_mib: 512,
+                            memory_mib: routing_export_memory_mib(Some(config.as_path())),
                             max_work: 50_000_000,
                         },
                         &mut output,
@@ -1691,6 +1697,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             out_def,
             out_verilog,
         } => {
+            let export_mem_mib = routing_export_memory_mib(routing_config.as_deref());
             let report = rustroad_workspace::antenna::close_antenna(
                 &workspace,
                 &base_rev,
@@ -1729,7 +1736,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         rustroad_workspace::netlist_export::SupplyMode::Logical,
                         &rustroad_workspace::netlist_export::ExportLimits {
                             verilog: syntax,
-                            memory_mib: 512,
+                            memory_mib: export_mem_mib,
                             max_work: 50_000_000,
                         },
                         &mut output,
@@ -1888,10 +1895,39 @@ fn main() {
     }
 }
 
+/// Honor `track_router.memory_mib` (or top-level `memory_mib`) from the routing config JSON
+/// for the post-route Verilog export (falling back to 2048 MiB when absent, clamped to `netlist_export` bounds).
+fn routing_export_memory_mib(config_path: Option<&std::path::Path>) -> u64 {
+    let from_cfg = config_path
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|txt| serde_json::from_str::<serde_json::Value>(&txt).ok())
+        .and_then(|val| {
+            val.get("track_router")
+                .and_then(|tr| tr.get("memory_mib"))
+                .and_then(serde_json::Value::as_u64)
+                .or_else(|| val.get("memory_mib").and_then(serde_json::Value::as_u64))
+        });
+    from_cfg.unwrap_or(2048).clamp(512, 65536)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn routing_export_memory_mib_reads_nested_track_router_budget() {
+        let dir = std::env::temp_dir().join(format!("rustroad_mem_cfg_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let nested = dir.join("nested.json");
+        std::fs::write(&nested, r#"{"track_router":{"memory_mib":8192}}"#).unwrap();
+        assert_eq!(routing_export_memory_mib(Some(&nested)), 8192);
+        let top = dir.join("top.json");
+        std::fs::write(&top, r#"{"memory_mib":4096}"#).unwrap();
+        assert_eq!(routing_export_memory_mib(Some(&top)), 4096);
+        assert_eq!(routing_export_memory_mib(None), 2048);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn receipt_writes_require_an_explicit_base_revision() {

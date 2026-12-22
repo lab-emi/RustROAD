@@ -1,5 +1,7 @@
 //! Bounded level-balanced clock-buffer topology. No routed/skew claim.
 //! State and work estimates were recorded in docs/tap-budget.md before this pass.
+mod liberty;
+
 use crate::pdk::PhysicalBundle;
 use crate::{Error, Result, Stage, Summary};
 use rustroad_core::connectivity::{Direction, PinOwner};
@@ -486,7 +488,27 @@ pub struct ClockReport {
     /// root inverter/buffer (e.g. synthesized `negedge clk` on a posedge-only PDK).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_net: Option<String>,
+    /// Proven polarity and source of an automatically inferred root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_function: Option<RootFunction>,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootFunction {
+    pub cell: String,
+    pub inverted: bool,
+    pub liberty_sha256: String,
+}
+
+struct RootCandidate<'a> {
+    net: u32,
+    name: String,
+    cell: &'a str,
+    input: &'a str,
+    output: &'a str,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClockConstraintBinding {
@@ -577,11 +599,11 @@ pub(crate) fn root_net(bundle: &PhysicalBundle, cfg: &ClockConfig) -> Result<u32
 /// cell (for example, an inverter synthesized for `negedge clk`) whose output
 /// net is a single-driver internal scalar wire feeding clock sinks, return that
 /// internal net and its wire name.
-fn single_driver_clock_gate_root(
-    bundle: &PhysicalBundle,
+fn single_driver_clock_gate_root<'a>(
+    bundle: &'a PhysicalBundle,
     cfg: &ClockConfig,
     port_root: u32,
-) -> Option<(u32, String)> {
+) -> Option<RootCandidate<'a>> {
     let mut only_receiver: Option<(usize, usize)> = None;
     for pin in &bundle.connectivity.pins {
         if pin.net != Some(port_root) {
@@ -632,7 +654,6 @@ fn single_driver_clock_gate_root(
         return None;
     }
     let out_term = output_term?;
-    let _ = in_term;
     let out_net = bundle.connectivity.pins.iter().find_map(|pin| {
         matches!(
             pin.owner,
@@ -684,7 +705,13 @@ fn single_driver_clock_gate_root(
         .iter()
         .find(|a| wire_names.contains(a.as_str()) && rustroad_core::valid_object_name(a))?
         .clone();
-    Some((out_net, net_name))
+    Some(RootCandidate {
+        net: out_net,
+        name: net_name,
+        cell: &gate_master.name,
+        input: &gate_master.pins[in_term].name,
+        output: &gate_master.pins[out_term].name,
+    })
 }
 fn master<'a>(
     bundle: &'a PhysicalBundle,
@@ -938,6 +965,18 @@ pub fn synthesize_with_sdc(
     limits: &Limits,
     sdc: Option<&Path>,
 ) -> Result<Summary> {
+    synthesize_with_liberty(path, base_rev, limits, sdc, None)
+}
+
+/// Automatic traversal behind a single clock root requires a Liberty function.
+/// Explicitly configured internal clocks can also be driven by multi-input gates.
+pub fn synthesize_with_liberty(
+    path: &Path,
+    base_rev: &str,
+    limits: &Limits,
+    sdc: Option<&Path>,
+    liberty: Option<&Path>,
+) -> Result<Summary> {
     let lock = crate::lock(path, false, true)?;
     let current = crate::head(path)?;
     crate::check_base(base_rev, &current)?;
@@ -1006,11 +1045,23 @@ pub fn synthesize_with_sdc(
     // inverter synthesized for `negedge clk` on a posedge-only library), step
     // behind that cell so the clock tree balances its output net while
     // preserving the clock inversion.
+    let mut root_function = None;
     let (root, root_signal, discovered_root_net) = if cfg.root_net.is_none() {
-        if let Some((internal_net, internal_name)) =
-            single_driver_clock_gate_root(bundle, &cfg, port_root)
-        {
-            (internal_net, internal_name.clone(), Some(internal_name))
+        if let Some(candidate) = single_driver_clock_gate_root(bundle, &cfg, port_root) {
+            let path = liberty.ok_or_else(|| {
+                fail(
+                    "automatic clock root requires --liberty to verify buffer or inverter function",
+                )
+            })?;
+            let (text, source) = crate::pdk::read_input(path, 128 << 20, "cts_liberty")?;
+            let inverted =
+                liberty::root_inverted(&text, candidate.cell, candidate.input, candidate.output)?;
+            root_function = Some(RootFunction {
+                cell: candidate.cell.into(),
+                inverted,
+                liberty_sha256: source.sha256,
+            });
+            (candidate.net, candidate.name.clone(), Some(candidate.name))
         } else {
             (port_root, cfg.port.clone(), None)
         }
@@ -1265,6 +1316,7 @@ pub fn synthesize_with_sdc(
         root_at_driver: false,
         leaf_masters: BTreeMap::new(),
         root_net: discovered_root_net,
+        root_function,
     });
     let mut root_seeded = false;
     if cfg.clustering == ClockClustering::Hilbert

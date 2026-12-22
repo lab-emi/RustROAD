@@ -231,10 +231,26 @@ fn render_rejects_bad_requests_with_coded_errors() {
 
 #[cfg(feature = "gui")]
 #[test]
+fn bench_rejects_cpu_and_excess_macros_before_gpu_setup() {
+    let cpu = coded_failure(&run(cli().args(["--device", "cpu", "bench", "--json"])));
+    assert_eq!(cpu["code"], "INVALID_ARGUMENT");
+    let huge = coded_failure(&run(cli().args([
+        "bench",
+        "--synthetic-macros",
+        "65537",
+        "--json",
+    ])));
+    assert_eq!(huge["code"], "BUDGET_EXCEEDED");
+}
+
+#[cfg(feature = "gui")]
+#[test]
 fn bench_reports_gpu_frame_times_or_a_coded_gpu_error() {
     let out = run(cli().args([
         "bench",
         "--json",
+        "--seed",
+        "749",
         "--synthetic-cells",
         "2000",
         "--synthetic-macros",
@@ -251,6 +267,7 @@ fn bench_reports_gpu_frame_times_or_a_coded_gpu_error() {
         assert_eq!(r["schema"], "rusteda.v1");
         assert_eq!(r["command"], "bench");
         assert_eq!(r["source"], "synthetic");
+        assert_eq!(r["seed"], 749);
         assert_eq!(r["report"]["frames"], 5);
         assert!(
             r["report"]["cell_count"]

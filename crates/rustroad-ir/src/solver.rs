@@ -243,6 +243,30 @@ pub fn solve(
     )
 }
 
+fn automatic_solver(
+    nodes: usize,
+    dim: usize,
+    max_direct_nodes: usize,
+    bandwidth: usize,
+    device: DeviceChoice,
+    gpu_selected: bool,
+) -> IrSolverKind {
+    // The direct-solve budget applies to unknowns, after removing fixed sources.
+    // The GPU crossover applies to the whole mesh, including the boundary size.
+    let explicit_gpu = matches!(
+        device,
+        DeviceChoice::Gpu | DeviceChoice::Metal | DeviceChoice::Cuda
+    );
+    if dim > max_direct_nodes
+        || (gpu_selected && (explicit_gpu || nodes >= DIRECT_THRESHOLD))
+        || (nodes > DIRECT_THRESHOLD && bandwidth > NARROW_BANDWIDTH)
+    {
+        IrSolverKind::Pcg
+    } else {
+        IrSolverKind::Klu
+    }
+}
+
 /// Like [`solve`], with explicit accelerator selection (`--device cpu|gpu|auto|metal|cuda`).
 ///
 /// When GPU execution is selected for sparse Laplacian PCG, the symmetric conductance
@@ -297,20 +321,14 @@ pub fn solve_with_device(
         IrSolverKind::Auto => {
             let decision = select_device(device, &pcg_profile)
                 .map_err(|e| IrError::new(e.envelope_code(InputOrigin::Lowered), e.to_string()))?;
-            let explicit_gpu = matches!(
+            let kind = automatic_solver(
+                mesh.nodes.len(),
+                dim,
+                limits.max_direct_nodes,
+                network.bandwidth,
                 device,
-                DeviceChoice::Gpu | DeviceChoice::Metal | DeviceChoice::Cuda
+                decision.uses_gpu(),
             );
-            let kind = if dim > limits.max_direct_nodes
-                || (decision.uses_gpu() && (explicit_gpu || mesh.nodes.len() > DIRECT_THRESHOLD))
-            {
-                IrSolverKind::Pcg
-            } else if mesh.nodes.len() <= DIRECT_THRESHOLD || network.bandwidth <= NARROW_BANDWIDTH
-            {
-                IrSolverKind::Klu
-            } else {
-                IrSolverKind::Pcg
-            };
             let decision = if kind == IrSolverKind::Klu {
                 select_device(DeviceChoice::Cpu, &WorkloadProfile::serial_or_io(threads)).ok()
             } else {
@@ -762,4 +780,24 @@ fn transient(
         solve_ms: start.elapsed().as_secs_f64() * 1_000.0,
         peak_branch_currents,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_gpu_crossover_includes_250k_and_respects_the_direct_budget() {
+        let choose =
+            |nodes, gpu| automatic_solver(nodes, nodes - 1, 250_000, 10, DeviceChoice::Auto, gpu);
+        assert_eq!(choose(249_999, true), IrSolverKind::Klu);
+        assert_eq!(choose(250_000, true), IrSolverKind::Pcg);
+        assert_eq!(choose(250_001, true), IrSolverKind::Pcg);
+        assert_eq!(choose(250_000, false), IrSolverKind::Klu);
+        assert_eq!(choose(250_002, false), IrSolverKind::Pcg);
+        assert_eq!(
+            automatic_solver(100, 99, 250_000, 10, DeviceChoice::Metal, true),
+            IrSolverKind::Pcg
+        );
+    }
 }

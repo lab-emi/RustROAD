@@ -3122,7 +3122,7 @@ dependencies = [
 [[package]]
 name = "rusteda-compute"
 version = "0.1.0"
-source = "git+https://github.com/lab-emi/RustEDA-Common.git?rev=ed184675a2e07c61957e2b392c5c937ff0581de7#ed184675a2e07c61957e2b392c5c937ff0581de7"
+source = "git+https://github.com/lab-emi/RustEDA-Common.git?rev=dffaf80568224453190cf0b348cde9786b86f989#dffaf80568224453190cf0b348cde9786b86f989"
 dependencies = [
  "bytemuck",
  "rayon",
@@ -3132,7 +3132,7 @@ dependencies = [
 [[package]]
 name = "rusteda-core"
 version = "0.1.0"
-source = "git+https://github.com/lab-emi/RustEDA-Common.git?rev=ed184675a2e07c61957e2b392c5c937ff0581de7#ed184675a2e07c61957e2b392c5c937ff0581de7"
+source = "git+https://github.com/lab-emi/RustEDA-Common.git?rev=dffaf80568224453190cf0b348cde9786b86f989#dffaf80568224453190cf0b348cde9786b86f989"
 dependencies = [
  "bytemuck",
  "rustc-hash 2.1.2",
@@ -3141,7 +3141,7 @@ dependencies = [
 [[package]]
 name = "rusteda-formats"
 version = "0.1.0"
-source = "git+https://github.com/lab-emi/RustEDA-Common.git?rev=ed184675a2e07c61957e2b392c5c937ff0581de7#ed184675a2e07c61957e2b392c5c937ff0581de7"
+source = "git+https://github.com/lab-emi/RustEDA-Common.git?rev=dffaf80568224453190cf0b348cde9786b86f989#dffaf80568224453190cf0b348cde9786b86f989"
 dependencies = [
  "flate2",
  "rayon",
@@ -3155,7 +3155,7 @@ dependencies = [
 [[package]]
 name = "rusteda-workspace"
 version = "0.1.0"
-source = "git+https://github.com/lab-emi/RustEDA-Common.git?rev=ed184675a2e07c61957e2b392c5c937ff0581de7#ed184675a2e07c61957e2b392c5c937ff0581de7"
+source = "git+https://github.com/lab-emi/RustEDA-Common.git?rev=dffaf80568224453190cf0b348cde9786b86f989#dffaf80568224453190cf0b348cde9786b86f989"
 dependencies = [
  "bytemuck",
  "memmap2",

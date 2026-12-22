@@ -538,6 +538,11 @@ pub(crate) fn run_bench(
     limits: &Limits,
     ctx: RunContext,
 ) -> CmdResult {
+    if ctx.device == DeviceChoice::Cpu {
+        return Err(
+            "INVALID_ARGUMENT: bench measures GPU frame times and cannot use --device cpu".into(),
+        );
+    }
     check_extent(args.width, args.height)?;
     if !(1..=1_000_000).contains(&args.frames) {
         return Err("INVALID_ARGUMENT: --frames must be 1..=1000000".into());
@@ -549,10 +554,19 @@ pub(crate) fn run_bench(
             "workspace",
         ),
         None => {
-            if args.synthetic_cells > limits.max_cells {
+            const MAX_SYNTHETIC_MACROS: usize = 65_536;
+            let macro_limit = MAX_SYNTHETIC_MACROS.min(limits.max_cells);
+            if args.synthetic_macros > macro_limit {
                 return Err(format!(
-                    "BUDGET_EXCEEDED: --synthetic-cells {} exceeds --max-cells {}",
-                    args.synthetic_cells, limits.max_cells
+                    "BUDGET_EXCEEDED: --synthetic-macros {} exceeds {macro_limit}",
+                    args.synthetic_macros
+                )
+                .into());
+            }
+            if args.synthetic_cells > limits.max_cells - args.synthetic_macros {
+                return Err(format!(
+                    "BUDGET_EXCEEDED: --synthetic-cells {} plus --synthetic-macros {} exceeds --max-cells {}",
+                    args.synthetic_cells, args.synthetic_macros, limits.max_cells
                 )
                 .into());
             }
@@ -578,6 +592,7 @@ pub(crate) fn run_bench(
             "command": "bench",
             "status": "ok",
             "source": source,
+            "seed": workspace.is_none().then_some(args.seed),
             "design": scene.design_name,
             "revision": scene.revision,
             "theme": theme,
