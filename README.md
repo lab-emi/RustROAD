@@ -15,7 +15,9 @@ Physical implementation, implemented in Rust. Place cells, build clock trees, ro
 
 ## Scope
 
-In the December four-design campaign, cell area increased by 3.7% to 13.9% and via counts increased by 9.2% to 79.2% relative to our OpenROAD-based recipe. Wire length ranged from 7.0% shorter to 46.7% longer. The recipe omitted post-route repairs and margins. One design failed strict equivalence and electrical coverage was partial.
+<!-- facts:RustROAD -->
+In the December campaign, cell area increased by +3.7% to +13.9% and via counts increased by +9.2% to +79.2%. Wire length changed by −7.0% to +46.7%. The two recipes differed and timing coverage was partial. See the [complete comparison](https://lab-emi.github.io/RustEDA/benchmarks/multi-design/).
+<!-- /facts:RustROAD -->
 
 Inspect congestion and unconnected nets. Review antenna and timing after routing.
 
