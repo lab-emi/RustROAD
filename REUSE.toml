@@ -22,6 +22,13 @@ precedence = "closest"
 SPDX-FileCopyrightText = "2026 RustEDA contributors"
 SPDX-License-Identifier = "Apache-2.0"
 
+# Generated from the two-buffer test and RustSTA's synthetic power library.
+[[annotations]]
+path = "crates/rustroad-cli/tests/fixtures/ir-power.rbin"
+precedence = "closest"
+SPDX-FileCopyrightText = ["2026 RustEDA contributors", "2026 RustSTA contributors"]
+SPDX-License-Identifier = "Apache-2.0"
+
 [[annotations]]
 path = "third-party/epaint_default_fonts/OFL.txt"
 precedence = "override"
