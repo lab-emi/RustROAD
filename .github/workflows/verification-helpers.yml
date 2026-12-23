@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: lab-emi/RustSTA
-          ref: a935e4e6a936d23658893e7e1385d140f1a04608
+          ref: 66e440bf1f1e9c855991a871266e4bce141b8991
           path: RustSTA
           persist-credentials: false
       - name: Run the README example without a PDK

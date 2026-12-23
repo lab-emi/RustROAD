@@ -1,0 +1,65 @@
+version = 1
+
+# Keep process fixtures and imported evidence outside this code annotation.
+[[annotations]]
+path = [
+    ".gitignore", ".github/workflows/*", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
+    "README.md", "NOTICE", "THIRD_PARTY_NOTICES.md", "crates/**/Cargo.toml", "crates/**/*.rs",
+    "docs/**/*.md", "docs/assets/*.svg", "docs/assets/*.gif", ".gitattributes", "deny.toml",
+    "scripts/**/*.py", "scripts/**/*.sh", "scripts/**/*.tcl", "scripts/**/*.md",
+    "scripts/requirements-verification.txt", "third-party/pdk-fixtures.csv",
+    "third-party/epaint_default_fonts/*SHA256SUMS",
+    "crates/rustroad-flow/tests/fixtures/steps/**",
+    "crates/rustroad-ir/README.md", "crates/rustroad-pyjson/tests/fixtures/generate.py",
+    "crates/rustroad-pyjson/tests/fixtures/floats.txt",
+    "crates/rustroad-pyjson/tests/fixtures/*.json", "fixtures/designs/*.json",
+    "fixtures/designs/*/*.json", "fixtures/designs/*/*.sdc",
+    "fixtures/designs/rtl/PROVENANCE.md", "fixtures/designs/rtl/serv/NOTICE.md",
+    "fixtures/designs/rtl/dense/*", "fixtures/flow/*.json", "fixtures/flow/*.sdc",
+    "fixtures/flow/pipeline.v", "fixtures/flow/lane_smoke.sv",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 RustEDA contributors"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = "third-party/epaint_default_fonts/OFL.txt"
+precedence = "override"
+SPDX-FileCopyrightText = "2013 Google Inc."
+SPDX-License-Identifier = "OFL-1.1"
+
+[[annotations]]
+path = "third-party/epaint_default_fonts/UFL.txt"
+precedence = "override"
+SPDX-FileCopyrightText = "2011 Canonical Ltd."
+SPDX-License-Identifier = "Ubuntu-font-1.0"
+
+[[annotations]]
+path = "third-party/epaint_default_fonts/Hack-Regular.txt"
+precedence = "override"
+SPDX-FileCopyrightText = "2018 Source Foundry Authors and 2003 Bitstream, Inc."
+SPDX-License-Identifier = "LicenseRef-Hack"
+
+[[annotations]]
+path = "third-party/epaint_default_fonts/emoji-icon-font-mit-license.txt"
+precedence = "override"
+SPDX-FileCopyrightText = "2014 John Slegers"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "third-party/epaint_default_fonts/egui-icons.txt"
+precedence = "override"
+SPDX-FileCopyrightText = "2014 John Slegers and the egui contributors"
+SPDX-License-Identifier = "MIT"
+
+# RustSys project fixtures only. The SERV sources retain their own ISC and Apache headers.
+[[annotations]]
+path = [
+    "fixtures/designs/rtl/alu/*.sv", "fixtures/designs/rtl/counter/*.sv",
+    "fixtures/designs/rtl/fifo/*.sv", "fixtures/designs/rtl/mult/*.sv",
+    "fixtures/designs/rtl/regfile/*.sv", "fixtures/designs/rtl/rv_core/*.sv",
+    "fixtures/designs/rtl/uart_tx/*.sv",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 RustSys contributors"
+SPDX-License-Identifier = "Apache-2.0"
