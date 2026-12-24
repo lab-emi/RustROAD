@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use clap::{Parser, Subcommand, ValueEnum};
 use rusteda_compute::device::DeviceChoice;
 use rustroad_core::Limits;
@@ -249,7 +250,11 @@ enum Command {
         out_base_rev: String,
     },
     /// Build a bounded level-balanced clock-buffer topology, then replace placement.
+    #[command(visible_alias = "cts")]
     ClockTree {
+        /// Prohibited clock cells. Repeat or comma-separate names and * or ? globs.
+        #[arg(long, value_delimiter = ',')]
+        dont_use: Vec<String>,
         #[arg(long)]
         base_rev: String,
         /// Strict primary-clock SDC; unsupported timing semantics fail explicitly.
@@ -1284,12 +1289,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             base_rev,
             sdc,
             liberty,
-        } => emit(&rustroad_workspace::clock::synthesize_with_liberty(
+            dont_use,
+        } => emit(&rustroad_workspace::clock::synthesize_with_dont_use(
             &workspace,
             &base_rev,
             &limits,
             sdc.as_deref(),
             liberty.as_deref(),
+            &dont_use,
         )?),
         Command::Route {
             base_rev,
@@ -2011,6 +2018,35 @@ mod tests {
             assert!(!source.exists());
         }
     }
+    #[test]
+    fn cts_and_resize_accept_repeated_and_comma_separated_dont_use() {
+        for command in ["resize", "clock-tree", "cts"] {
+            let mut args = vec![
+                "rustroad",
+                command,
+                "--base-rev",
+                "rev1",
+                "--dont-use",
+                "*probe*,*_lp*",
+                "--dont-use",
+                "sg13g2_sighold",
+            ];
+            if command == "resize" {
+                args.extend(["--lib", "tt=tt.lib", "--sdc", "top.sdc"]);
+            }
+            let parsed = Cli::command().try_get_matches_from(args).unwrap();
+            let patterns = parsed
+                .subcommand()
+                .unwrap()
+                .1
+                .get_many::<String>("dont_use")
+                .unwrap()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            assert_eq!(patterns, ["*probe*", "*_lp*", "sg13g2_sighold"]);
+        }
+    }
+
     #[test]
     fn command_shape_accepts_workspace_after_subcommand() {
         Cli::command().debug_assert();

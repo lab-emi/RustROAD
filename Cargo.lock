@@ -3195,7 +3195,6 @@ dependencies = [
 [[package]]
 name = "rustrcx-core"
 version = "0.1.0"
-source = "git+https://github.com/lab-emi/RustRCX.git?rev=1fcbe1f2566baad509b0239cdc036deaac734eda#1fcbe1f2566baad509b0239cdc036deaac734eda"
 dependencies = [
  "rayon",
  "serde",
@@ -3207,7 +3206,6 @@ dependencies = [
 [[package]]
 name = "rustrcx-formats"
 version = "0.1.0"
-source = "git+https://github.com/lab-emi/RustRCX.git?rev=1fcbe1f2566baad509b0239cdc036deaac734eda#1fcbe1f2566baad509b0239cdc036deaac734eda"
 dependencies = [
  "rayon",
  "rustrcx-core",

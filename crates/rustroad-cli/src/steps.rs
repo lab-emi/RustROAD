@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! File-only flow steps (`rustroad_flow::steps`): no RustROAD workspace is
 //! opened by this process; a step that needs engine work runs the pinned
 //! executables named in its inputs.
@@ -98,9 +99,9 @@ pub enum StepCommand {
         /// `--magic-extract`) are absolute paths.
         #[arg(long)]
         pdk_root: PathBuf,
-        /// `openrcx-pdk` is qualified for `ihp` only.
-        #[arg(long, value_parser = ["magic", "openrcx-pdk"], default_value = "magic")]
-        resistance_model: String,
+        /// Defaults to openrcx-pdk for nominal IHP and magic elsewhere.
+        #[arg(long, value_parser = ["magic", "openrcx-pdk"])]
+        resistance_model: Option<String>,
         /// Calibration table instead of the PDK's per-corner rules.
         #[arg(long)]
         rules: Option<PathBuf>,
@@ -208,6 +209,14 @@ pub fn run(command: StepCommand) -> Result<(), Box<dyn std::error::Error>> {
             out,
         } => {
             let pdk_key = pdk.rc_profile_key();
+            let resistance_model =
+                resistance_model
+                    .as_deref()
+                    .unwrap_or(if pdk_key == "ihp" && corner == "nom" {
+                        "openrcx-pdk"
+                    } else {
+                        "magic"
+                    });
             let rules = rules.as_deref().map(text).transpose()?;
             let technology_lef = technology_lef.as_deref().map(text).transpose()?;
             let magic = magic.as_deref().map(text).transpose()?;
@@ -216,7 +225,7 @@ pub fn run(command: StepCommand) -> Result<(), Box<dyn std::error::Error>> {
                 pdk: pdk_key,
                 corner: &corner,
                 pdk_root: text(&pdk_root)?,
-                model: steps::rc_profile::ResistanceModel::parse(&resistance_model)?,
+                model: steps::rc_profile::ResistanceModel::parse(resistance_model)?,
                 rules_override: rules,
                 technology_lef,
                 magic,

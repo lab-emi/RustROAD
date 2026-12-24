@@ -364,6 +364,19 @@ pub(super) struct DiodeTrial {
     pub nets: Vec<String>,
 }
 
+// A rail tie also has a router-only pseudo-driver after the real pin
+// table. Its revision-local escape cannot belong to an inserted diode.
+fn diode_escape_pin(
+    pins: &[rustroad_core::connectivity::Connection],
+    pin: u32,
+    first_diode: usize,
+) -> Option<u32> {
+    match pins.get(pin as usize)?.owner {
+        PinOwner::Instance { instance, .. } if instance as usize >= first_diode => Some(pin),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prior_routes(
     old_design: &rustroad_core::Design,
@@ -452,10 +465,7 @@ fn prior_routes(
     prior.preserve_escape_pins = input
         .terminals
         .iter()
-        .filter_map(|t| match trial.connectivity.pins[t.pin as usize].owner {
-            PinOwner::Instance { instance, .. } if instance as usize >= first_diode => Some(t.pin),
-            _ => None,
-        })
+        .filter_map(|t| diode_escape_pin(&trial.connectivity.pins, t.pin, first_diode))
         .collect();
     prior.escape_cache = escape_cache;
     prior
@@ -709,4 +719,25 @@ pub(super) fn try_insert(
         count: plan.operations.len(),
         nets,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustroad_core::connectivity::Connection;
+
+    #[test]
+    fn inserted_diode_preserves_only_its_escape_with_rail_tie_drivers() {
+        let instance_pin = |instance, terminal| Connection {
+            owner: PinOwner::Instance { instance, terminal },
+            net: Some(0),
+        };
+        // conb_1 input and output, then the new diode. The tie's
+        // pseudo-driver is assigned pins.len() by routing::build_input.
+        let pins = [instance_pin(0, 0), instance_pin(0, 1), instance_pin(1, 0)];
+        let escapes: Vec<_> = (0..=pins.len() as u32)
+            .filter_map(|pin| diode_escape_pin(&pins, pin, 1))
+            .collect();
+        assert_eq!(escapes, [2]);
+    }
 }

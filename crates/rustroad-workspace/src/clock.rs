@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Bounded level-balanced clock-buffer topology. No routed/skew claim.
 //! State and work estimates were recorded in docs/tap-budget.md before this pass.
 mod liberty;
@@ -977,6 +978,32 @@ pub fn synthesize_with_liberty(
     sdc: Option<&Path>,
     liberty: Option<&Path>,
 ) -> Result<Summary> {
+    synthesize_with_dont_use(path, base_rev, limits, sdc, liberty, &[])
+}
+
+fn check_masters(cfg: &ClockConfig, patterns: &[String]) -> Result<()> {
+    let policy = rustroad_core::dont_use::DontUse::new(patterns)?;
+    for name in cfg.masters() {
+        if policy.excludes_buffer(&name) {
+            return Err(Error::Input {
+                code: "CTS_DONT_USE",
+                message: format!("prohibited clock buffer {name}"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Reject forbidden explicitly configured masters before constructing a
+/// tree. CTS has no implicit replacement library or alternative pin mapping.
+pub fn synthesize_with_dont_use(
+    path: &Path,
+    base_rev: &str,
+    limits: &Limits,
+    sdc: Option<&Path>,
+    liberty: Option<&Path>,
+    dont_use: &[String],
+) -> Result<Summary> {
     let lock = crate::lock(path, false, true)?;
     let current = crate::head(path)?;
     crate::check_base(base_rev, &current)?;
@@ -1017,6 +1044,7 @@ pub fn synthesize_with_liberty(
         .and_then(|c| c.clock.clone())
         .ok_or_else(|| fail("clock configuration required"))?;
     cfg.validate()?;
+    check_masters(&cfg, dont_use)?;
     let constraints = sdc
         .map(|p| {
             let (text, source) = crate::pdk::read_input(p, 1024 * 1024, "cts_sdc")?;
@@ -1374,6 +1402,27 @@ pub fn synthesize_with_liberty(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_exclusions_cover_default_and_per_level_buffers() {
+        let mut cfg: ClockConfig = serde_json::from_value(serde_json::json!({
+            "port":"clk", "cell":"BUF", "input_pin":"A", "output_pin":"Y",
+            "sink_pin":"CK", "max_fanout":8, "max_buffers":8, "max_work":64,
+            "level_cells":["BUF","sky130_fd_sc_hd__clkdlybuf4s15_1"]
+        }))
+        .unwrap();
+        assert!(check_masters(&cfg, &["BUF2".into()]).is_ok());
+        for pattern in ["BUF", "sky130_fd_sc_hd__clkdly*"] {
+            assert!(
+                check_masters(&cfg, &[pattern.into()])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("CTS_DONT_USE")
+            );
+        }
+        cfg.level_cells = vec!["sky130_fd_sc_hd__probec_p_8".into()];
+        assert!(check_masters(&cfg, &[]).is_err());
+    }
 
     #[test]
     fn hilbert_prefix_fills_a_square_with_unit_steps() {

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Track router (`cpu_ref`, deterministic, single worker).
 //!
 //! 1. **Track graph.** Every routing layer gets its own track lines from the
@@ -7227,8 +7228,11 @@ pub(crate) fn route_with_prior(
                     pending_order.push_front(idx);
                 }
                 net_batch.clear();
-                let spec_cap = (detail_workers.len() * 2).clamp(8, 32);
-                while net_batch.len() < spec_cap {
+                // Batch boundaries decide which already committed routes are
+                // visible to a search. Keep the 1–4 worker ordering at any
+                // pool size; workers only affect evaluation concurrency.
+                const SPECULATIVE_WINDOW: usize = 8;
+                while net_batch.len() < SPECULATIVE_WINDOW {
                     let Some(&idx) = pending_order.front() else {
                         break;
                     };

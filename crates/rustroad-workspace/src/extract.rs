@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Read-only native RC extraction of a routed revision to detailed SPEF.
 //!
 //! The workspace is opened under its shared lock and never written. The SPEF
@@ -9,7 +10,7 @@ use crate::{Error, Result};
 use rustroad_core::connectivity::{Direction, PinOwner};
 use rustroad_core::extract::{
     self, ExtractLimits, ExtractStats, PassiveOwner, PassiveShape, RcContext, RcLayer, RcNode,
-    RcTech,
+    RcTech, RouteCalibration,
 };
 use rustroad_core::{Limits, Rect};
 use rustroad_formats::spef;
@@ -107,6 +108,20 @@ pub struct RcProfile {
     pub generator: String,
 }
 
+impl RcProfile {
+    /// Match the routed conductor and resistance model to the pinned deck.
+    pub fn calibration(&self) -> RouteCalibration {
+        RouteCalibration::for_profile(
+            &self.pdk,
+            &self.corner,
+            self.sources
+                .iter()
+                .find(|s| s.role == "capacitance_calibration_table")
+                .map(|s| s.sha256.as_str()),
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ExtractRequest {
     pub profile: PathBuf,
@@ -160,6 +175,9 @@ pub struct ExtractReport {
     pub rc_profile: ArtifactPin,
     pub scope: ExtractScope,
     pub stats: ExtractStats,
+    /// Sum of signal SPEF D_NET totals divided by routed centerline length.
+    /// No average exists for a via-only design.
+    pub avg_signal_cap_ff_per_um: Option<f64>,
     pub routed_nets: usize,
     pub unannotated_signal_nets: Vec<String>,
     /// Declared signal nets with no connection at all (nothing to extract).
@@ -173,6 +191,39 @@ pub struct ExtractReport {
 
 fn fail(s: impl Into<String>) -> Error {
     Error::Invalid(s.into())
+}
+
+fn signal_capacitance(
+    pdk: &str,
+    stats: &ExtractStats,
+    dbu_per_um: f64,
+    routed_nets: usize,
+) -> Result<Option<f64>> {
+    if stats.wire_length_dbu == 0 {
+        return Ok(None);
+    }
+    let length_um = stats.wire_length_dbu as f64 / dbu_per_um;
+    // The extractor counts each cross-net capacitor once. SPEF charges it
+    // to both endpoints, including when a small coupling is grounded.
+    let avg = (stats.ground_pf + 2.0 * stats.coupling_pf) * 1000.0 / length_um;
+    if RouteCalibration::is_ihp(pdk) && length_um >= 100.0 {
+        // Sparse routes can have long isolated sections with little coupling.
+        // Require the coupled-wire floor only when both size thresholds hold.
+        let floor = if routed_nets >= 256 && length_um >= 10_000.0 {
+            0.14
+        } else {
+            0.08
+        };
+        if !(floor..=0.22).contains(&avg) {
+            return Err(Error::Input {
+                code: "IHP_SIGNAL_CAP_OUT_OF_RANGE",
+                message: format!(
+                    "{avg:.6} fF/um over {length_um:.3} um on {routed_nets} routed signal nets, expected {floor:.2}..=0.22 fF/um (check IHP_rcx_patterns.rules)"
+                ),
+            });
+        }
+    }
+    Ok(Some(avg))
 }
 
 /// The parts of a snapshot an extraction reads once its input is built,
@@ -490,6 +541,7 @@ fn extract_impl(
         .iter()
         .map(|l| (l.name.as_str(), l))
         .collect();
+    let calibration = profile.calibration();
     let cuts: HashMap<_, _> = profile.cuts.iter().map(|c| (c.name.as_str(), c)).collect();
     let mut layers = Vec::with_capacity(input.layers.len());
     for l in &input.layers {
@@ -510,7 +562,11 @@ fn extract_impl(
         layers.push(Some(RcLayer {
             metal: p.rules_metal,
             width: width.round() as i64,
-            sheet_ohm: p.sheet_resistance_ohm_per_square,
+            sheet_ohm: calibration.sheet_ohm(
+                &p.name,
+                p.width_um,
+                p.sheet_resistance_ohm_per_square,
+            ),
             contexts: p
                 .contexts
                 .iter()
@@ -553,12 +609,17 @@ fn extract_impl(
                 cut.lower, cut.upper, v.name
             )));
         }
-        if !(cut.resistance_ohm_per_cut.is_finite() && cut.resistance_ohm_per_cut >= 0.0) {
-            return Err(fail("RC_PROFILE: invalid via resistance"));
-        }
-        via_ohm.push(cut.resistance_ohm_per_cut / cut_layers.len() as f64);
+        let resistance = calibration
+            .via_ohm(
+                cut.resistance_ohm_per_cut,
+                cut.lef_resistance_ohm_nominal,
+                cut_layers.len(),
+            )
+            .ok_or_else(|| fail(format!("RC_PROFILE: invalid via resistance for {name}")))?;
+        via_ohm.push(resistance);
     }
     let tech = RcTech {
+        calibration,
         dbu_per_um: dbu,
         layers,
         via_ohm,
@@ -657,6 +718,10 @@ fn extract_impl(
         },
         &request.limits,
     )?;
+    // Reject a bad deck before creating a temporary file or replacing --out.
+    let routed_nets = network.nets.len();
+    let avg_signal_cap_ff_per_um =
+        signal_capacitance(&profile.pdk, &network.stats, dbu, routed_nets)?;
     // The passive copy and the routes are no longer needed while the SPEF
     // is written.
     drop((passive, routes));
@@ -881,7 +946,6 @@ fn extract_impl(
     };
     // Nothing reads the network tables, the design or the connectivity
     // from here on: they are released while the SPEF is synced to disk.
-    let routed_nets = network.nets.len();
     let extract::RcNetwork {
         nets,
         couplings,
@@ -957,6 +1021,20 @@ fn extract_impl(
             single.len()
         ));
     }
+    let calibre = calibration == RouteCalibration::Sky130CalibreNominal;
+    if calibre {
+        diagnostics.push("RC_CALIBRE: nominal SKY130 RESOVER wire resistance; pin and via landing metal excluded from capacitance".into());
+    }
+    if calibration == RouteCalibration::IhpNominal
+        && profile.cuts.iter().any(|c| {
+            c.lef_resistance_ohm_nominal
+                .is_some_and(|r| r != c.resistance_ohm_per_cut)
+        })
+    {
+        diagnostics.push(
+            "RC_IHP_LEF_CUT: using nominal technology LEF cut resistance where available".into(),
+        );
+    }
     let report = ExtractReport {
         status: "ok",
         schema: "rustroad.extract.v1",
@@ -977,12 +1055,16 @@ fn extract_impl(
                               capacitance; the timing engine grounds coupling at factor 1",
             supply_nets: "excluded",
             pin_capacitance: "excluded (Liberty pin capacitance)",
-            via_capacitance: "landing pads extracted (pad metal outside the wires is a \
-                              capacitance-only piece at the via node); cut capacitance unmodeled",
-            passive_conductors: "pins, obstructions and supply metal that a routed conductor \
-                                 crosses count their own cross-section toward it (the second \
-                                 cut of a crossing); their ground and lateral sides are counted \
-                                 from the routed side",
+            via_capacitance: if calibre {
+                "cut and landing capacitance excluded; landing geometry retained for patch attachment"
+            } else {
+                "landing pads extracted (pad metal outside the wires is a capacitance-only piece at the via node); cut capacitance unmodeled"
+            },
+            passive_conductors: if calibre {
+                "obstructions and supply metal retained; signal pins excluded as coupling partners"
+            } else {
+                "pins, obstructions and supply metal that a routed conductor crosses count their own cross-section toward it (the second cut of a crossing); their ground and lateral sides are counted from the routed side"
+            },
             wire_ends: "half-width end extensions (DEF default) extracted as capacitance-only \
                         pieces at the run end node",
             metal_union: "wire bodies and pieces (end extensions, via pads, patches) tile the \
@@ -997,8 +1079,11 @@ fn extract_impl(
                                profile's overlap-area capacitance (counted once) and loses its \
                                face-to-substrate area capacitance; fringe of such overlaps \
                                unmodeled",
-            cell_internal_metal: "pins and obstructions are neighbours, plates and overlap \
-                                  partners; their own metal is not extracted",
+            cell_internal_metal: if calibre {
+                "signal pins excluded from calibrated wire sections; obstructions are passive"
+            } else {
+                "pins and obstructions are neighbours, plates and overlap partners; their own metal is not extracted"
+            },
             macro_obstructions: "CLASS BLOCK OBS excluded from RC geometry; declared macro pin and supply geometry retained",
             routing_patches: "extracted: each piece not covered by same-net metal adds ground and \
                               coupling on all four edges at the RC node of the same-net conductor \
@@ -1010,6 +1095,7 @@ fn extract_impl(
             lvs_status: "unchecked",
         },
         stats,
+        avg_signal_cap_ff_per_um,
         routed_nets,
         unannotated_signal_nets: unannotated,
         pinless_signal_nets: pinless,
@@ -1024,6 +1110,62 @@ fn extract_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ihp_guard_uses_both_coupling_endpoints_and_exempts_tiny_routes() {
+        let mut stats = ExtractStats {
+            wire_length_dbu: 100_000,
+            ground_pf: 0.010,
+            coupling_pf: 0.004,
+            ..Default::default()
+        };
+        for pdk in ["ihp", "ihp-sg13g2", "sg13g2"] {
+            let avg = signal_capacitance(pdk, &stats, 1000.0, 2).unwrap().unwrap();
+            assert!((avg - 0.18).abs() < 1e-12);
+        }
+        stats.coupling_pf = 0.0;
+        stats.ground_pf = 0.050;
+        assert!(signal_capacitance("sky130", &stats, 1000.0, 2).is_ok());
+        stats.wire_length_dbu = 99_999;
+        assert!(signal_capacitance("ihp", &stats, 1000.0, 2).is_ok());
+        stats.wire_length_dbu = 0;
+        assert_eq!(signal_capacitance("ihp", &stats, 1000.0, 0).unwrap(), None);
+    }
+
+    #[test]
+    fn ihp_guard_uses_the_coupled_floor_only_at_both_size_thresholds() {
+        let check = |nets, wire_length_dbu, ground_pf| {
+            let stats = ExtractStats {
+                wire_length_dbu,
+                ground_pf,
+                ..Default::default()
+            };
+            signal_capacitance("sg13g2", &stats, 1000.0, nets)
+        };
+        // At exactly 100 um the sparse limits apply, including both endpoints.
+        for pf in [0.008, 0.013, 0.022] {
+            assert!(check(2, 100_000, pf).is_ok());
+        }
+        // Below either threshold, 0.13 fF/um is valid even if the other
+        // threshold has been reached. The strict bounds include both endpoints.
+        assert!(check(255, 10_000_000, 1.3).is_ok());
+        assert!(check(256, 9_999_999, 1.3).is_ok());
+        for pf in [1.4, 2.2] {
+            assert!(check(256, 10_000_000, pf).is_ok());
+        }
+        for (nets, dbu, pf, range) in [
+            (2, 100_000, 0.0079, "0.08..=0.22"),
+            (2, 100_000, 0.0446, "0.08..=0.22"),
+            (256, 10_000_000, 1.3, "0.14..=0.22"),
+            (256, 10_000_000, 2.21, "0.14..=0.22"),
+        ] {
+            assert!(matches!(
+                check(nets, dbu, pf),
+                Err(Error::Input { code: "IHP_SIGNAL_CAP_OUT_OF_RANGE", message })
+                    if message.contains(range)
+            ));
+        }
+    }
+
     #[test]
     fn coupling_incidence_preserves_order_and_rejects_absent_nets() {
         let net = |id| extract::RcNet {

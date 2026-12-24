@@ -113,13 +113,13 @@ impl WireModel {
             }
         }
         if let Some(p) = profile {
+            let calibration = p.calibration();
             for c in p.cuts {
-                if !c.resistance_ohm_per_cut.is_finite() || c.resistance_ohm_per_cut < 0.0 {
-                    return Err(Error::Invalid(
-                        "invalid cut resistance in RC profile".into(),
-                    ));
-                }
-                cuts.insert(c.name, c.resistance_ohm_per_cut / 1000.0);
+                // The via-geometry loop below sums one conductance per cut.
+                let ohm = calibration
+                    .via_ohm(c.resistance_ohm_per_cut, c.lef_resistance_ohm_nominal, 1)
+                    .ok_or_else(|| Error::Invalid("invalid cut resistance in RC profile".into()))?;
+                cuts.insert(c.name, ohm / 1000.0);
             }
         }
         if explicit.is_some_and(|r| !r.valid()) {
@@ -189,6 +189,7 @@ impl WireModel {
 }
 
 fn profile_rates(p: &RcProfile) -> Result<BTreeMap<String, WireRates>> {
+    let calibration = p.calibration();
     p.layers
         .iter()
         .map(|l| {
@@ -205,7 +206,11 @@ fn profile_rates(p: &RcProfile) -> Result<BTreeMap<String, WireRates>> {
                 )));
             };
             let rates = WireRates {
-                ohm_per_um: l.sheet_resistance_ohm_per_square / l.width_um,
+                ohm_per_um: calibration.sheet_ohm(
+                    &l.name,
+                    l.width_um,
+                    l.sheet_resistance_ohm_per_square,
+                ) / l.width_um,
                 pf_per_um,
             };
             if !rates.valid() || l.width_um <= 0.0 || !l.width_um.is_finite() {

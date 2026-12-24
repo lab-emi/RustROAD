@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Opt-in bounded numerical targets; the common integer legalizer remains authoritative.
 use super::{Interval, PinRef, PlaceConfig, PlaceLimits, PlaceProblem, PlaceResult, Work};
 use crate::{Error, Rect, Result};
@@ -134,6 +135,22 @@ impl Default for ElectrostaticConfig {
     }
 }
 impl ElectrostaticConfig {
+    // Reject oversized designs before computing a legacy baseline. These are
+    // input limits, unlike optimization budgets that can expire mid-refinement.
+    pub(super) fn validate_capacity(&self, problem: &PlaceProblem) -> Result<()> {
+        for (limit, count, cap) in [
+            ("max_cells", problem.widths.len(), self.max_cells),
+            ("max_nets", problem.nets.len(), self.max_nets),
+        ] {
+            if count > cap {
+                return Err(super::budget(&format!(
+                    "ELECTROSTATIC_CAPACITY: {limit} exceeded ({count} > {cap})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         for (v, cap) in [
             (self.max_iterations, 200),
@@ -531,12 +548,6 @@ fn estimate(
     cfg: &ElectrostaticConfig,
 ) -> std::result::Result<(u64, usize), Failure> {
     let n = problem.widths.len();
-    if n > cfg.max_cells {
-        return Err(Failure::Budget("max_cells"));
-    }
-    if problem.nets.len() > cfg.max_nets {
-        return Err(Failure::Budget("max_nets"));
-    }
     if problem.intervals.len() > cfg.max_intervals {
         return Err(Failure::Budget("max_intervals"));
     }

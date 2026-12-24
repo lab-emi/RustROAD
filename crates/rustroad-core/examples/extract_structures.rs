@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Evaluate the native extraction model (`extract_cpu_ref`) on canonical
 //! structures for `scripts/rc_structures.py`.
 //!
@@ -171,6 +172,7 @@ fn run(text: &str) -> Result<String, String> {
         stats: RouteStats::default(),
     };
     let tech = RcTech {
+        calibration: Default::default(),
         dbu_per_um: dbu,
         layers: tech,
         via_ohm: Vec::new(),

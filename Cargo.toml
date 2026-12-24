@@ -60,3 +60,7 @@ todo = "deny"
 [profile.release]
 debug = "line-tables-only"
 lto = "thin"
+
+[patch."https://github.com/lab-emi/RustRCX.git"]
+rustrcx-core = { path = "../RustRCX/crates/rustrcx-core" }
+rustrcx-formats = { path = "../RustRCX/crates/rustrcx-formats" }

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Adapter delegating `RustROAD` native RC extraction to the standalone
 //! `rustrcx-core` crate while preserving zero-copy virtual cell geometry and
 //! exact API compatibility.
@@ -9,7 +10,7 @@ use crate::{Error, Rect, Result};
 pub use rustrcx_core::extract::{
     CANDIDATE_SCRATCH_BYTES, CANDIDATE_SCRATCH_CEILING_BYTES, ExtractLimits, ExtractMemory,
     ExtractStats, MAX_CANDIDATES_CEILING, MAX_TILE_UNITS, PassiveOwner, RcContext, RcCoupling,
-    RcLayer, RcNet, RcNetwork, RcNode, RcTech,
+    RcLayer, RcNet, RcNetwork, RcNode, RcTech, RouteCalibration,
 };
 
 #[inline]

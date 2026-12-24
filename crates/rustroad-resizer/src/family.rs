@@ -2,6 +2,7 @@
 //! Liberty Boolean equivalence and LEF footprint compatibility.
 use rusteda_core::liberty::{Cell, Direction, Func, Library, Table};
 use rustroad_core::connectivity::{Direction as PhysicalDirection, Master};
+use rustroad_core::dont_use::DontUse;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
@@ -266,6 +267,14 @@ impl Families {
         corners: &[(String, Vec<Library>)],
         masters: &BTreeMap<String, Master>,
     ) -> Self {
+        Self::classify_with_dont_use(corners, masters, DontUse::default())
+    }
+
+    pub fn classify_with_dont_use(
+        corners: &[(String, Vec<Library>)],
+        masters: &BTreeMap<String, Master>,
+        dont_use: DontUse<'_>,
+    ) -> Self {
         let mut grouped: BTreeMap<_, Vec<_>> = BTreeMap::new();
         let indices: Vec<BTreeMap<_, _>> = corners
             .iter()
@@ -289,6 +298,15 @@ impl Families {
             let Some(key) = signature(cell, master) else {
                 continue;
             };
+            let unary = key.state == "[]" && key.inputs.len() == 1 && key.outputs.len() == 1;
+            let excluded = if unary {
+                dont_use.excludes_buffer(name)
+            } else {
+                dont_use.excludes(name)
+            };
+            if excluded {
+                continue;
+            }
             if indices[1..].iter().all(|other| {
                 other
                     .get(name)

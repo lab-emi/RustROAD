@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 pub(crate) struct Args {
     #[arg(long)]
     base_rev: String,
+    /// Prohibited cells. Repeat or comma-separate names and * or ? globs.
+    #[arg(long, value_delimiter = ',')]
+    dont_use: Vec<String>,
     /// Liberty file as CORNER=PATH. Repeat for multiple libraries or corners.
     #[arg(long = "lib", required = true, value_parser = library)]
     libraries: Vec<(String, PathBuf)>,
@@ -106,6 +109,7 @@ impl Args {
             workspace,
             &Request {
                 base_rev: self.base_rev,
+                dont_use: self.dont_use,
                 liberty,
                 sdc: self.sdc,
                 rc_profile: self.rc_profile,

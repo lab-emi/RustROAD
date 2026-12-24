@@ -151,6 +151,8 @@ impl ResizerLimits {
 #[derive(Debug)]
 pub struct Request {
     pub base_rev: String,
+    /// Additional PDK exclusions (exact cell names or whole-name globs).
+    pub dont_use: Vec<String>,
     pub liberty: BTreeMap<String, Vec<PathBuf>>,
     pub sdc: PathBuf,
     pub rc_profile: Option<PathBuf>,
@@ -248,6 +250,7 @@ pub fn resize_with_device(
 ) -> Result<Report> {
     let start = Instant::now();
     request.limits.validate()?;
+    let dont_use = rustroad_core::dont_use::DontUse::new(&request.dont_use)?;
     if request.rc_profile.is_some() && request.wire_rates.is_some() {
         return Err(Error::Invalid(
             "select an RC profile or explicit wire rates".into(),
@@ -269,7 +272,7 @@ pub fn resize_with_device(
         request.rc_profile.is_none() && request.wire_rates.is_none(),
     )?;
     let masters = catalog.masters;
-    let families = family::Families::classify(&libs, &masters);
+    let families = family::Families::classify_with_dont_use(&libs, &masters, dont_use);
     let design = &metadata.design;
     let legal = legalize::Legalizer::new(design, bundle, snapshot.records(), &request.limits)?;
     let rates = rc::WireModel::new(

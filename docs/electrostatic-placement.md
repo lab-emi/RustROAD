@@ -104,6 +104,11 @@ does not reproduce the paper's implementation or performance claims.
 
 ## Admission and work
 
+Exceeding the configured `max_cells` or `max_nets` stops placement before
+the baseline is computed. The CLI reports `BUDGET_EXCEEDED` with
+`ELECTROSTATIC_CAPACITY`, the affected limit and both counts, then exits
+with status 2. Counts equal to the limit are admitted.
+
 | Quantity | Hard ceiling |
 | --- | ---: |
 | Movable cells | 100000 |

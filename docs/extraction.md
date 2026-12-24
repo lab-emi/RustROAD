@@ -12,14 +12,50 @@ three-dimensional loading of wire crossings. No reference source was read,
 and no native coefficient was fitted to either oracle's output.
 
 Scope is block level. Supply nets are not extracted. Pin capacitance stays in
-Liberty. The routed metal is extracted completely: wire bodies, the half-width
-end extensions, the via landing pads and routing patches. A crossing is counted
+Liberty. The general model extracts wire bodies, half-width end extensions,
+via landing pads and routing patches. A crossing is counted
 from both conductors' cross-sections, including pins, obstructions and supply
 metal that a routed wire crosses. Metal on another layer that overlaps a wire
 face without forming a calibration plate (stacked, offset or barely wider
 metal) couples over the overlapped area. Via cut capacitance, diagonal coupling
 and the fringe of such non-plate overlaps are not modeled (see "Limitations").
 SI, IR/EM, OCV and CPPR remain `unchecked`. DRC/LVS status is `unchecked`.
+
+## Nominal routed profiles
+
+* `rustroad rc-profile --pdk ihp --corner nom` defaults to
+  `IHP_rcx_patterns.rules` and `openrcx-pdk`. The builder reads constant
+  `RESOVER 0` column 4 in ohm/nm. At extraction and resizing time, nominal
+  IHP uses the technology LEF resistance if present in the profile, including
+  older profiles whose Magic value is 9 Ω for Via1–Via4. The nominal LEF
+  values are 20 Ω for Via1–Via4, 4 Ω for TopVia1 and 2.2 Ω for TopVia2.
+  Parallel cuts divide the single-cut value once. A missing LEF value
+  leaves the profile value in use.
+* The pinned nominal SKY130 Calibre deck uses its `RESOVER 0` rates.
+  RustRCX identifies this table by its SHA-256 in the profile. Signal pin
+  shapes and via landing pads do not contribute independent capacitance or
+  act as coupling partners in this model. Their geometry remains available
+  for connectivity and patch attachment. Wire ends, routing patches, supply
+  metal and obstructions still participate. Other SKY130 profiles retain the
+  general model.
+* The report field `avg_signal_cap_ff_per_um` divides the sum of signal
+  SPEF `*D_NET` totals in fF by routed centerline length in µm. Each
+  coupling contributes to both endpoints. Zero length gives `null`.
+
+IHP routes with fewer neighbors can have lower average capacitance. The
+check uses the number of routed signal nets and their total centerline
+length. Both endpoints of each range are included.
+
+| IHP routed signal geometry | Allowed average (fF/µm) |
+| --- | --- |
+| Less than 100 µm | Report only |
+| At least 100 µm, with fewer than 256 nets or less than 10,000 µm | 0.08–0.22 |
+| At least 256 nets and at least 10,000 µm | 0.14–0.22 |
+
+The lower floor accounts for long stretches of isolated wire in sparse
+layouts. Both ranges retain the same upper limit to catch an incorrect
+calibration deck. An out-of-range value triggers `IHP_SIGNAL_CAP_OUT_OF_RANGE`
+and exit status 2 before the output file is created or replaced.
 
 ## Command
 
@@ -462,11 +498,10 @@ Data decisions:
   with the Magic sidewall model within 8 % on every Sky130 layer at nominal.
   GF180 differs more (-40 %..+54 %); that is a disagreement between two PDK
   data sources and is recorded, not resolved (`cross_checks`).
-* **Resistance is the foundry sheet resistance.** The fourth column of each
-  calibration row is not used (its ratio to the sheet resistance differs per
-  layer, so its unit cannot be established from data alone). Sky130 LEF
+* **The frozen profiles store the foundry sheet resistance.** Sky130 LEF
   `RPERSQ` agrees with the Magic nominal values and is recorded as a
-  cross-check.
+  cross-check. The pinned nominal Calibre binding described above uses
+  the fourth column of the resistance table at extraction time.
 * **Non-plate overlap area comes from the Magic overlap rules.** The
   calibration tables only describe a wire over or under an infinite plate; they
   have no data for metal that covers part of a wire face. For that case the

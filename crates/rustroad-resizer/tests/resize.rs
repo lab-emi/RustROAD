@@ -103,6 +103,54 @@ fn equivalence_uses_names_truth_tables_and_site_not_drive_suffixes() {
 }
 
 #[test]
+fn probe_buffers_and_inverters_are_never_candidates_and_pdk_exclusions_are_additive() {
+    let names = [
+        "sky130_fd_sc_hd__probe_p_8",
+        "sky130_fd_sc_hd__probec_p_8",
+        "sky130_fd_sc_hd__dlygate4sd1_1",
+        "sg13g2_lgcp_1",
+        "buf_4",
+    ];
+    let cells = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let function = if i == 1 { "!A" } else { "A" };
+            format!(
+                r#"cell ({name}) {{ area : 1; pin (A) {{ direction : input; }}
+            pin (Y) {{ direction : output; function : "{function}"; }} }}"#
+            )
+        })
+        .collect::<String>();
+    let lib = liberty::read_text(
+        &format!(
+            "library (custom) {{ time_unit : \"1ns\"; capacitive_load_unit (1,pf); {cells} }}"
+        ),
+        "custom",
+    )
+    .unwrap();
+    let masters = names
+        .into_iter()
+        .map(|name| (name.into(), master(name, 100, &["A"])))
+        .collect();
+    let corners = [("tt".to_string(), vec![lib])];
+    let families = Families::classify(&corners, &masters);
+    assert!(families.family(names[0]).is_none());
+    assert!(families.family(names[1]).is_none());
+    assert_eq!(families.buffers().count(), 3);
+    let patterns = ["*dlygate*".into(), "sg13g2_lgcp_1".into()];
+    let policy = rustroad_core::dont_use::DontUse::new(&patterns).unwrap();
+    let filtered = Families::classify_with_dont_use(&corners, &masters, policy);
+    assert_eq!(
+        filtered
+            .buffers()
+            .map(|v| v.name.as_str())
+            .collect::<Vec<_>>(),
+        ["buf_4"]
+    );
+}
+
+#[test]
 fn mixed_edits_reuse_ruststa_and_match_fresh_full_analysis() {
     let Some(lib) = pdk::sky130_typical() else {
         eprintln!("SKY130A Liberty unavailable, skipping external-library timing benchmark");

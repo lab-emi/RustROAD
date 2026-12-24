@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Bounded, deterministic physical-design primitives. All geometry is integer DBU.
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -5,6 +6,7 @@ use slotmap::{Key, SlotMap, new_key_type};
 use std::collections::{HashMap, HashSet};
 
 pub mod connectivity;
+pub mod dont_use;
 pub mod extract;
 pub mod fixed;
 mod hole_sweep;

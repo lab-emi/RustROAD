@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! The native flow steps against outputs of the Python reference helpers
 //! (`tests/fixtures/steps/generate.py` wrote both the synthetic inputs and
 //! the expectations). Paths are instantiated in a private temporary root.
@@ -90,12 +91,17 @@ fn rc_profiles_equal_the_reference_builder_at_every_corner_and_model() {
             ("magic", ResistanceModel::Magic),
             ("openrcx-pdk", ResistanceModel::OpenRcxPdk),
         ] {
+            // Exercise the historical Magic calibration explicitly. The
+            // nominal default is checked against the PDK patterns below.
+            let magic_rules = format!(
+                "{pdk_root}/ihp-sg13g2/libs.tech/librelane/openrcx/ihp-sg13g2.nom.magic.rules"
+            );
             let profile = rc_profile::build(&Request {
                 pdk: "ihp",
                 corner,
                 pdk_root: &pdk_root,
                 model,
-                rules_override: None,
+                rules_override: (corner == "nom").then_some(magic_rules.as_str()),
                 technology_lef: None,
                 magic: None,
                 magic_extract: None,
@@ -123,6 +129,15 @@ fn rc_profiles_equal_the_reference_builder_at_every_corner_and_model() {
         magic_extract: None,
     };
     let profile = rc_profile::build(&patterns).unwrap();
+    let default = rc_profile::build(&Request {
+        rules_override: None,
+        ..patterns.clone()
+    })
+    .unwrap();
+    assert_eq!(
+        rc_profile::render(&default).unwrap(),
+        rc_profile::render(&profile).unwrap()
+    );
     let expected = text(&fixtures().join("physical/expected/rc-nom-openrcx-pdk-patterns.json"));
     assert_eq!(
         rc_profile::render(&profile).unwrap(),

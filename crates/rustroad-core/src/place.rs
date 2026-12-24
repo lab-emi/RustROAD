@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Bounded analytic placement (`cpu_ref`, deterministic, single worker).
 //!
 //! * **Global placement.** Bound-to-bound quadratic wirelength over cell
@@ -1251,6 +1252,7 @@ fn check_legal(problem: &PlaceProblem, pos: &[[i64; 2]]) -> Result<()> {
 fn validate(problem: &PlaceProblem, config: &PlaceConfig, limits: &PlaceLimits) -> Result<()> {
     if let Some(mode) = &config.electrostatic {
         mode.validate()?;
+        mode.validate_capacity(problem)?;
         if config.anchor_isolated {
             return Err(invalid(
                 "electrostatic is incompatible with anchor_isolated",

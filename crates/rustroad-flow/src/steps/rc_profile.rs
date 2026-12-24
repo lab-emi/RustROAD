@@ -1,7 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Build a `rustroad.rc-profile.v1` extraction profile from PDK data files.
 //!
-//! This is `scripts/build_rc_profile.py`, value for value and byte for byte,
-//! for its three table entries (`ihp`, `sky130`, `gf180`): the same PDK data
+//! For the same inputs this matches `scripts/build_rc_profile.py` byte for byte.
+//! Nominal IHP defaults to the PDK pattern deck. The same PDK data
 //! files are read as data (the OpenRCX calibration table, the Magic technology
 //! `extract` section and the technology LEF), the same arithmetic is done in
 //! the same order on IEEE doubles, and the profile is rendered as
@@ -830,9 +831,13 @@ pub fn build(request: &Request) -> StepResult<Value> {
         )
     };
     let lef_path = join(&base, request.technology_lef.unwrap_or(spec.technology_lef));
-    let rules_path = request
-        .rules_override
-        .map_or_else(|| rules_for(corner), pure_path);
+    let rules_path = match request.rules_override {
+        Some(path) => pure_path(path),
+        None if tag == "ihp" && corner == "nom" => {
+            join(&base, "libs.tech/librelane/openrcx/IHP_rcx_patterns.rules")
+        }
+        None => rules_for(corner),
+    };
     let magic_path = join(&base, request.magic.unwrap_or(spec.magic));
     if request.magic_extract.is_some() && spec.magic_extract.is_none() {
         return Err(bad(format!(

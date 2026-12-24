@@ -9,6 +9,17 @@ violations remain. The harness returns exit 3 for this partial result.
 
 ## Constraints and physical algorithms
 
+`resize` and `clock-tree` (alias `cts`) accept repeated `--dont-use`
+arguments with comma-separated cell names or whole-name globs. For example,
+`--dont-use '*probe*,*dlygate*' --dont-use 'sky130_fd_sc_hd__clkdly*'`
+adds three exclusions. Matching is case-sensitive, `*` matches any sequence
+and `?` matches one character. Quote patterns to prevent shell expansion.
+Probe buffers and inverters are always excluded. Resizing combines the
+policy with the Liberty restrictions at every corner. CTS rejects a
+prohibited default or per-level buffer with `CTS_DONT_USE` before insertion.
+Rust callers supply the same list through `Request::dont_use` for resizing
+and `clock::synthesize_with_dont_use` for CTS.
+
 `clock-tree --sdc FILE` reads a strict, bounded primary-clock SDC subset. It
 supports `create_clock` name/period/waveform, clock/input transition, uncertainty,
 design-wide fanout/capacitance, maximum transition, propagated selection and

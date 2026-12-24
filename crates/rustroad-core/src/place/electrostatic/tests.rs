@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Independent numerical formulations: FV matrix elimination and finite differences.
 use super::{
     Counters, Domain, ElectrostaticConfig, Meter, PlaceConfig, PlaceLimits, PlaceProblem, Work,
@@ -344,6 +345,31 @@ fn problem() -> PlaceProblem {
             .collect(),
     }
 }
+#[test]
+fn electrostatic_input_limits_are_fatal_before_legacy_placement() {
+    let p = problem();
+    let run = |max_cells, max_nets| {
+        let config = PlaceConfig {
+            electrostatic: Some(ElectrostaticConfig {
+                max_cells,
+                max_nets,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        super::super::place(&p, &config, &PlaceLimits::default())
+    };
+    let (cells, nets) = (p.widths.len(), p.nets.len());
+    assert!(run(cells, nets).is_ok());
+    for (result, limit) in [
+        (run(cells - 1, nets), "max_cells"),
+        (run(cells, nets - 1), "max_nets"),
+    ] {
+        assert!(matches!(result, Err(crate::Error::Budget(message))
+            if message.contains("ELECTROSTATIC_CAPACITY") && message.contains(limit)));
+    }
+}
+
 #[test]
 fn late_stall_retains_checkpoint_but_hard_failure_keeps_baseline() {
     let p = problem();
