@@ -211,8 +211,13 @@ pub fn commit(
         }
         if bundle.config.is_some() {
             let rows = rustroad_core::fixed::row_segments(design, limits.max_expansions)?;
+            let supply = bundle
+                .state
+                .take()
+                .ok_or_else(|| Error::Invalid("missing pre-placement supply".into()))?
+                .supply;
             (records, metadata.expansions) =
-                physical::finish_placement(design, bundle, placed, limits, &rows, 0)?;
+                physical::finish_placement(design, bundle, placed, limits, &rows, 0, supply)?;
             if metadata.expansions > limits.max_expansions {
                 return Err(Error::Budget("physical ECO placement work exceeded".into()));
             }

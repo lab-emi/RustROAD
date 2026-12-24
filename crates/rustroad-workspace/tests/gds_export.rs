@@ -103,6 +103,7 @@ fn config() -> PhysicalConfig {
         io_width: None,
         io_min_area: false,
         io_spacing: None,
+        supply_mesh: None,
         strap_width: None,
         strap_spacing: None,
         supply_left_inset: None,
@@ -1338,7 +1339,26 @@ fn routed_lef_abstract_round_trips_and_routes_in_a_parent() {
             region.area_in(landing, &resources, &mut 0).unwrap(),
             area(landing)
         );
-        assert!(region.area() > area(landing));
+        // Signal access may descend through a via entirely inside the
+        // landing. The supply abstraction must expose the full strap.
+        if region.area() == area(landing) {
+            assert!(signal.is_some(), "unexposed supply strap {}", pin.name);
+            let route = bundle.routing.as_ref().unwrap();
+            assert!(
+                route.routes.vias.iter().any(|v| {
+                    let [x, y] = v.at;
+                    landing[0] <= x
+                        && x <= landing[2]
+                        && landing[1] <= y
+                        && y <= landing[3]
+                        && bundle.connectivity.nets[v.net as usize]
+                            .aliases
+                            .contains(&pin.name)
+                }),
+                "no access via inside pin {}",
+                pin.name
+            );
+        }
     }
     let mut exported = BTreeMap::<&str, Vec<_>>::new();
     for g in m.obstructions.iter().chain(
@@ -1519,6 +1539,7 @@ fn routed_lef_abstract_round_trips_and_routes_in_a_parent() {
         wire_width: 200,
         wire_spacing: None,
         nearest_spine: false,
+        connect_all_ports: false,
     });
     fs::write(&parent_config, serde_json::to_vec(&physical).unwrap()).unwrap();
     let imported = import_pdk_with_config(

@@ -403,8 +403,12 @@ pub(crate) fn restore(metadata: &mut Metadata, directory: &Path, limits: &Limits
             let clock_buffers = r.rows(cells)?;
             let tap_sites = r.rows(cells)?;
             let row_rails = r.rows(limits.max_rows.saturating_mul(2))?;
-            let supply_wires = r.rows(limits.max_rows.saturating_mul(2).saturating_add(2))?;
-            let supply_vias = r.rows(limits.max_rows.saturating_mul(4))?;
+            // Mesh crossings scale with row count times strap count, and
+            // each crossing can have several cuts on each layer. Enforce
+            // the generator ceilings as well as the byte budget in rows().
+            let supply = rustroad_core::supply::SupplyLimits::default();
+            let supply_wires = r.rows(supply.max_wires)?;
+            let supply_vias = r.rows(supply.max_vias)?;
             let io_pins = r.rows(65_536)?;
             if let Some(clock) = &mut p.clock_tree {
                 if !clock.sinks.is_empty() || !clock.buffers.is_empty() {

@@ -149,6 +149,84 @@ pub struct StrapSpec {
     pub drop_vias: bool,
 }
 
+/// Periodic power/return pairs. Offsets refer to the first power centre,
+/// spacing is the edge gap. Only complete pairs are legal. If the origin
+/// would lose the only pair, centre it on the manufacturing grid instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrapPattern {
+    pub pitch: i64,
+    pub offset: i64,
+}
+
+impl StrapPattern {
+    pub fn pairs(
+        self,
+        low: i64,
+        high: i64,
+        width: i64,
+        spacing: i64,
+        grid: i64,
+        max_pairs: usize,
+    ) -> Result<Vec<[i64; 2]>> {
+        let w = i128::from(width);
+        let step = i128::from(self.pitch);
+        let distance = w + i128::from(spacing);
+        let g = i128::from(grid);
+        if grid <= 0
+            || width <= 0
+            || spacing <= 0
+            || self.offset < 0
+            || step < 2 * distance
+            || w % (2 * g) != 0
+            || [self.offset, self.pitch, low, high, spacing]
+                .iter()
+                .any(|x| x % grid != 0)
+        {
+            return Err(invalid("invalid or off-grid PDN strap pattern"));
+        }
+        let first = i128::from(low) + w / 2;
+        let last = i128::from(high) - w / 2 - distance;
+        if first > last {
+            return Err(invalid("no legal power/ground pair fits in the core"));
+        }
+        let mut x = i128::from(low) + i128::from(self.offset);
+        if x < first || x > last {
+            x = first + (last - first) / (2 * g) * g;
+        }
+        let mut out = Vec::new();
+        while x <= last {
+            if out.len() >= max_pairs {
+                return Err(budget("PDN strap pair count"));
+            }
+            // Both centres lie between the i64 input bounds.
+            out.push([x as i64, (x + distance) as i64]);
+            x += step;
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod pattern_tests {
+    use super::*;
+    #[test]
+    fn bounded_paired_straps() {
+        let pattern = StrapPattern {
+            pitch: 75600,
+            offset: 13600,
+        };
+        let pairs = |end, limit| pattern.pairs(0, end, 2200, 4000, 5, limit);
+        assert_eq!(pairs(100000, 2).unwrap(), [[13600, 19800], [89200, 95400]]);
+        assert_eq!(pairs(8400, 1).unwrap(), [[1100, 7300]]);
+        assert_eq!(pairs(9005, 1).unwrap(), [[1400, 7600]]);
+        assert!(pairs(8395, 1).is_err());
+        assert!(pairs(100000, 1).is_err());
+        assert!(pairs(i64::MAX, 1).is_err());
+        assert!(pattern.pairs(0, 100000, 2200, 4000, 0, 2).is_err());
+    }
+}
+
 /// Per-macro power ring and PG pin-tap specification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

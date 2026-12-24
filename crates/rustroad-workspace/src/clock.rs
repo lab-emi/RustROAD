@@ -1381,9 +1381,16 @@ pub fn synthesize_with_dont_use(
     }
     crate::physical::relink(bundle)?;
     validate_tree(bundle)?;
+    let supply = crate::physical::plan_supply(&metadata.design, bundle, limits.max_expansions)?;
     let initial = rustroad_core::place_design_cpu_ref(&metadata.design, limits)?;
-    let (records, extra) =
-        crate::physical::prepare(&mut metadata.design, bundle, initial.cells, limits)?;
+    let (records, extra) = crate::physical::prepare_with_device(
+        &mut metadata.design,
+        bundle,
+        initial.cells,
+        limits,
+        rusteda_compute::device::DeviceChoice::Cpu,
+        supply,
+    )?;
     if seeded_here {
         bundle.placement_seed = None;
     }

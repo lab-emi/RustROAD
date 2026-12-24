@@ -565,25 +565,27 @@ fn collect_pins<'a>(
                 RailPolarity::Ground
             };
             for s in state.supply.ports.iter().filter(|s| s.polarity == polarity) {
-                let access = core_box(s.rect);
-                let boxes = layers.entry(&s.layer).or_default();
-                boxes.push(access);
-                // The boundary landing is the end of a supply spine. Expose
-                // the continuous metal on that layer so parent collectors can
-                // select distinct rows for power and ground.
-                for wire in state.supply.wires.iter().filter(|w| {
-                    w.polarity == polarity && w.layer == s.layer && w.start[0] == w.end[0]
-                }) {
-                    let line = Wire {
-                        net,
-                        layer: 0,
-                        start: wire.start,
-                        end: wire.end,
-                    };
-                    let r = core_box(wire_rect(&line, wire.width)?);
-                    if intersection(access, r).is_some() {
-                        boxes.push(r);
-                    }
+                layers.entry(&s.layer).or_default().push(core_box(s.rect));
+            }
+            // Every mesh crossing is a source. Expose each top stripe once
+            // rather than rescanning the entire grid for every landing.
+            let mesh = bundle
+                .config
+                .as_ref()
+                .is_some_and(|c| c.supply_mesh.is_some());
+            for wire in state.supply.wires.iter().filter(|w| w.polarity == polarity) {
+                let Some(boxes) = layers.get_mut(wire.layer.as_str()) else {
+                    continue;
+                };
+                let line = Wire {
+                    net,
+                    layer: 0,
+                    start: wire.start,
+                    end: wire.end,
+                };
+                let r = core_box(wire_rect(&line, wire.width)?);
+                if mesh || intersection(boxes[0], r).is_some() {
+                    boxes.push(r);
                 }
             }
         } else if let Some(s) = signal.get(name) {

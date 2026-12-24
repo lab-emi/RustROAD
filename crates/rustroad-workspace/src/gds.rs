@@ -1165,50 +1165,46 @@ pub fn export_snapshot(
         .collect();
     for port in &model.ports {
         for name in &port.bits {
-            let (layer, rect) = if port.use_.is_supply() {
+            let mut pin_shape = |layer: &str, rect: Rect| -> Result<()> {
+                let what = format!("pin {name}");
+                let r = scale.rect(rect, &what)?;
+                for t in layers.targets(layer, Purpose::Pin)? {
+                    w.rectangle(t.0, t.1, r)?;
+                    counts.pin_shapes += 1;
+                }
+                let label = layers.entry(layer)?.label.ok_or_else(|| {
+                    fail(
+                        "GDS_LAYER_UNMAPPED",
+                        format!("{layer} has no label target in the layer map"),
+                    )
+                })?;
+                let (cx, cy) = (rect.lx + rect.ux, rect.ly + rect.uy);
+                if cx % 2 != 0 || cy % 2 != 0 {
+                    return Err(fail(
+                        "GDS_ODD_COORDINATE",
+                        format!("{what}: label centre is not on the LEF grid"),
+                    ));
+                }
+                let at = scale.point([cx / 2, cy / 2], &what)?;
+                w.text(label.0, label.1, at, label_text(name)?)?;
+                counts.labels += 1;
+                Ok(())
+            };
+            if port.use_.is_supply() {
                 let polarity = if port.use_ == PinUse::Power {
                     RailPolarity::Power
                 } else {
                     RailPolarity::Ground
                 };
-                let s = state
-                    .supply
-                    .ports
-                    .iter()
-                    .find(|s| s.polarity == polarity)
-                    .ok_or_else(|| {
-                        fail(
-                            "GDS_PIN_GEOMETRY",
-                            format!("supply port {name} has no shape"),
-                        )
-                    })?;
-                (s.layer.as_str(), s.rect)
+                for s in state.supply.ports.iter().filter(|s| s.polarity == polarity) {
+                    pin_shape(&s.layer, s.rect)?;
+                }
             } else {
-                *io.get(name.as_str())
-                    .ok_or_else(|| fail("GDS_PIN_GEOMETRY", format!("I/O {name} has no shape")))?
-            };
-            let what = format!("pin {name}");
-            let r = scale.rect(rect, &what)?;
-            for t in layers.targets(layer, Purpose::Pin)? {
-                w.rectangle(t.0, t.1, r)?;
-                counts.pin_shapes += 1;
+                let (layer, rect) = io
+                    .get(name.as_str())
+                    .ok_or_else(|| fail("GDS_PIN_GEOMETRY", format!("I/O {name} has no shape")))?;
+                pin_shape(layer, *rect)?;
             }
-            let label = layers.entry(layer)?.label.ok_or_else(|| {
-                fail(
-                    "GDS_LAYER_UNMAPPED",
-                    format!("{layer} has no label target in the layer map"),
-                )
-            })?;
-            let (cx, cy) = (rect.lx + rect.ux, rect.ly + rect.uy);
-            if cx % 2 != 0 || cy % 2 != 0 {
-                return Err(fail(
-                    "GDS_ODD_COORDINATE",
-                    format!("{what}: label centre is not on the LEF grid"),
-                ));
-            }
-            let at = scale.point([cx / 2, cy / 2], &what)?;
-            w.text(label.0, label.1, at, label_text(name)?)?;
-            counts.labels += 1;
         }
     }
     let boundary = scale.rect(design.die_area, "die area")?;

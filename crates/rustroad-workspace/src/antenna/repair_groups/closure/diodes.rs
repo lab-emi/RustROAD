@@ -648,8 +648,20 @@ pub(super) fn try_insert(
     }
     trial_bundle.generated_fillers.clear();
     trial_bundle.placement = None;
-    let (placed, expansions) =
-        physical::finish_placement(&mut trial.design, trial_bundle, placed, limits, &rows, 0)?;
+    let supply = trial_bundle
+        .state
+        .take()
+        .ok_or_else(|| Error::Invalid("missing pre-placement supply".into()))?
+        .supply;
+    let (placed, expansions) = physical::finish_placement(
+        &mut trial.design,
+        trial_bundle,
+        placed,
+        limits,
+        &rows,
+        0,
+        supply,
+    )?;
     trial.expansions = expansions;
     let mut input = routing::build_input(
         &trial.design,

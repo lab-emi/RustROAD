@@ -1,473 +1,586 @@
-//! Power rails split at macro halos, fed by explicit fixed-via stacks.
-//!
-//! Derived records and all scans use the existing SupplyLimits. No paths are
-//! enumerated. Full-width rows connect the channel spines to the primary grid;
-//! a design without those rows fails instead of publishing floating supplies.
-//! Every spine reaches past the strap pad of each split rail stack it feeds:
-//! the primary grid ends at the last full-width row, and a stack above it would
-//! otherwise land an isolated, below-minimum-width pad beside the spine.
+// SPDX-License-Identifier: Apache-2.0
+//! In-core PDN planned from the floorplan, before any movable cell is placed.
+//! Rails are unions of row edges, clipped at macro halos. Only their normal
+//! LEF pin overlap is checked after placement. Stacks are arrayed instances
+//! of the original fixed LEF vias; every intermediate layer gets real metal.
+
 use crate::pdk::PhysicalBundle;
 use crate::{Error, Result};
-use rustroad_core::power::{RailPolarity, RailReport, RailSpan};
+use rustroad_core::pdn::StrapPattern;
+use rustroad_core::power::RailPolarity::{self, Ground, Power};
 use rustroad_core::supply::{
-    LayerSpec, SupplyGrid, SupplyLimits, SupplyVia, SupplyWire, ViaSpec, build_supply_grid,
-    wire_bounds,
+    SupplyGrid, SupplyLimits, SupplyPort, SupplyVia, SupplyWire, wire_bounds,
 };
-use rustroad_core::{Design, Rect};
+use rustroad_core::{Design, Orientation, Rect, Row};
+use rustroad_formats::lef::{LefGeometry, LefLayer};
 use std::collections::{BTreeMap, BTreeSet};
 
-fn invalid(message: impl Into<String>) -> Error {
-    Error::Invalid(message.into())
+fn invalid(s: impl Into<String>) -> Error {
+    Error::Invalid(s.into())
 }
 fn integer(n: i128) -> Result<i64> {
-    i64::try_from(n).map_err(|_| invalid("segmented supply coordinate overflow"))
+    i64::try_from(n).map_err(|_| invalid("PDN coordinate overflow"))
+}
+fn add(a: i64, b: i64) -> Result<i64> {
+    integer(i128::from(a) + i128::from(b))
 }
 fn ceil(n: i128, grid: i64) -> Result<i64> {
-    integer(
-        n.div_euclid(i128::from(grid)) * i128::from(grid)
-            + if n.rem_euclid(i128::from(grid)) == 0 {
-                0
-            } else {
-                i128::from(grid)
-            },
-    )
-}
-fn shift(r: Rect, p: [i64; 2]) -> Result<Rect> {
-    Ok(Rect {
-        lx: integer(i128::from(r.lx) + i128::from(p[0]))?,
-        ly: integer(i128::from(r.ly) + i128::from(p[1]))?,
-        ux: integer(i128::from(r.ux) + i128::from(p[0]))?,
-        uy: integer(i128::from(r.uy) + i128::from(p[1]))?,
-    })
+    let g = i128::from(grid);
+    integer((n + g - 1).div_euclid(g) * g)
 }
 fn within(a: Rect, b: Rect) -> bool {
     a.lx <= b.lx && a.ly <= b.ly && a.ux >= b.ux && a.uy >= b.uy
 }
+fn layer<'a>(bundle: &'a PhysicalBundle, name: &str) -> Result<&'a LefLayer> {
+    bundle
+        .technology
+        .layers
+        .iter()
+        .find(|l| l.name == name && l.kind.as_deref() == Some("ROUTING"))
+        .ok_or_else(|| invalid(format!("missing PDN layer {name}")))
+}
+
+/// Horizontal two-cut arrays. The envelope is the union bounding box of
+/// *both* neighbouring via definitions on a landing, relative to the axis.
+#[derive(Default, Clone, Copy)]
+struct Extent {
+    x: i64,
+    y: i64,
+}
 struct Stack {
-    names: Vec<String>,
-    pads: Vec<BTreeMap<String, Vec<Rect>>>,
-    landings: Vec<(String, i64)>,
-    abstract_via: ViaSpec,
+    cuts: Vec<(String, i64)>,
+    pads: Vec<(String, i64, i64)>,
+    bottom: Extent,
+    top: Extent,
 }
 impl Stack {
-    fn new(bundle: &PhysicalBundle, grid: i64) -> Result<Self> {
-        let cfg = bundle
-            .config
-            .as_ref()
-            .ok_or_else(|| invalid("missing power configuration"))?;
-        let names = if cfg.rail_via_stack.is_empty() {
-            vec![cfg.via.clone()]
-        } else {
-            cfg.rail_via_stack.clone()
-        };
-        if names.len() > 8 {
-            return Err(Error::Budget("supply via stack length".into()));
+    fn new(
+        bundle: &PhysicalBundle,
+        grid: i64,
+        from: &str,
+        to: &str,
+        names: &[String],
+        pitches: &[i64],
+    ) -> Result<Self> {
+        if names.is_empty() || names.len() > 8 || names.len() != pitches.len() {
+            return Err(invalid("invalid supply stack length"));
         }
-        let mut pads = Vec::new();
-        let mut current = cfg.rail_layer.clone();
-        let mut merged = BTreeMap::<String, Vec<Rect>>::new();
-        for name in &names {
-            let v = bundle
+        let mut current = from.to_owned();
+        let mut envelopes = BTreeMap::<String, Extent>::new();
+        let mut cuts = Vec::new();
+        for (name, &pitch) in names.iter().zip(pitches) {
+            let via = bundle
                 .technology
                 .vias
                 .iter()
                 .find(|v| &v.name == name)
                 .ok_or_else(|| invalid(format!("missing supply via {name}")))?;
-            let metals = crate::macro_supply::metals(&bundle.technology, v)?;
-            if !metals.contains_key(&current) {
-                return Err(invalid("non-contiguous supply via stack"));
+            let metals = crate::macro_supply::metals(&bundle.technology, via)?;
+            if !metals.contains_key(&current) || pitch < 0 || pitch % (2 * grid) != 0 {
+                return Err(invalid("non-contiguous or off-grid supply stack"));
             }
-            current = metals
-                .keys()
-                .find(|s| **s != current)
-                .ok_or_else(|| invalid("supply via layer pair"))?
-                .clone();
-            for (name, shapes) in &metals {
-                merged.entry(name.clone()).or_default().extend(shapes);
+            current = metals.keys().find(|l| **l != current).unwrap().clone();
+            let dx = pitch / 2;
+            for g in &via.geometries {
+                let LefGeometry::Rect { layer: l, rect: r } = g else {
+                    return Err(invalid("non-rectangular supply via"));
+                };
+                if r.iter().any(|x| x % grid != 0) || r[0] >= r[2] || r[1] >= r[3] {
+                    return Err(invalid("invalid or off-grid supply via shape"));
+                }
+                if !metals.contains_key(l) {
+                    let cut = bundle
+                        .technology
+                        .layers
+                        .iter()
+                        .find(|v| &v.name == l && v.kind.as_deref() == Some("CUT"))
+                        .ok_or_else(|| invalid("unknown supply cut"))?;
+                    if pitch != 0
+                        && i128::from(pitch)
+                            < i128::from(r[2]) - i128::from(r[0])
+                                + i128::from(cut.spacing.unwrap_or(0))
+                    {
+                        return Err(invalid(format!("{name} cut array violates LEF spacing")));
+                    }
+                    continue;
+                }
+                let e = envelopes.entry(l.clone()).or_default();
+                let radius = |a: i64, b: i64| i128::from(a).abs().max(i128::from(b).abs());
+                e.x = e.x.max(integer(radius(r[0], r[2]) + i128::from(dx))?);
+                e.y = e.y.max(integer(radius(r[1], r[3]))?);
             }
-            pads.push(metals);
+            cuts.push((name.clone(), dx));
         }
-        if current != cfg.strap_layer {
+        if current != to || from == to || envelopes.len() != names.len() + 1 {
             return Err(invalid("supply via stack does not reach strap layer"));
         }
-        let lower = pads
-            .first()
-            .and_then(|p| p.get(&cfg.rail_layer))
-            .cloned()
-            .ok_or_else(|| invalid("supply lower pad absent"))?;
-        let upper = pads
-            .last()
-            .and_then(|p| p.get(&cfg.strap_layer))
-            .cloned()
-            .ok_or_else(|| invalid("supply upper pad absent"))?;
-        let mut landings = Vec::new();
-        for (name, shapes) in merged {
-            if name == cfg.rail_layer || name == cfg.strap_layer {
-                continue;
-            }
-            let mut half = shapes
-                .iter()
-                .flat_map(|r| [r.lx, r.ly, r.ux, r.uy])
-                .map(|v| i128::from(v).abs())
-                .max()
-                .unwrap_or(0);
-            let rule = bundle
-                .technology
-                .layers
-                .iter()
-                .find(|l| l.name == name)
-                .ok_or_else(|| invalid("missing intermediate supply layer"))?;
-            half = half.max(i128::from(rule.width.unwrap_or(0)).div_euclid(2));
-            if let Some(area) = rule.min_area {
-                let area =
-                    u128::try_from(area).map_err(|_| invalid("negative supply landing area"))?;
-                let side = area.isqrt();
-                let side = side + u128::from(side * side < area);
-                half = half.max(
-                    i128::try_from(side.div_ceil(2))
-                        .map_err(|_| invalid("landing area overflow"))?,
-                );
-            }
-            landings.push((name, integer(2 * i128::from(ceil(half, grid)?))?));
+        let bottom = envelopes.remove(from).unwrap();
+        let top = envelopes.remove(to).unwrap();
+        let mut pads = Vec::new();
+        for (name, e) in envelopes {
+            let rule = layer(bundle, &name)?;
+            let width = ceil(
+                i128::from(rule.width.unwrap_or(0)).max(2 * i128::from(e.y)),
+                2 * grid,
+            )?;
+            let area = i128::from(rule.min_area.unwrap_or(0));
+            let length = ceil((area + i128::from(width) - 1) / i128::from(width), 2 * grid)?;
+            // A positive centre line is required by the IR and DEF writers.
+            let half_run = (length / 2).max(e.x).saturating_sub(width / 2).max(grid);
+            pads.push((name, width, half_run));
         }
         Ok(Self {
-            abstract_via: ViaSpec {
-                name: names[0].clone(),
-                lower,
-                upper,
-            },
-            names,
+            cuts,
             pads,
-            landings,
+            bottom,
+            top,
         })
     }
 }
-struct Builder<'a> {
+
+struct Builder {
     out: SupplyGrid,
     die: Rect,
     grid: i64,
-    work: usize,
-    limits: &'a SupplyLimits,
+    limits: SupplyLimits,
 }
-impl Builder<'_> {
-    fn tick(&mut self) -> Result<()> {
-        self.work = self
-            .work
-            .checked_add(1)
-            .ok_or_else(|| Error::Budget("supply work overflow".into()))?;
-        if self.work > self.limits.max_work {
-            return Err(Error::Budget("segmented supply work limit".into()));
-        }
+impl Builder {
+    fn charge(&mut self, n: usize) -> Result<()> {
+        self.out.work_units = self
+            .out
+            .work_units
+            .checked_add(n)
+            .filter(|&x| x <= self.limits.max_work)
+            .ok_or_else(|| Error::Budget("supply geometry work".into()))?;
         Ok(())
     }
-    fn wire(&mut self, w: SupplyWire) -> Result<()> {
-        self.tick()?;
+    fn wire(
+        &mut self,
+        polarity: RailPolarity,
+        layer: &str,
+        width: i64,
+        start: [i64; 2],
+        end: [i64; 2],
+    ) -> Result<Rect> {
+        self.charge(1)?;
         if self.out.wires.len() >= self.limits.max_wires {
             return Err(Error::Budget("supply wire count".into()));
         }
+        let w = SupplyWire {
+            polarity,
+            layer: layer.into(),
+            width,
+            start,
+            end,
+        };
         let r = wire_bounds(&w).map_err(|e| invalid(e.to_string()))?;
-        if !within(self.die, r) {
-            return Err(invalid("segmented supply wire outside die"));
+        if start == end
+            || !within(self.die, r)
+            || [r.lx, r.ly, r.ux, r.uy].iter().any(|x| x % self.grid != 0)
+        {
+            return Err(invalid(format!(
+                "invalid, off-grid or out-of-die supply wire {w:?}"
+            )));
         }
         self.out.wires.push(w);
-        Ok(())
+        Ok(r)
     }
-    fn stack(&mut self, stack: &Stack, polarity: RailPolarity, at: [i64; 2]) -> Result<()> {
-        for (name, pads) in stack.names.iter().zip(&stack.pads) {
-            self.tick()?;
-            if self.out.vias.len() >= self.limits.max_vias {
-                return Err(Error::Budget("supply via count".into()));
-            }
-            for rect in pads.values().flatten() {
-                if !within(self.die, shift(*rect, at)?) {
-                    return Err(invalid("supply via outside die"));
+    fn stack(&mut self, stack: &Stack, p: RailPolarity, [x, y]: [i64; 2]) -> Result<()> {
+        for (name, dx) in &stack.cuts {
+            for offset in [-dx, *dx] {
+                self.charge(1)?;
+                if self.out.vias.len() >= self.limits.max_vias {
+                    return Err(Error::Budget("supply via count".into()));
+                }
+                self.out.vias.push(SupplyVia {
+                    polarity: p,
+                    name: name.clone(),
+                    at: [add(x, offset)?, y],
+                });
+                if *dx == 0 {
+                    break;
                 }
             }
-            self.out.vias.push(SupplyVia {
-                polarity,
-                name: name.clone(),
-                at,
-            });
         }
-        for (layer, width) in &stack.landings {
-            self.wire(SupplyWire {
-                polarity,
-                layer: layer.clone(),
-                width: *width,
-                start: [at[0], integer(i128::from(at[1]) - i128::from(self.grid))?],
-                end: [at[0], integer(i128::from(at[1]) + i128::from(self.grid))?],
-            })?;
+        for (name, width, half_run) in &stack.pads {
+            self.wire(
+                p,
+                name,
+                *width,
+                [add(x, -half_run)?, y],
+                [add(x, *half_run)?, y],
+            )?;
         }
+        Ok(())
+    }
+    fn port(&mut self, p: RailPolarity, layer: &str, x: i64, y: i64, half: i64) -> Result<()> {
+        if self.out.ports.len() >= 65536 {
+            return Err(Error::Budget("supply ports".into()));
+        }
+        let rect = Rect {
+            lx: add(x, -half)?,
+            ux: add(x, half)?,
+            ly: add(y, -half)?,
+            uy: add(y, half)?,
+        };
+        if !within(self.die, rect) {
+            return Err(invalid("supply port outside die"));
+        }
+        self.out.ports.push(SupplyPort {
+            polarity: p,
+            layer: layer.into(),
+            rect,
+        });
         Ok(())
     }
 }
 
-pub(crate) fn build(
-    design: &Design,
-    bundle: &PhysicalBundle,
-    rails: &RailReport,
-) -> Result<SupplyGrid> {
+type Rail = (RailPolarity, i64, i64, i64);
+fn rails(design: &Design, rows: &[Row], limits: &SupplyLimits) -> Result<Vec<Rail>> {
+    if rows.len() > limits.max_rails / 2 {
+        return Err(Error::Budget("supply row count".into()));
+    }
+    let mut edges = Vec::with_capacity(rows.len() * 2);
+    for row in rows {
+        let [bottom, top] = match row.orientation {
+            Orientation::N => [Ground, Power],
+            Orientation::FS => [Power, Ground],
+        };
+        edges.push((bottom, row.y, row.x_start, row.x_end));
+        edges.push((top, add(row.y, design.site.height)?, row.x_start, row.x_end));
+    }
+    edges.sort_unstable();
+    let mut result: Vec<Rail> = Vec::new();
+    for (p, y, a, z) in edges {
+        if let Some(last) = result.last_mut()
+            && (last.0, last.1) == (p, y)
+            && last.3 >= a
+        {
+            last.3 = last.3.max(z);
+        } else {
+            result.push((p, y, a, z));
+        }
+    }
+    Ok(result)
+}
+
+/// Free bands along one axis of the fixed-macro envelopes. A complete
+/// pair in each flanking band also forms the sides of each macro ring.
+fn bands(low: i64, high: i64, mut blocks: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    blocks.sort_unstable();
+    let mut out = Vec::new();
+    let mut start = low;
+    for (a, z) in blocks {
+        if start < a.min(high) {
+            out.push((start, a.min(high)));
+        }
+        start = start.max(z);
+    }
+    if start < high {
+        out.push((start, high));
+    }
+    out
+}
+fn lines(
+    b: &mut Builder,
+    ranges: Vec<(i64, i64)>,
+    policy: Option<StrapPattern>,
+    width: i64,
+    gap: i64,
+) -> Result<Vec<(RailPolarity, i64)>> {
+    let mut lines = Vec::new();
+    for (lo, hi) in ranges {
+        b.charge(1)?;
+        if i128::from(hi) - i128::from(lo) < 2 * i128::from(width) + i128::from(gap) {
+            continue;
+        }
+        let pattern = policy.unwrap_or(StrapPattern {
+            pitch: i64::MAX / b.grid * b.grid,
+            offset: 0,
+        });
+        let pairs = pattern.pairs(
+            lo,
+            hi,
+            width,
+            gap,
+            b.grid,
+            (b.limits.max_wires - lines.len()) / 2,
+        )?;
+        for [x0, x1] in pairs {
+            lines.extend([(Power, x0), (Ground, x1)]);
+        }
+    }
+    if lines.is_empty() {
+        return Err(invalid("no legal power/ground pair fits in the core"));
+    }
+    Ok(lines)
+}
+
+pub(crate) fn build(design: &Design, bundle: &PhysicalBundle, rows: &[Row]) -> Result<SupplyGrid> {
     let cfg = bundle
         .config
         .as_ref()
-        .ok_or_else(|| invalid("power configuration absent"))?;
+        .ok_or_else(|| invalid("missing supply configuration"))?;
+    let mesh = cfg.supply_mesh.as_ref();
     let grid = bundle
         .technology
         .manufacturing_grid
-        .filter(|g| *g > 0)
-        .ok_or_else(|| invalid("power manufacturing grid absent"))?;
-    let layer = |name: &str| {
-        bundle
-            .technology
-            .layers
-            .iter()
-            .find(|l| l.name == name && l.kind.as_deref() == Some("ROUTING"))
-            .ok_or_else(|| invalid(format!("power layer {name} absent")))
+        .filter(|&n| n > 0 && n <= i64::MAX / 2)
+        .ok_or_else(|| invalid("invalid supply manufacturing grid"))?;
+    let core = design.core_area;
+    let mut b = Builder {
+        out: SupplyGrid {
+            wires: Vec::new(),
+            vias: Vec::new(),
+            ports: Vec::new(),
+            work_units: 0,
+            scope: "in_core_row_rails_and_straps".into(),
+            drc_status: "unchecked".into(),
+        },
+        die: design.die_area,
+        grid,
+        limits: SupplyLimits::default(),
     };
-    let rail = layer(&cfg.rail_layer)?;
-    let strap = layer(&cfg.strap_layer)?;
-    let limits = SupplyLimits::default();
-    let stack = Stack::new(bundle, grid)?;
+    let rail = layer(bundle, &cfg.rail_layer)?;
+    let strap = layer(bundle, &cfg.strap_layer)?;
+    let names = if cfg.rail_via_stack.is_empty() {
+        std::slice::from_ref(&cfg.via)
+    } else {
+        &cfg.rail_via_stack
+    };
+    let pitches = mesh.map_or_else(|| vec![0; names.len()], |m| m.cut_pitches.clone());
+    let stack = Stack::new(
+        bundle,
+        grid,
+        &cfg.rail_layer,
+        &cfg.strap_layer,
+        names,
+        &pitches,
+    )?;
+    // A two-layer input may omit rail width. The minimum route width
+    // alone need not enclose the lower pad of the selected fixed via.
+    let rail_width = match mesh {
+        Some(m) => m.rail_width,
+        None => ceil(
+            i128::from(rail.width.unwrap_or(0)).max(2 * i128::from(stack.bottom.y)),
+            2 * grid,
+        )?,
+    };
     let width = cfg
         .strap_width
         .or(strap.width)
-        .ok_or_else(|| invalid("supply strap width absent"))?
-        .max(strap.width.unwrap_or(0))
-        .max(
-            stack
-                .landings
-                .iter()
-                .map(|(_, width)| *width)
-                .max()
-                .unwrap_or(0),
-        );
-    let spacing = cfg
-        .strap_spacing
-        .or(strap.spacing)
-        .ok_or_else(|| invalid("supply strap spacing absent"))?
-        .max(strap.spacing.unwrap_or(0));
-    let mut full = rails.clone();
-    full.row_rails
-        .retain(|r| r.x_start == design.core_area.lx && r.x_end == design.core_area.ux);
-    let supply_region = Rect {
-        lx: integer(
-            i128::from(design.die_area.lx) + i128::from(cfg.supply_left_inset.unwrap_or(0)),
-        )?,
-        ..design.die_area
-    };
-    let mut out = build_supply_grid(
-        supply_region,
-        design.core_area,
-        grid,
-        &full,
-        &cfg.rail_layer,
-        rail.width.ok_or_else(|| invalid("rail width absent"))?,
-        &LayerSpec {
-            name: cfg.strap_layer.clone(),
-            width,
-            spacing,
-        },
-        &stack.abstract_via,
-        &limits,
-    )
-    .map_err(|e| invalid(e.to_string()))?;
-    let base_vias = std::mem::take(&mut out.vias);
-    let base_wires = out.wires.clone();
-    let mut b = Builder {
-        out,
-        die: design.die_area,
-        grid,
-        work: 0,
-        limits: &limits,
-    };
-    for v in base_vias {
-        b.stack(&stack, v.polarity, v.at)?;
-    }
-    let spans: Vec<&RailSpan> = rails
-        .row_rails
-        .iter()
-        .filter(|r| r.x_start != design.core_area.lx || r.x_end != design.core_area.ux)
-        .collect();
-    if spans.is_empty() {
-        b.out.work_units += b.work;
-        return Ok(b.out);
+        .ok_or_else(|| invalid("supply strap width absent"))?;
+    let spacing = cfg.strap_spacing.or(strap.spacing).unwrap_or(grid);
+    if width <= 0
+        || width < strap.width.unwrap_or(0)
+        || width / 2 < stack.top.x
+        || rail_width < rail.width.unwrap_or(0)
+        || rail_width / 2 < stack.bottom.y
+        || spacing < strap.spacing.unwrap_or(0)
+    {
+        return Err(invalid(
+            "PDN dimensions violate LEF width, spacing or via enclosure",
+        ));
     }
     let blocks = rustroad_core::fixed::envelopes(design)?;
-    let mut ranges: Vec<(i64, i64)> = blocks
-        .iter()
-        .map(|r| (r.lx.max(design.core_area.lx), r.ux.min(design.core_area.ux)))
-        .filter(|(a, z)| a < z)
-        .collect();
-    ranges.sort_unstable();
-    let mut bands = Vec::new();
-    let mut x = design.core_area.lx;
-    for (a, z) in ranges {
-        if x < a {
-            bands.push((x, a));
+    let mut channels = bands(
+        core.lx,
+        core.ux,
+        blocks.iter().map(|r| (r.lx, r.ux)).collect(),
+    );
+    // A narrow peripheral row between a macro halo and the core edge can
+    // still be powered. Use only the free die margin for the missing part
+    // of the pair, and extend those row ends to enclose the landing below.
+    let west = add(design.die_area.lx, cfg.supply_left_inset.unwrap_or(0))?;
+    let mut left = core.lx.max(west);
+    let mut right = core.ux;
+    for (lo, hi) in &mut channels {
+        let pair = 2 * i128::from(width) + i128::from(spacing);
+        if *lo == core.lx {
+            left = left.min(integer(i128::from(*hi) - pair)?).max(west);
+            *lo = left;
+        } else if *hi == core.ux {
+            right = right
+                .max(integer(i128::from(*lo) + pair)?)
+                .min(design.die_area.ux);
+            *hi = right;
         }
-        x = x.max(z);
     }
-    if x < design.core_area.ux {
-        bands.push((x, design.core_area.ux));
+    let xs = lines(&mut b, channels, mesh.map(|m| m.vertical), width, spacing)?;
+    let half = width / 2;
+    let mut sources = BTreeSet::new();
+    for &(p, x) in &xs {
+        b.wire(p, &cfg.strap_layer, width, [x, core.ly], [x, core.uy])?;
+        if mesh.is_none() && sources.insert(p) {
+            b.port(p, &cfg.strap_layer, x, core.ly, half)?;
+        }
     }
-    let base: Vec<SupplyWire> = base_wires
+    let mut fed = BTreeSet::new();
+    for (p, y, a, z) in rails(design, rows, &b.limits)? {
+        let a = if a == core.lx { a.min(left) } else { a };
+        let z = if z == core.ux { z.max(right) } else { z };
+        if i128::from(z) - i128::from(a) <= i128::from(rail_width) {
+            return Err(invalid("supply row too short for rail endcaps"));
+        }
+        let h = rail_width / 2;
+        let r = b.wire(
+            p,
+            &cfg.rail_layer,
+            rail_width,
+            [add(a, h)?, y],
+            [add(z, -h)?, y],
+        )?;
+        let mut landed = false;
+        for &(q, x) in &xs {
+            b.charge(1)?;
+            if p == q && add(x, -stack.bottom.x)? >= r.lx && add(x, stack.bottom.x)? <= r.ux {
+                b.stack(&stack, p, [x, y])?;
+                landed = true;
+                fed.insert((p, x));
+            }
+        }
+        if !landed {
+            return Err(invalid(format!(
+                "no {p:?} strap over rail at y={y} [{a},{z}]"
+            )));
+        }
+    }
+    if let Some(mesh) = mesh {
+        let top = layer(bundle, &mesh.top_layer)?;
+        let cross = Stack::new(
+            bundle,
+            grid,
+            &cfg.strap_layer,
+            &mesh.top_layer,
+            std::slice::from_ref(&mesh.top_via),
+            &[mesh.top_cut_pitch],
+        )?;
+        if width < top.width.unwrap_or(0)
+            || half < cross.top.y
+            || spacing < top.spacing.unwrap_or(0)
+            || cross.bottom.x > add(half, spacing.saturating_sub(strap.spacing.unwrap_or(0)))?
+        {
+            return Err(invalid(
+                "inadequate PDN strap crossing enclosure or spacing",
+            ));
+        }
+        let channels = bands(
+            core.ly,
+            core.uy,
+            blocks.iter().map(|r| (r.ly, r.uy)).collect(),
+        );
+        let ys = lines(&mut b, channels, Some(mesh.horizontal), width, spacing)?;
+        for (p, y) in ys {
+            b.wire(p, &mesh.top_layer, width, [core.lx, y], [core.ux, y])?;
+            for &(q, x) in &xs {
+                b.charge(1)?;
+                if q != p {
+                    continue;
+                }
+                // Extend the lower conductor locally to enclose both cuts
+                // without widening the entire routing obstruction.
+                if cross.bottom.x > half {
+                    let dx = cross.bottom.x - half;
+                    b.wire(
+                        p,
+                        &cfg.strap_layer,
+                        width,
+                        [add(x, -dx)?, y],
+                        [add(x, dx)?, y],
+                    )?;
+                }
+                b.stack(&cross, p, [x, y])?;
+                b.port(p, &mesh.top_layer, x, y, half)?;
+            }
+        }
+    } else if fed.len() != xs.len() {
+        return Err(invalid("unconnected channel strap"));
+    }
+    crate::macro_supply::collect(design, bundle, &mut b.out)?;
+    if b.out.wires.len() > b.limits.max_wires
+        || b.out.vias.len() > b.limits.max_vias
+        || b.out.work_units > b.limits.max_work
+    {
+        return Err(Error::Budget("macro power grid".into()));
+    }
+    Ok(b.out)
+}
+
+/// Project the fixed metal onto the rows that actually carry non-PG cell
+/// geometry on that layer. Upper metals and stacks inside the legal shared
+/// rail band do not consume placement sites. Include both row orientations.
+pub(super) fn placement_keepouts<'a>(
+    design: &Design,
+    bundle: &'a PhysicalBundle,
+    supply: &SupplyGrid,
+) -> Result<Vec<Rect>> {
+    use rustroad_core::connectivity::Geometry;
+    if !bundle
+        .config
+        .as_ref()
+        .is_some_and(|c| c.supply_mesh.is_some())
+    {
+        return Ok(Vec::new());
+    }
+    let h = design.site.height;
+    let mut clearance = BTreeMap::<&str, i64>::new();
+    let mut used = BTreeSet::new();
+    for (cell, &id) in design
+        .cells
         .iter()
-        .filter(|w| w.layer == cfg.strap_layer)
-        .cloned()
-        .collect();
-    if base.len() != 2 {
-        return Err(invalid("expected two primary spines"));
-    }
-    let mut channels = Vec::new();
-    for (lo, hi) in bands {
-        b.tick()?;
-        if lo == design.core_area.lx {
-            channels.push((lo, hi, [base[0].start[0], base[1].start[0]]));
+        .zip(&bundle.connectivity.instance_masters)
+    {
+        if cell.fixed.is_some() || !used.insert(id) {
             continue;
         }
-        let half = base[0].width / 2;
-        let px = ceil(i128::from(lo) + i128::from(half), grid)?;
-        let gx = integer(i128::from(px) + i128::from(base[0].width) + i128::from(spacing))?;
-        if i128::from(gx) + i128::from(half) > i128::from(hi) {
-            continue;
-        }
-        channels.push((lo, hi, [px, gx]));
-        for (i, x) in [px, gx].into_iter().enumerate() {
-            let mut w = base[i].clone();
-            w.start[0] = x;
-            w.end[0] = x;
-            b.wire(w)?;
-            for row in &base_wires {
-                b.tick()?;
-                if row.layer == cfg.rail_layer && row.polarity == base[i].polarity {
-                    let bounds = wire_bounds(row).map_err(|e| invalid(e.to_string()))?;
-                    if stack
-                        .abstract_via
-                        .lower
-                        .iter()
-                        .all(|r| shift(*r, [x, row.start[1]]).is_ok_and(|r| within(bounds, r)))
-                    {
-                        b.stack(&stack, base[i].polarity, [x, row.start[1]])?;
+        let m = &bundle.connectivity.masters[id as usize];
+        let signal = m
+            .pins
+            .iter()
+            .filter(|pin| !pin.use_.is_supply())
+            .flat_map(|pin| pin.ports.iter().flatten());
+        for shape in signal.chain(&m.obstructions) {
+            let mut include = |layer: &'a str, y: i64| {
+                let edge = y.min(h.saturating_sub(y)).max(0);
+                clearance
+                    .entry(layer)
+                    .and_modify(|v| *v = (*v).min(edge))
+                    .or_insert(edge);
+            };
+            match shape {
+                Geometry::Rect { layer, rect } => {
+                    include(layer, rect[1]);
+                    include(layer, rect[3]);
+                }
+                Geometry::Polygon { layer, points } => {
+                    for p in points {
+                        include(layer, p[1]);
                     }
                 }
             }
         }
     }
-    let pad_top = stack
-        .abstract_via
-        .upper
-        .iter()
-        .map(|r| r.uy)
-        .max()
-        .ok_or_else(|| invalid("supply upper pad absent"))?;
-    let mut reach = BTreeMap::<(RailPolarity, i64), i64>::new();
-    for span in spans {
-        b.tick()?;
-        let channel = channels
-            .iter()
-            .find(|(lo, _, points)| {
-                (*lo == design.core_area.lx && span.x_start == design.core_area.lx)
-                    || (points[0] >= span.x_start && points[1] <= span.x_end)
-            })
-            .ok_or_else(|| invalid("segmented row has no macro-free power channel"))?;
-        let i = usize::from(span.polarity == RailPolarity::Ground);
-        let x = channel.2[i];
-        let y = integer(
-            ((i128::from(span.y_min) + i128::from(span.y_max)) / 2).div_euclid(i128::from(grid))
-                * i128::from(grid),
-        )?;
-        let half = (y - span.y_min).min(span.y_max - y);
-        let width = integer(2 * i128::from(half))?;
-        let w = SupplyWire {
-            polarity: span.polarity,
-            layer: cfg.rail_layer.clone(),
-            width,
-            start: [span.x_start.min(x), y],
-            end: [span.x_end.max(x), y],
+    let mut out = BTreeSet::new();
+    let rows: BTreeSet<_> = design.rows.iter().map(|r| r.y).collect();
+    let mut work = 0usize;
+    for wire in &supply.wires {
+        let Some(&edge) = clearance.get(wire.layer.as_str()) else {
+            continue;
         };
-        let bounds = wire_bounds(&w).map_err(|e| invalid(e.to_string()))?;
-        if !stack
-            .abstract_via
-            .lower
-            .iter()
-            .all(|r| shift(*r, [x, y]).is_ok_and(|r| within(bounds, r)))
-        {
-            return Err(invalid("segmented rail does not enclose stack landing"));
-        }
-        b.wire(w)?;
-        b.stack(&stack, span.polarity, [x, y])?;
-        let top = ceil(i128::from(y) + i128::from(pad_top), grid)?;
-        let entry = reach.entry((span.polarity, x)).or_insert(top);
-        *entry = (*entry).max(top);
-    }
-    // `reach` has at most one entry per span, each already ticked above: no
-    // extra work, so a layout without extensions keeps its stored state.
-    for ((polarity, x), top) in reach {
-        let spine = b
-            .out
-            .wires
-            .iter_mut()
-            .find(|w| {
-                w.layer == cfg.strap_layer
-                    && w.polarity == polarity
-                    && w.start[0] == x
-                    && w.end[0] == x
-            })
-            .ok_or_else(|| invalid("segmented rail stack has no channel spine"))?;
-        if spine.start[1] > spine.end[1] {
-            return Err(invalid("channel spine must run upward"));
-        }
-        spine.end[1] = spine.end[1].max(top);
-        let bounds = wire_bounds(spine).map_err(|e| invalid(e.to_string()))?;
-        if !within(b.die, bounds) {
-            return Err(invalid("extended channel spine outside die"));
+        let r = wire_bounds(wire).map_err(|e| invalid(e.to_string()))?;
+        for &y in rows.range(r.ly.saturating_sub(h)..r.uy) {
+            work += 1;
+            if work > SupplyLimits::default().max_work || out.len() > 65_536 {
+                return Err(Error::Budget("supply placement intersections".into()));
+            }
+            let top = add(y, h)?;
+            if add(y, edge)? < r.uy && add(top, -edge)? > r.ly {
+                out.insert((y, top, r.lx, r.ux));
+            }
         }
     }
-    // Rail continuity assumes each stack reaches a spine of its polarity:
-    // check every strap pad instead (run14 left 265 pads beside their spines,
-    // 132 floating supply nets that only LVS reported). This check is budgeted
-    // but kept out of `work_units`, which is part of the validated state:
-    // counting it made v23 reject geometry-identical workspaces.
-    let top_via = stack
-        .names
-        .last()
-        .ok_or_else(|| invalid("empty supply via stack"))?;
-    let top_pads = stack
-        .pads
-        .last()
-        .and_then(|p| p.get(&cfg.strap_layer))
-        .ok_or_else(|| invalid("supply upper pad absent"))?;
-    let mut checked = b.work;
-    for v in b.out.vias.iter().filter(|v| &v.name == top_via) {
-        checked = checked
-            .checked_add(1)
-            .filter(|w| *w <= limits.max_work)
-            .ok_or_else(|| Error::Budget("segmented supply work limit".into()))?;
-        let landed = b.out.wires.iter().any(|w| {
-            w.layer == cfg.strap_layer
-                && w.polarity == v.polarity
-                && wire_bounds(w).is_ok_and(|r| {
-                    top_pads
-                        .iter()
-                        .all(|p| shift(*p, v.at).is_ok_and(|p| within(r, p)))
-                })
-        });
-        if !landed {
-            return Err(invalid(format!(
-                "supply stack at {:?} lands beside every {} spine",
-                v.at, cfg.strap_layer
-            )));
-        }
-    }
-    let mut seen = BTreeSet::new();
-    b.out
-        .vias
-        .retain(|v| seen.insert((v.polarity, v.name.clone(), v.at)));
-    let mut seen = BTreeSet::new();
-    b.out
-        .wires
-        .retain(|w| seen.insert((w.polarity, w.layer.clone(), w.width, w.start, w.end)));
-    b.out.work_units += b.work;
-    b.out.scope = "segmented_row_rails_and_macro_free_channel_spines".into();
-    Ok(b.out)
+    Ok(out
+        .into_iter()
+        .map(|(ly, uy, lx, ux)| Rect { lx, ly, ux, uy })
+        .collect())
 }

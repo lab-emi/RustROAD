@@ -535,11 +535,18 @@ pub fn place_with_device(
         }
         bundle.placement_seed = Some(sd);
     }
-    if let Some(bundle) = &mut metadata.physical
+    let supply = if let Some(bundle) = &mut metadata.physical
         && bundle.config.is_some()
     {
         crate::physical::clear_fillers(&mut metadata.design, bundle)?;
-    }
+        Some(physical::plan_supply(
+            &metadata.design,
+            bundle,
+            limits.max_expansions,
+        )?)
+    } else {
+        None
+    };
     let placement = rustroad_core::place_design_cpu_ref(&metadata.design, limits)?;
     let mut records = placement.cells;
     let mut expansions = placement.expansions;
@@ -552,6 +559,7 @@ pub fn place_with_device(
             records,
             limits,
             device,
+            supply.expect("planned physical supply"),
         )?;
         records = p;
         expansions = expansions

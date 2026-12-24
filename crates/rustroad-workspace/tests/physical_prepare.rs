@@ -97,6 +97,7 @@ fn config() -> PhysicalConfig {
         io_width: None,
         io_min_area: false,
         io_spacing: None,
+        supply_mesh: None,
         strap_width: None,
         strap_spacing: None,
         supply_left_inset: None,
@@ -236,8 +237,114 @@ fn clock_fixture(max_buffers: usize) -> Fixture {
     )
 }
 
+fn mesh_fixture(cut_pitch: i64) -> Fixture {
+    let mut cfg = config();
+    cfg.strap_width = Some(400);
+    cfg.strap_spacing = Some(400);
+    cfg.supply_mesh = Some(
+        serde_json::from_value(serde_json::json!({
+            "rail_width":200, "vertical":{"pitch":2000,"offset":800},
+            "horizontal":{"pitch":10000,"offset":7000}, "top_layer":"M4","top_via":"V24",
+            "cut_pitches":[cut_pitch],"top_cut_pitch":200
+        }))
+        .unwrap(),
+    );
+    let f = Fixture::new(LOGIC, &cfg);
+    let via="LAYER M4 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.4 ; WIDTH 0.2 ; SPACING 0.2 ; END M4
+LAYER V2 TYPE CUT ; WIDTH 0.06 ; SPACING 0.06 ; END V2
+VIA V24 DEFAULT
+LAYER M2 ; RECT -0.05 -0.05 0.05 0.05 ;
+LAYER V2 ; RECT -0.03 -0.03 0.03 0.03 ;
+LAYER M4 ; RECT -0.05 -0.05 0.05 0.05 ; END V24
+END LIBRARY";
+    fs::write(
+        &f.sources.technology_lef,
+        TECHNOLOGY.replace("END LIBRARY", via),
+    )
+    .unwrap();
+    f
+}
+
 #[test]
-fn inset_supply_stack_keeps_original_vias_and_enclosed_intermediate_metal() {
+fn mesh_round_trips_above_row_scaled_limits_and_exports_all_top_ports() {
+    let f = mesh_fixture(200);
+    f.import().unwrap();
+    place(&f.workspace, "rev1", &limits()).unwrap();
+    let snapshot = read(
+        &f.workspace,
+        &Limits {
+            max_rows: 2,
+            ..limits()
+        },
+    )
+    .unwrap();
+    let supply = &snapshot
+        .metadata()
+        .physical
+        .as_ref()
+        .unwrap()
+        .state
+        .as_ref()
+        .unwrap()
+        .supply;
+    assert_eq!(supply.wires.len(), 3 + 10 + 2);
+    assert_eq!(supply.vias.len(), 3 * 5 * 2 + 10 * 2);
+    assert_eq!(supply.ports.len(), 10);
+    assert!(
+        supply
+            .ports
+            .iter()
+            .all(|p| p.layer == "M4" && p.rect.lx >= 5000 && p.rect.ux <= 15000)
+    );
+    let mut bytes = Vec::new();
+    snapshot.export_def(&mut bytes).unwrap();
+    let def = String::from_utf8(bytes).unwrap();
+    assert_eq!(def.matches("+ PORT + LAYER M4").count(), 10);
+    assert_eq!(def.matches("+ SHAPE FOLLOWPIN").count(), 3);
+    assert_eq!(def.matches("+ SHAPE STRIPE").count(), 12);
+}
+
+#[test]
+fn mesh_straps_block_only_layers_with_interior_cell_metal() {
+    // M2 stripes in this deliberately dense fixture occupy every site.
+    // The usual M1-only cells still place. A signal pin on M2 cannot.
+    for layer in ["M1", "M2"] {
+        let f = mesh_fixture(200);
+        let mut cfg: PhysicalConfig =
+            serde_json::from_slice(&fs::read(&f.config_path).unwrap()).unwrap();
+        cfg.placer = Some(Default::default());
+        fs::write(&f.config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        fs::write(
+            &f.sources.cell_lef,
+            library().replace("LAYER M1 ; RECT 0.3", &format!("LAYER {layer} ; RECT 0.3")),
+        )
+        .unwrap();
+        f.import().unwrap();
+        let placed = place(&f.workspace, "rev1", &limits());
+        if layer == "M1" {
+            placed.unwrap();
+        } else {
+            let error = placed.unwrap_err();
+            assert!(
+                error.to_string().contains("no free row interval"),
+                "{error}"
+            );
+            assert_eq!(f.head(), "rev1\n");
+        }
+    }
+}
+
+#[test]
+fn illegal_cut_pitch_rejected_before_publication() {
+    let f = mesh_fixture(100);
+    f.import().unwrap();
+    let e = place(&f.workspace, "rev1", &limits()).unwrap_err();
+    assert!(e.to_string().contains("cut array"), "{e}");
+    assert_eq!(f.head(), "rev1\n");
+}
+
+#[test]
+fn in_core_stack_keeps_original_vias_and_enclosed_intermediate_metal() {
     // Three logic cells and two rows; <1 MiB including the workspace.
     let mut cfg = config();
     cfg.strap_layer = "M3".into();
@@ -265,7 +372,7 @@ fn inset_supply_stack_keeps_original_vias_and_enclosed_intermediate_metal() {
         .supply;
     assert!(supply.vias.iter().any(|v| v.name == "V12"));
     assert!(supply.vias.iter().any(|v| v.name == "V23"));
-    assert_eq!(supply.vias.iter().map(|v| v.at[0]).min(), Some(1100));
+    assert_eq!(supply.vias.iter().map(|v| v.at[0]).min(), Some(9800));
     for v in &supply.vias {
         assert!(
             supply
@@ -296,8 +403,7 @@ fn inset_supply_stack_keeps_original_vias_and_enclosed_intermediate_metal() {
 #[test]
 fn split_rail_stacks_above_the_last_full_row_land_on_a_spine() {
     // A fixed block on the upper row splits its rails above the last
-    // full-width row (as SRAMs on the Ibex floorplan do). The primary grid
-    // ends at that row, so every stack's strap pad must still sit on an
+    // full-width row. Every stack's strap pad must still sit on an
     // extended spine of its polarity, never beside one. <1 MiB per test.
     let mut cfg = config();
     cfg.macro_supply = Some(rustroad_workspace::macro_supply::Config {
@@ -308,6 +414,7 @@ fn split_rail_stacks_above_the_last_full_row_land_on_a_spine() {
         wire_width: 200,
         wire_spacing: None,
         nearest_spine: false,
+        connect_all_ports: false,
     });
     let f = Fixture::new(
         "module chip(input a, output y, output h, output l);\n\
@@ -387,6 +494,7 @@ fn macro_supply_fixture(vdd_ports: &[&str], vss_ports: &[&str]) -> Fixture {
         wire_width: 200,
         wire_spacing: None,
         nearest_spine: false,
+        connect_all_ports: false,
     });
     let f = Fixture::new(
         "module chip(input a, output y, output h, output l);\n\
@@ -425,6 +533,45 @@ OBS LAYER M1 ; RECT 0 0 2 2 ; END\nEND RAM\nEND LIBRARY",
     )
     .unwrap();
     f
+}
+
+#[test]
+fn separate_macro_stripes_get_individual_vias_on_one_collector() {
+    let f = macro_supply_fixture(
+        &["0.2 1.5 0.8 1.8", "1.2 1.5 1.8 1.8"],
+        &["0.2 0.2 1.8 0.5"],
+    );
+    let mut config: PhysicalConfig =
+        serde_json::from_slice(&fs::read(&f.config_path).unwrap()).unwrap();
+    config.macro_supply.as_mut().unwrap().connect_all_ports = true;
+    fs::write(&f.config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    f.import().unwrap();
+    place(&f.workspace, "rev1", &limits()).unwrap();
+    let snapshot = read(&f.workspace, &limits()).unwrap();
+    let state = snapshot
+        .metadata()
+        .physical
+        .as_ref()
+        .unwrap()
+        .state
+        .as_ref()
+        .unwrap();
+    let grid = &state.supply;
+    let power = rustroad_core::power::RailPolarity::Power;
+    for x in [9500, 10500] {
+        assert!(
+            grid.vias
+                .iter()
+                .any(|v| v.name == "V23" && v.polarity == power && v.at == [x, 8650])
+        );
+    }
+    assert_eq!(
+        grid.wires
+            .iter()
+            .filter(|w| w.layer == "M3" && w.polarity == power)
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -495,6 +642,7 @@ fn ring_macro_fixture(wire_spacing: Option<i64>) -> Fixture {
         wire_width: 200,
         wire_spacing,
         nearest_spine: false,
+        connect_all_ports: false,
     });
     let f = Fixture::new(
         "module chip(input a, output y, output h, output l);\n\
@@ -599,12 +747,8 @@ fn concentric_macro_supply_rings_fail_when_no_row_clears_the_spacing() {
 
 #[test]
 fn nearest_spine_collectors_stay_beside_their_macro() {
-    // A block with its power ring on the right and its ground ring on the
-    // left, nearer to a macro-free channel with its own spines on its right
-    // than to the left-margin spines. By default both collectors run to the
-    // left-margin spines; with `nearest_spine` both run to the channel's
-    // spines, and the ground collector, which now shares the power
-    // collector's x range, takes the next row. Seven cells, six rows: <1 MiB.
+    // Two in-core channels. The nearer strap for each pin is on its
+    // own side of the block, so the collectors can use the same height.
     let ram = "MACRO RAM\nCLASS BLOCK ; ORIGIN 0 0 ; SIZE 4 BY 8 ; SYMMETRY X Y ;\n\
 PIN D DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M2 ; RECT 1.9 0 2.1 0.2 ; END END D\n\
 PIN VDD DIRECTION INOUT ; USE POWER ; PORT LAYER M2 ; RECT 3.4 0.4 3.6 7.6 ; END END VDD\n\
@@ -650,35 +794,18 @@ OBS LAYER M1 ; RECT 0 0 4 8 ; END\nEND RAM\nEND LIBRARY";
             .map(|w| w.start[0])
             .collect()
     };
-    let legacy = run(false);
+    let first = run(false);
     let near = run(true);
-    // The left-margin spines lie left of the core (x < 5 um), the channel
-    // ones right of the block (x > 13 um).
-    let power_spines = spine_xs(&near, Power);
-    assert!(power_spines.iter().any(|&x| x < 5000) && power_spines.iter().any(|&x| x > 13000));
-    assert!(
-        collector(&legacy, Power).start[0] < 5000,
-        "legacy: left margin"
-    );
-    assert!(collector(&legacy, Ground).start[0] < 5000);
+    assert_eq!(spine_xs(&near, Power), [6800, 13800]);
+    assert_eq!(collector(&first, Power).start[0], 6800);
+    assert_eq!(collector(&first, Ground).start[0], 7200);
     let p = collector(&near, Power);
-    assert!(p.start[0] > 13000, "power runs to the channel spine: {p:?}");
-    assert_eq!(p.end, [12500, 11000], "the ring centre on the right side");
     let g = collector(&near, Ground);
-    assert!(
-        g.start[0] > 13000,
-        "ground runs to the channel spine: {g:?}"
-    );
-    assert_eq!(
-        g.end,
-        [9200, 13000],
-        "it clears the power collector one row up"
-    );
-    assert_eq!(
-        collector(&legacy, Ground).end,
-        [9200, 13000],
-        "legacy overlaps too"
-    );
+    assert_eq!(p.start, [13800, 11000]);
+    assert_eq!(g.start, [7200, 11000]);
+    assert_eq!(p.end, [12500, 11000]);
+    assert_eq!(g.end, [9200, 11000]);
+    assert_eq!(collector(&first, Ground).end, [9200, 13000]);
     // Every pin via lands on its collector and the channel spine reaches it.
     let channel = near
         .wires

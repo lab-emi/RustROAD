@@ -95,9 +95,27 @@ pub struct PortBuffer {
     pub input_pin: String,
     pub output_pin: String,
 }
+/// In-core mesh policy. All dimensions, including the cut centre pitches,
+/// are expressed in the exact database units of the technology LEF.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupplyMesh {
+    pub rail_width: i64,
+    pub vertical: rustroad_core::pdn::StrapPattern,
+    pub horizontal: rustroad_core::pdn::StrapPattern,
+    pub top_layer: String,
+    pub top_via: String,
+    /// Two cuts per interface at the specified pitch. A zero selects a
+    /// single, centred fixed via (for a transition with a larger cut).
+    pub cut_pitches: Vec<i64>,
+    pub top_cut_pitch: i64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PhysicalConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supply_mesh: Option<SupplyMesh>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macro_supply: Option<crate::macro_supply::Config>,
     pub power_net: String,
@@ -326,6 +344,17 @@ pub struct WeightUse {
 }
 impl PhysicalConfig {
     pub fn validate(&self) -> Result<()> {
+        if let Some(mesh) = &self.supply_mesh
+            && (mesh.cut_pitches.len() != self.rail_via_stack.len().max(1)
+                || mesh.cut_pitches.iter().any(|p| *p < 0)
+                || mesh.top_cut_pitch <= 0
+                || mesh.rail_width <= 0
+                || !rustroad_core::valid_object_name(&mesh.top_layer)
+                || !rustroad_core::valid_object_name(&mesh.top_via)
+                || [&self.strap_layer, &self.io_layer, &self.rail_layer].contains(&&mesh.top_layer))
+        {
+            return Err(Error::Invalid("invalid supply mesh configuration".into()));
+        }
         if self.rail_via_stack.len() > 8
             || self
                 .rail_via_stack
@@ -1398,19 +1427,15 @@ pub(super) fn relink(bundle: &mut PhysicalBundle) -> Result<()> {
     validate_ties(bundle)
 }
 
-pub(super) fn prepare(
-    design: &mut Design,
-    bundle: &mut PhysicalBundle,
-    placed: Vec<Placed>,
-    limits: &Limits,
-) -> Result<(Vec<Placed>, usize)> {
-    prepare_with_device(
-        design,
-        bundle,
-        placed,
-        limits,
-        rusteda_compute::device::DeviceChoice::Cpu,
-    )
+/// Only the row geometry and fixed macro placements are inputs. Do not
+/// derive the power network from tentative cell positions or filler choices.
+pub(super) fn plan_supply(
+    design: &Design,
+    bundle: &PhysicalBundle,
+    work: usize,
+) -> Result<SupplyGrid> {
+    let rows = rustroad_core::fixed::row_segments(design, work)?;
+    crate::segmented_supply::build(design, bundle, &rows)
 }
 
 pub(super) fn prepare_with_device(
@@ -1419,6 +1444,7 @@ pub(super) fn prepare_with_device(
     mut placed: Vec<Placed>,
     limits: &Limits,
     device: rusteda_compute::device::DeviceChoice,
+    supply: SupplyGrid,
 ) -> Result<(Vec<Placed>, usize)> {
     let cfg = bundle
         .config
@@ -1445,6 +1471,7 @@ pub(super) fn prepare_with_device(
             gap,
             limits,
             device,
+            &supply,
         )?)
     } else {
         None
@@ -1524,7 +1551,15 @@ pub(super) fn prepare_with_device(
             });
         }
     }
-    finish_placement(design, bundle, placed, limits, &row_segments, tap_work)
+    finish_placement(
+        design,
+        bundle,
+        placed,
+        limits,
+        &row_segments,
+        tap_work,
+        supply,
+    )
 }
 
 /// Fill and rebuild physical tables from legal logic and tap positions.
@@ -1535,6 +1570,7 @@ pub(super) fn finish_placement(
     limits: &Limits,
     row_segments: &[rustroad_core::Row],
     tap_work: usize,
+    supply: SupplyGrid,
 ) -> Result<(Vec<Placed>, usize)> {
     let cfg = bundle
         .config
@@ -1656,7 +1692,7 @@ pub(super) fn finish_placement(
     bundle
         .connectivity
         .validate(design, &crate::pdk::connection_limits(design)?)?;
-    let state = layout(design, bundle, &placed)?;
+    let state = layout(design, bundle, &placed, supply)?;
     let expansions = bundle
         .generated_fillers
         .len()
@@ -1674,7 +1710,7 @@ pub(super) fn finish_placement(
                 | "PHYSICAL_SIGNOFF_UNCHECKED"
         )
     });
-    bundle.diagnostics.push(crate::pdk::Diagnostic{code:"PHYSICAL_SIGNOFF_UNCHECKED".into(),source:"physical_preparation".into(),occurrences:1,message:"Primary metal rails/spines/vias and I/O geometry are generated and locally checked; well/tap continuity, DRC, IR/EM and extracted timing are not verified by this pass".into()});
+    bundle.diagnostics.push(crate::pdk::Diagnostic{code:"PHYSICAL_SIGNOFF_UNCHECKED".into(),source:"physical_preparation".into(),occurrences:1,message:"In-core supply rails, straps, vias and I/O geometry are generated and locally checked; well/tap continuity, DRC, IR/EM and extracted timing are not verified by this pass".into()});
     Ok((placed, expansions))
 }
 
@@ -1695,6 +1731,7 @@ pub(super) fn layout(
     design: &Design,
     bundle: &PhysicalBundle,
     placed: &[Placed],
+    supply: SupplyGrid,
 ) -> Result<PhysicalState> {
     let cfg = bundle
         .config
@@ -1798,8 +1835,30 @@ pub(super) fn layout(
         )));
     }
     let io_pins = io_pins(design, bundle)?;
-    let mut supply = crate::segmented_supply::build(design, bundle, &rails)?;
-    crate::macro_supply::collect(design, bundle, placed, &mut supply)?;
+    // A row edge shared by two mirrored rows is a single conductor. Every
+    // validated LEF interval must overlap its preplanned rail.
+    let mut tracks = std::collections::BTreeMap::new();
+    for wire in supply.wires.iter().filter(|w| w.layer == cfg.rail_layer) {
+        let r =
+            rustroad_core::supply::wire_bounds(wire).map_err(|e| Error::Invalid(e.to_string()))?;
+        tracks.insert((wire.polarity, wire.start[1], r.lx), r);
+    }
+    for span in &rails.row_rails {
+        let row = &row_segments[span.row as usize];
+        let y = match span.edge {
+            rustroad_core::power::RailEdge::Bottom => row.y,
+            rustroad_core::power::RailEdge::Top => row.y + design.site.height,
+        };
+        if !tracks
+            .range((span.polarity, y, i64::MIN)..=(span.polarity, y, span.x_start))
+            .next_back()
+            .is_some_and(|(_, r)| r.ux >= span.x_end && r.ly < span.y_max && span.y_min < r.uy)
+        {
+            return Err(Error::Invalid(
+                "placed supply pin misses planned rail".into(),
+            ));
+        }
+    }
     let tap_report = if let Some(tap) = &cfg.tap {
         let m = bundle
             .connectivity
@@ -2441,7 +2500,10 @@ pub(crate) fn free_intervals(
         .config
         .as_ref()
         .ok_or_else(|| Error::Invalid("physical config absent".into()))?;
-    let out = tap_free_intervals(design, bundle, cfg)?;
+    let mut out = tap_free_intervals(design, bundle, cfg)?;
+    if let Some(state) = &bundle.state {
+        out = exclude_supply(design, bundle, &state.supply, out)?;
+    }
     block_intervals(
         out,
         &cfg.placement_blockages,
@@ -2941,6 +3003,21 @@ fn analytic_problem<'config>(
     })
 }
 
+fn exclude_supply(
+    design: &Design,
+    bundle: &PhysicalBundle,
+    supply: &SupplyGrid,
+    open: Vec<rustroad_core::place::Interval>,
+) -> Result<Vec<rustroad_core::place::Interval>> {
+    let blocked = crate::segmented_supply::placement_keepouts(design, bundle, supply)?;
+    if open.len().saturating_mul(blocked.len())
+        > rustroad_core::supply::SupplyLimits::default().max_work
+    {
+        return Err(Error::Budget("supply placement intervals".into()));
+    }
+    block_intervals(open, &blocked, design.site.width, design.site.height)
+}
+
 /// Analytic placement precedes physical tap/filler insertion, as before.
 fn analytic_with_device(
     design: &Design,
@@ -2949,14 +3026,16 @@ fn analytic_with_device(
     gap: i64,
     limits: &Limits,
     device: rusteda_compute::device::DeviceChoice,
+    supply: &SupplyGrid,
 ) -> Result<PlacementReport> {
     let AnalyticProblem {
         moving,
-        problem,
+        mut problem,
         limits: place_limits,
         config: pc,
         weight_use,
     } = analytic_problem(design, bundle, placed, gap, limits, None)?;
+    problem.intervals = exclude_supply(design, bundle, supply, problem.intervals)?;
     let mut seed_use = None;
     let mut seeds = Vec::new();
     let result = match &bundle.placement_seed {
@@ -3056,7 +3135,8 @@ pub(super) fn validate_state(
         .state
         .as_ref()
         .ok_or_else(|| Error::Invalid("prepared placement state absent".into()))?;
-    let expected = layout(design, bundle, placed)?;
+    let supply = plan_supply(design, bundle, 64_000_000)?;
+    let expected = layout(design, bundle, placed, supply)?;
     if state != &expected {
         return Err(Error::Invalid(
             "prepared layout differs from validated geometry".into(),
@@ -3325,37 +3405,41 @@ pub(super) fn export_def(
             let ni = *aliases
                 .get(name.as_str())
                 .ok_or_else(|| Error::Invalid("port net absent".into()))?;
-            let (layer, rect) = if p.use_.is_supply() {
+            write!(
+                output,
+                "- {} + NET {} + DIRECTION {} + USE {}",
+                def_name(name),
+                def_name(&model.nets[ni].name),
+                p.direction.def(),
+                model.nets[ni].effective_use().def()
+            )?;
+            let mut add_port = |layer: &str, rect: rustroad_core::Rect| {
+                write!(
+                    output,
+                    " + PORT + LAYER {} ( 0 0 ) ( {} {} ) + FIXED ( {} {} ) N",
+                    def_name(layer),
+                    rect.ux - rect.lx,
+                    rect.uy - rect.ly,
+                    rect.lx,
+                    rect.ly
+                )
+            };
+            if p.use_.is_supply() {
                 let polarity = if p.use_ == PinUse::Power {
                     RailPolarity::Power
                 } else {
                     RailPolarity::Ground
                 };
-                let s = state
-                    .supply
-                    .ports
-                    .iter()
-                    .find(|s| s.polarity == polarity)
-                    .unwrap();
-                (s.layer.as_str(), s.rect)
+                for port in state.supply.ports.iter().filter(|s| s.polarity == polarity) {
+                    add_port(&port.layer, port.rect)?;
+                }
             } else {
-                *geometry
+                let (layer, rect) = geometry
                     .get(name.as_str())
-                    .ok_or_else(|| Error::Invalid("I/O geometry absent".into()))?
-            };
-            writeln!(
-                output,
-                "- {} + NET {} + DIRECTION {} + USE {} + PORT + LAYER {} ( 0 0 ) ( {} {} ) + FIXED ( {} {} ) N ;",
-                def_name(name),
-                def_name(&model.nets[ni].name),
-                p.direction.def(),
-                model.nets[ni].effective_use().def(),
-                def_name(layer),
-                rect.ux - rect.lx,
-                rect.uy - rect.ly,
-                rect.lx,
-                rect.ly
-            )?;
+                    .ok_or_else(|| Error::Invalid("I/O geometry absent".into()))?;
+                add_port(layer, *rect)?;
+            }
+            writeln!(output, " ;")?;
         }
     }
     writeln!(output, "END PINS")?;
@@ -3472,9 +3556,14 @@ pub(super) fn export_def(
                 for w in state.supply.wires.iter().filter(|w| w.polarity == polarity) {
                     write!(
                         output,
-                        "\n  + ROUTED {} {} ( {} {} {} ) ( {} {} {} )",
+                        "\n  + ROUTED {} {} + SHAPE {} ( {} {} {} ) ( {} {} {} )",
                         def_name(&w.layer),
                         w.width,
+                        if w.layer == state.rails.rail_layer {
+                            "FOLLOWPIN"
+                        } else {
+                            "STRIPE"
+                        },
                         w.start[0],
                         w.start[1],
                         w.width / 2,

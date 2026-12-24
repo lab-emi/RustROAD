@@ -1,14 +1,14 @@
-//! Explicit fixed-macro supply collection onto the existing two supply spines.
+//! Explicit fixed-macro supply collection onto fixed in-core straps.
 //!
-//! At most 10k pin connections / 90k vias and 2M geometry comparisons. A pin
-//! uses one enclosed, original-LEF access rectangle. No path enumeration or
+//! At most 10k pin connections / 90k vias and 2M geometry comparisons. Each access
+//! must be enclosed by the original LEF port. No path enumeration or
 //! inferred SRAM implementation. Estimated derived state is below 32 MiB.
 use crate::pdk::{PhysicalBundle, Technology};
 use crate::{Error, Result};
 use rustroad_core::connectivity::{Geometry, PinUse};
 use rustroad_core::power::RailPolarity;
 use rustroad_core::supply::{SupplyGrid, SupplyVia, SupplyWire, wire_bounds};
-use rustroad_core::{Design, Placed, Rect, transform_rect, valid_object_name};
+use rustroad_core::{Design, Rect, transform_rect, valid_object_name};
 use rustroad_formats::lef::{LefGeometry, LefVia};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,11 +30,15 @@ pub struct Config {
     /// Draw each collector to the supply spine of its polarity nearest to
     /// the pin access (primary or channel spine; ties: the earlier spine).
     /// Off (the default) draws every collector to the first spine of its
-    /// polarity, the left-margin one, so a collector of a macro far from
+    /// polarity, the westernmost one, so a collector of a macro far from
     /// the left edge crosses everything between them on the collection
     /// layer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub nearest_spine: bool,
+    /// Independently land every LEF PORT of a supply pin. Use this for
+    /// macros with separate parallel stripes (including the IHP SRAM array).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub connect_all_ports: bool,
 }
 
 fn invalid(s: impl Into<String>) -> Error {
@@ -115,7 +119,6 @@ impl Config {
 pub(crate) fn collect(
     design: &Design,
     bundle: &PhysicalBundle,
-    placed: &[Placed],
     supply: &mut SupplyGrid,
 ) -> Result<()> {
     if !design.cells.iter().any(|c| c.fixed.is_some()) {
@@ -163,9 +166,25 @@ pub(crate) fn collect(
         return Err(invalid("macro via stack does not end at collection layer"));
     }
     let pin_via = metals(tech, via(tech, &cfg.pin_via)?)?;
-    if !pin_via.contains_key(&cfg.pin_layer) || !pin_via.contains_key(&cfg.collection_layer) {
+    // A pin one level below the strap needs the same final transition
+    // as the trunk. Keep its two original vias and an enclosed landing.
+    let mut access_stack = vec![cfg.pin_via.as_str()];
+    if !pin_via.contains_key(&cfg.pin_layer) {
         return Err(invalid("macro pin via connects the wrong layers"));
     }
+    let bridge = if pin_via.contains_key(&cfg.collection_layer) {
+        None
+    } else if pin_via.contains_key(&physical.strap_layer) && cfg.via_stack.len() == 1 {
+        access_stack.push(&cfg.via_stack[0]);
+        Some(metals(tech, via(tech, &cfg.via_stack[0])?)?)
+    } else {
+        return Err(invalid("macro pin via connects the wrong layers"));
+    };
+    let grid_collectors: Vec<_> = supply
+        .wires
+        .iter()
+        .filter(|w| w.layer == cfg.collection_layer)
+        .collect();
     let mut spines = BTreeMap::new();
     let mut all_spines: BTreeMap<RailPolarity, Vec<usize>> = BTreeMap::new();
     for (i, w) in supply.wires.iter().enumerate() {
@@ -248,6 +267,7 @@ pub(crate) fn collect(
     };
     let mut wires: Vec<SupplyWire> = Vec::new();
     let mut vias = Vec::new();
+    let mut collectors = BTreeMap::<_, usize>::new();
     let mut work = 0usize;
     // Budget of the alternative-access search; kept out of `work_units`,
     // which is part of the validated state of existing workspaces.
@@ -258,12 +278,28 @@ pub(crate) fn collect(
         .enumerate()
         .filter(|(_, c)| c.fixed.is_some())
     {
-        let p = placed
-            .get(i)
+        let p = cell
+            .fixed
             .ok_or_else(|| invalid("macro placement missing"))?;
         let master = &bundle.connectivity.masters[bundle.connectivity.instance_masters[i] as usize];
-        for pin in master.pins.iter().filter(|p| p.use_.is_supply()) {
-            if wires.len() >= 10_000 {
+        let pins = master.pins.iter().filter(|p| p.use_.is_supply());
+        if pins.clone().any(|pin| pin.ports.is_empty()) {
+            return Err(invalid(format!(
+                "missing macro supply port on {}",
+                cell.name
+            )));
+        }
+        for (pin, ports) in pins.flat_map(|pin| {
+            let group = if cfg.connect_all_ports {
+                1
+            } else {
+                pin.ports.len()
+            };
+            pin.ports.chunks(group).map(move |ports| (pin, ports))
+        }) {
+            if wires.len() >= 10_000
+                || vias.len() + access_stack.len() + cfg.via_stack.len() > 90_000
+            {
                 return Err(Error::Budget("macro supply pin connection count".into()));
             }
             let polarity = if pin.use_ == PinUse::Power {
@@ -272,7 +308,7 @@ pub(crate) fn collect(
                 RailPolarity::Ground
             };
             let mut target = None;
-            for shape in pin.ports.iter().flatten() {
+            for shape in ports.iter().flatten() {
                 work += 1;
                 if work > 2_000_000 {
                     return Err(Error::Budget("macro supply geometry work".into()));
@@ -292,8 +328,8 @@ pub(crate) fn collect(
                     },
                     p.x,
                     p.y,
-                    p.height,
-                    cell.fixed.unwrap().orientation,
+                    cell.height,
+                    p.orientation,
                 )?;
                 let at = access_point(rect)?;
                 if pin_via[&cfg.pin_layer]
@@ -318,7 +354,7 @@ pub(crate) fn collect(
                     end: at,
                 })
                 .map_err(|e| invalid(e.to_string()))?;
-                for w in &wires {
+                for w in wires.iter().chain(grid_collectors.iter().copied()) {
                     search = search
                         .checked_add(1)
                         .filter(|n| *n <= 2_000_000)
@@ -337,7 +373,7 @@ pub(crate) fn collect(
                 Some(at) if clear(at)? => Some(at),
                 _ => {
                     let mut found = None;
-                    'shapes: for shape in pin.ports.iter().flatten() {
+                    'shapes: for shape in ports.iter().flatten() {
                         let Geometry::Rect { layer, rect } = shape else {
                             continue;
                         };
@@ -353,8 +389,8 @@ pub(crate) fn collect(
                             },
                             p.x,
                             p.y,
-                            p.height,
-                            cell.fixed.unwrap().orientation,
+                            cell.height,
+                            p.orientation,
                         )?;
                         let base = access_point(rect)?;
                         // A later port rectangle can expose the opposite macro
@@ -389,7 +425,12 @@ pub(crate) fn collect(
                             }
                         }
                     }
-                    found.or(target)
+                    if found.is_none() && target.is_some() {
+                        return Err(invalid(
+                            "opposite macro supply collection metals violate spacing",
+                        ));
+                    }
+                    found
                 }
             };
             let at = target.ok_or_else(|| {
@@ -412,30 +453,55 @@ pub(crate) fn collect(
             if !contains(design.die_area, bounds) {
                 return Err(invalid("macro supply wire outside die"));
             }
-            for r in &pin_via[&cfg.collection_layer] {
+            for r in &bridge.as_ref().unwrap_or(&pin_via)[&cfg.collection_layer] {
                 if !contains(bounds, translate(*r, at)?) {
                     return Err(invalid(
                         "macro supply pin via lacks collection metal enclosure",
                     ));
                 }
             }
-            vias.push(SupplyVia {
-                polarity,
-                name: cfg.pin_via.clone(),
-                at,
-            });
+            if let Some(other) = &bridge {
+                let landing = SupplyWire {
+                    polarity,
+                    layer: physical.strap_layer.clone(),
+                    width: cfg.wire_width,
+                    start: [
+                        at[0]
+                            .checked_sub(grid)
+                            .ok_or_else(|| invalid("macro landing overflow"))?,
+                        at[1],
+                    ],
+                    end: [
+                        at[0]
+                            .checked_add(grid)
+                            .ok_or_else(|| invalid("macro landing overflow"))?,
+                        at[1],
+                    ],
+                };
+                let pad = wire_bounds(&landing).map_err(|e| invalid(e.to_string()))?;
+                for r in pin_via[&physical.strap_layer]
+                    .iter()
+                    .chain(&other[&physical.strap_layer])
+                {
+                    if !contains(pad, translate(*r, at)?) {
+                        return Err(invalid("macro pin stack lacks metal enclosure"));
+                    }
+                }
+                wires.push(landing);
+            }
+            for name in &access_stack {
+                vias.push(SupplyVia {
+                    polarity,
+                    name: (*name).into(),
+                    at,
+                });
+            }
             for name in &cfg.via_stack {
                 let v = via(tech, name)?;
                 let vm = metals(tech, v)?;
                 for (metal, rectangles) in vm {
                     let enclosure = if metal == physical.strap_layer {
-                        let mut extended = spine.clone();
-                        extended.end[1] = extended.end[1].max(
-                            at[1]
-                                .checked_add(cfg.wire_width)
-                                .ok_or_else(|| invalid("macro spine extension overflow"))?,
-                        );
-                        wire_bounds(&extended).map_err(|e| invalid(e.to_string()))?
+                        wire_bounds(spine).map_err(|e| invalid(e.to_string()))?
                     } else {
                         translate(
                             Rect {
@@ -481,12 +547,18 @@ pub(crate) fn collect(
                     at: trunk,
                 });
             }
-            supply.wires[index].end[1] = supply.wires[index].end[1].max(
-                at[1]
-                    .checked_add(cfg.wire_width)
-                    .ok_or_else(|| invalid("macro spine extension overflow"))?,
-            );
-            wires.push(wire);
+            // Parallel macro pin stripes share a collector. Keep all access
+            // vias, but draw the common stretch once to avoid double counting
+            // its conductance and area during extraction.
+            let key = (polarity, trunk, at[0].cmp(&trunk[0]));
+            if let Some(&j) = collectors.get(&key) {
+                if at[0].abs_diff(trunk[0]) > wires[j].end[0].abs_diff(trunk[0]) {
+                    wires[j].end = at;
+                }
+            } else {
+                collectors.insert(key, wires.len());
+                wires.push(wire);
+            }
         }
     }
     // Deduplicate coincident straps/vias (e.g. two identical macro banks).

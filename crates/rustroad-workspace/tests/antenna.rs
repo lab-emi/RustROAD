@@ -107,6 +107,7 @@ fn config() -> PhysicalConfig {
         io_width: None,
         io_min_area: false,
         io_spacing: None,
+        supply_mesh: None,
         strap_width: None,
         strap_spacing: None,
         supply_left_inset: None,
