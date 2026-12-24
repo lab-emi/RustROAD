@@ -75,8 +75,10 @@ impl Headroom {
         work_cap: usize,
     ) -> Result<Self> {
         let fallback_fanout = match pdk {
-            // IHP SG13G2 standard-cell Liberty enforces `default_max_fanout : 8`.
+            // Both qualified diode input pins inherit default_fanout_load=1.
+            // SKY130 has no Liberty maximum, so use the flow SDC ceiling.
             Some(AntennaPdk::Ihp) => 8,
+            Some(AntennaPdk::Sky130) => 16,
             _ => FALLBACK_FANOUT,
         };
         let rates = prep
@@ -162,17 +164,11 @@ impl Headroom {
     pub(super) fn allows_diode(&self, name: &str) -> bool {
         self.baseline
             .get(name)
-            .is_some_and(|net| net.sinks < self.fallback_fanout)
-            && self
-                .margins
-                .as_ref()
-                .and_then(|report| report.nets.get(name))
-                .is_none_or(|m| {
-                    m.fanout_slack >= 1.0
-                        && m.capacitance_slack_pf
-                            >= DIODE_ESCAPE_CAP_PF + CAP_MARGIN_FRACTION * m.capacitance_limit_pf
-                        && m.transition_slack_ns >= TRANSITION_MARGIN_NS
-                })
+            .is_some_and(|net| self.fits_diode(name, net.sinks, 0))
+    }
+
+    pub(super) fn fits_diode(&self, name: &str, existing: usize, pending: usize) -> bool {
+        existing.saturating_add(pending) < self.max_sinks_for(name)
     }
 
     pub(super) fn accepts(
@@ -311,4 +307,30 @@ fn measure(
                 .map(|load| (bundle.connectivity.nets[id as usize].name.clone(), *load))
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn diode_load_counts_previous_rounds_and_pending_siblings() {
+        for limit in [8, 16] {
+            let guard = Headroom {
+                baseline: BTreeMap::from([(
+                    "n".into(),
+                    Load {
+                        sinks: limit - 1,
+                        ..Default::default()
+                    },
+                )]),
+                margins: None,
+                rates: vec![],
+                fallback_fanout: limit,
+            };
+            assert!(guard.allows_diode("n"));
+            assert!(!guard.fits_diode("n", limit - 1, 1));
+            assert!(!guard.fits_diode("n", limit, 0));
+            assert!(!guard.fits_diode("unknown", 0, 0));
+        }
+    }
 }

@@ -572,6 +572,7 @@ fn ranked_plan(
     pdk: Option<AntennaPdk>,
     cut_area_model: PathBuf,
     output: PathBuf,
+    retry: bool,
 ) -> Result<Option<GroupRepairPlan>> {
     let macro_nets = macro_touches(session)?;
     let layers: BTreeMap<_, _> = prep
@@ -622,9 +623,10 @@ fn ranked_plan(
     }
     // Prioritize the reference metal cohort. A later round can use the
     // native safety-margin cohort once the larger violations are gone.
-    if scored
-        .iter()
-        .any(|(score, _)| *score >= RANKED_METAL_THRESHOLD)
+    if !retry
+        && scored
+            .iter()
+            .any(|(score, _)| *score >= RANKED_METAL_THRESHOLD)
     {
         scored.retain(|(score, _)| *score >= RANKED_METAL_THRESHOLD);
     }
@@ -683,6 +685,7 @@ pub fn plan_ranked_antenna_groups(
         pdk,
         model_path(pdk, request),
         output,
+        false,
     )
 }
 
@@ -814,7 +817,7 @@ impl Closure<'_> {
                     self.findings = after;
                     inserted += trial_count;
                     // After 3 diode passes, hand any tiny stubborn tail (<= 8 violations)
-                    // straight to jumpers/offsets instead of spending extra full re-routes
+                    // to the next round instead of spending extra full re-routes
                     // adding single diodes to high-ratio trunks.
                     if trials >= 3 && self.findings.count <= 8 {
                         break;
@@ -835,7 +838,7 @@ impl Closure<'_> {
                 let trial_set: BTreeSet<&str> = trial.nets.iter().map(String::as_str).collect();
                 if regressed.is_empty() && after.count >= self.findings.count {
                     // None of the attempted diodes reduced the violation count;
-                    // deny these nets so jumpers/offsets can handle them directly.
+                    // deny these nets for the remainder of this round.
                     direct_offenders.extend(trial.nets.iter().cloned());
                 } else {
                     for net in regressed {
@@ -902,7 +905,7 @@ impl Closure<'_> {
         Ok(false)
     }
 
-    fn jumpers(&mut self, session: &mut Session, prep: &Prepared) -> Result<usize> {
+    fn jumpers(&mut self, session: &mut Session, prep: &Prepared, retry: bool) -> Result<usize> {
         if prep.model_partial || self.findings.rows.is_empty() {
             return Ok(0);
         }
@@ -914,6 +917,7 @@ impl Closure<'_> {
             self.pdk,
             self.model_path.clone(),
             session.path.clone(),
+            retry,
         )?
         else {
             return Ok(0);
@@ -981,6 +985,22 @@ impl Closure<'_> {
                 plan.policy.max_total_jumpers - total,
                 Some(max_work),
                 self.antenna.clone(),
+                if retry {
+                    rustroad_core::jumper::JumperLimits {
+                        max_positions: 2048,
+                        per_run: 8,
+                        max_candidates: 48,
+                        max_gap_pitches: 8,
+                        nearest_first: false,
+                    }
+                } else {
+                    rustroad_core::jumper::JumperLimits {
+                        per_run: 1,
+                        max_candidates: 8,
+                        nearest_first: true,
+                        ..Default::default()
+                    }
+                },
             )?;
             account(
                 &mut self.work,
@@ -1001,7 +1021,7 @@ impl Closure<'_> {
         }
     }
 
-    fn offsets(&mut self, session: &mut Session, prep: &Prepared) -> Result<usize> {
+    fn offsets(&mut self, session: &mut Session, prep: &Prepared, retry: bool) -> Result<usize> {
         if !self.request.enable_via_offsets
             || prep.cut_area.is_none()
             || self.findings.rows.is_empty()
@@ -1026,6 +1046,7 @@ impl Closure<'_> {
             self.pdk,
             &self.model_path,
             &self.request.resources,
+            retry,
         )?;
         account(&mut self.work, work)?;
         let Some(plan) = plan else { return Ok(0) };
@@ -1040,8 +1061,8 @@ impl Closure<'_> {
     }
 }
 
-/// Close antenna violations with receiver diodes, ranked jumpers and local
-/// via offsets. Publish a single legal revision after final native checking.
+/// Close antenna violations with ranked jumpers, local via offsets and
+/// finally receiver diodes. Publish a single legal revision after final native checking.
 pub fn close_antenna(
     workspace: &Path,
     base: &str,
@@ -1107,13 +1128,22 @@ pub fn close_antenna(
     };
     while rounds < request.max_rounds && closure.findings.count > 0 {
         rounds += 1;
-        let d = if let Some(diode) = &diode {
+        // Retry the residual set including the safety-margin cohort. Keep
+        // the same work, geometric, electrical and final scan checks on both
+        // attempts. Only a residual violation can consume diode headroom.
+        let mut j = closure.jumpers(&mut session, &prep, false)?;
+        let mut v = closure.offsets(&mut session, &prep, false)?;
+        if closure.findings.count > 0 {
+            j += closure.jumpers(&mut session, &prep, true)?;
+            v += closure.offsets(&mut session, &prep, true)?;
+        }
+        let d = if closure.findings.count > 0
+            && let Some(diode) = &diode
+        {
             closure.diodes(&mut session, &mut prep, diode)?
         } else {
             0
         };
-        let j = closure.jumpers(&mut session, &prep)?;
-        let v = closure.offsets(&mut session, &prep)?;
         diodes_inserted += d;
         metal_jumpers_applied += j;
         via_offsets_applied += v;

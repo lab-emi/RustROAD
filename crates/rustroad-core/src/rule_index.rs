@@ -41,22 +41,48 @@ pub(crate) fn order(
 
 /// The net order of an input's terminals, as `order` computes it, kept for
 /// many rule checks of that input (the jumper planner checks one net at a
-/// time, and ordering ~230k terminals dominated each check). Using it
-/// charges exactly the work `order` charges, so budgets see the same counts.
+/// time, and ordering ~230k terminals dominated each check). A single-net
+/// trial pays for the shared index once and then only for its range.
 pub(crate) struct TerminalOrder {
     indices: Vec<u32>,
     presorted: bool,
+    local: bool,
 }
 impl TerminalOrder {
+    #[cfg(test)]
     pub(crate) fn new(input: &RouteInput) -> Result<Self> {
-        let net = |i: usize| input.terminals[i].net;
+        Self::build(input, &mut 0, usize::MAX, false)
+    }
+    pub(crate) fn for_jumper(input: &RouteInput, work: &mut usize, cap: usize) -> Result<Self> {
+        Self::build(input, work, cap, true)
+    }
+    fn build(input: &RouteInput, work: &mut usize, cap: usize, local: bool) -> Result<Self> {
         let n = input.terminals.len();
-        let indices = order(n, net, &mut 0, usize::MAX)?;
+        let net = |i: usize| input.terminals[i].net;
+        let indices = order(n, net, work, cap)?;
         Ok(Self {
             indices,
+            local,
             presorted: (1..n).all(|i| net(i - 1) <= net(i)),
         })
     }
+    fn single(
+        &self,
+        input: &RouteInput,
+        net: u32,
+        work: &mut usize,
+        cap: usize,
+    ) -> Result<Vec<u32>> {
+        let n = self.indices.len();
+        if n != input.terminals.len() {
+            return Err(budget("terminal order of another input"));
+        }
+        charge(work, 2 * (n.max(1).ilog2() as usize + 1), cap)?;
+        let ids = range(&self.indices, net, |id| input.terminals[id as usize].net);
+        charge(work, ids.len(), cap)?;
+        Ok(ids.to_vec())
+    }
+
     /// `order` over these terminals: the same charges, then the indices.
     fn order(&self, input: &RouteInput, work: &mut usize, cap: usize) -> Result<Vec<u32>> {
         let n = input.terminals.len();
@@ -121,6 +147,9 @@ impl RuleIndex {
         let vias = order(out.vias.len(), |i| out.vias[i].net, work, cap)?;
         let patches = order(out.patches.len(), |i| out.patches[i].net, work, cap)?;
         let terminals = match cached {
+            Some(cached) if cached.local && out.nets.len() == 1 => {
+                cached.single(input, out.nets[0], work, cap)?
+            }
             Some(cached) => cached.order(input, work, cap)?,
             None => order(input.terminals.len(), |i| input.terminals[i].net, work, cap)?,
         };

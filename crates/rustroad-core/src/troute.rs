@@ -1342,6 +1342,128 @@ impl DetailWorker {
     }
 }
 
+/// Reusable read-only access search for placement. Build the obstacle
+/// snapshot without the movable cell being tested. Orientation-specific
+/// access classes include that master's other pins and internal blockages.
+/// A successful query certifies local escapes only, not global routability.
+pub struct PinAccessChecker<'a> {
+    router: Router<'a>,
+}
+
+impl<'a> PinAccessChecker<'a> {
+    pub fn new(input: &'a RouteInput, limits: &'a RouteLimits) -> Result<Self> {
+        crate::routing::preflight(input, limits)?;
+        let plan = input
+            .tracks
+            .as_ref()
+            .ok_or_else(|| invalid("pin access needs a track plan"))?;
+        let graph = Graph::new(input, plan, limits)?;
+        let cells = Cells::new(input.die, plan.gcell)?;
+        if memory_estimate_limited(input, graph.len, cells.len(), limits)?.total()
+            > plan.memory_mib.saturating_mul(1 << 20)
+        {
+            return Err(budget("pin access memory estimate"));
+        }
+        let router = Router::prepared(input, limits, graph, cells)?;
+        Ok(Self { router })
+    }
+
+    /// Check all signal pins together at an integer DBU origin. Supply pins
+    /// in a stable master order. Invalid classes and exhausted search limits
+    /// are errors, never a successful access result.
+    pub fn pins_accessible_at(
+        &self,
+        pins: &[crate::own_pins::CandidatePin],
+        origin: [i64; 2],
+    ) -> Result<bool> {
+        let r = &self.router;
+        let input = r.input;
+        if pins.is_empty() || pins.len() > r.limits.max_obstacles || pins.len() > u32::MAX as usize
+        {
+            return Err(invalid("candidate pin count"));
+        }
+        if origin.iter().any(|x| x.rem_euclid(input.grid) != 0) {
+            return Ok(false);
+        }
+        let mut scratch = AccessScratch::new(input.layers.len());
+        let mut work = 0usize;
+        let mut expansions = 0;
+        let mut reserved = Vec::<Blockage>::new();
+        let tables = AccessTables::new();
+        for (i, pin) in pins.iter().enumerate() {
+            let t = pin.at(input, origin, i as u32)?;
+            let class = &input.access_classes[pin.class as usize];
+            let mut avoid = Vec::new();
+            for s in &class.blockers {
+                let rule = &input.layers[s.layer as usize];
+                avoid.push(LayerRect {
+                    layer: s.layer,
+                    rect: expand(shifted(s.rect, origin)?, rule.spacing)?,
+                });
+            }
+            work = work
+                .checked_add(reserved.len() + class.blockers.len())
+                .filter(|&w| w <= r.limits.max_comparisons)
+                .ok_or_else(|| budget("candidate pin work"))?;
+            for b in &reserved {
+                if b.net != Some(pin.net) {
+                    avoid.push(LayerRect {
+                        layer: b.layer,
+                        rect: expand(b.rect, input.layers[b.layer as usize].spacing)?,
+                    });
+                }
+            }
+            for s in &t.shapes {
+                if !contains(input.die, [s.rect.lx, s.rect.ly])
+                    || !contains(input.die, [s.rect.ux, s.rect.uy])
+                {
+                    return Ok(false);
+                }
+                if r.spatial
+                    .probe_with_scratch(&mut scratch.spatial, &mut work, s.layer, s.rect, t.net)?
+                    .is_none()
+                    || overlaps_any(&avoid, s.layer, s.rect, &mut work, r.limits.max_comparisons)?
+                {
+                    return Ok(false);
+                }
+            }
+            let (plan, w, e) = r.escape_avoiding_readonly(
+                &mut scratch,
+                work,
+                expansions,
+                &t,
+                &tables,
+                &avoid,
+                &[],
+                None,
+            )?;
+            let Some(plan) = plan else { return Ok(false) };
+            work += w;
+            expansions += e;
+            if reserved.len().saturating_add(plan.blockages.len()) > r.limits.max_obstacles {
+                return Err(budget("candidate pin escape geometry"));
+            }
+            reserved.extend(plan.blockages);
+        }
+        Ok(true)
+    }
+}
+
+/// Refine only a failed search's local axes. Intermediate escape vertices
+/// may sit halfway between tracks, but every landing remains on the
+/// manufacturing grid and every escape top is still a real graph node.
+fn half_tracks(axis: &mut Vec<i64>, coords: &[i64], grid: i64) {
+    for pair in coords.windows(2) {
+        let mid = pair[0].midpoint(pair[1]);
+        if let Some(at) = mid.checked_sub(mid.rem_euclid(grid))
+            && at > pair[0]
+            && at < pair[1]
+        {
+            axis.push(at);
+        }
+    }
+}
+
 /// A committed pin escape: geometry plus the on-graph top node.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Plan {
@@ -1730,6 +1852,7 @@ impl<'a> Router<'a> {
 
     /// Protect one usable upward via while the rest of the pin escapes are
     /// reserved. Its envelope is search geometry only, never output metal.
+    #[allow(clippy::too_many_arguments)]
     fn access_portal_readonly(
         &self,
         scratch: &mut SpatialQueryScratch,
@@ -1738,13 +1861,27 @@ impl<'a> Router<'a> {
         at: [i64; 2],
         net: u32,
         incoming_ok: bool,
+        avoid: &[LayerRect],
     ) -> Result<Option<usize>> {
         let layer = self.graph.layers[slot].layer as usize;
         for pair in &self.graph.pairs {
             if pair.lower != slot || self.graph.find(pair.upper, at).is_none() {
                 continue;
             }
-            for &kind in &pair.kinds {
+            'portal: for &kind in &pair.kinds {
+                if !avoid.is_empty() {
+                    for shape in &self.input.vias[kind].shapes {
+                        if overlaps_any(
+                            avoid,
+                            shape.layer,
+                            shifted(shape.rect, at)?,
+                            work,
+                            self.limits.max_comparisons,
+                        )? {
+                            continue 'portal;
+                        }
+                    }
+                }
                 if !incoming_ok && !self.via_pad_ok[layer][kind] {
                     continue;
                 }
@@ -2078,9 +2215,27 @@ impl<'a> Router<'a> {
         let normal_slot = self.graph.slot[&self.input.access_layer];
         let mut work = base_work;
         let mut exp_delta = 0usize;
-        for slot in [preferred_slot, Some(normal_slot)].into_iter().flatten() {
-            if self.plan.area_stacks
-                && let Some(plan) = self.escape_search_readonly(
+        let upper = self
+            .graph
+            .layers
+            .get(normal_slot + 1)
+            .filter(|g| self.plan.allows_routing_layer(g.layer))
+            .filter(|_| self.access_hops[normal_slot][normal_slot + 1] == 1)
+            .map(|_| normal_slot + 1);
+        // Keep the ordinary escape unchanged whenever possible. A blocked
+        // portal can still escape via an off-track cut and turn one layer up.
+        for (slot, refine) in [
+            (preferred_slot, false),
+            (Some(normal_slot), false),
+            (Some(normal_slot), true),
+            (upper, true),
+        ] {
+            let Some(slot) = slot else { continue };
+            for require_area in [true, false] {
+                if require_area && !self.plan.area_stacks {
+                    continue;
+                }
+                if let Some(plan) = self.escape_search_readonly(
                     scratch,
                     &mut work,
                     &mut exp_delta,
@@ -2090,24 +2245,11 @@ impl<'a> Router<'a> {
                     avoid,
                     hint,
                     slot,
-                    true,
-                )?
-            {
-                return Ok((Some(plan), work - base_work, exp_delta));
-            }
-            if let Some(plan) = self.escape_search_readonly(
-                scratch,
-                &mut work,
-                &mut exp_delta,
-                base_exp,
-                t,
-                tables,
-                avoid,
-                hint,
-                slot,
-                false,
-            )? {
-                return Ok((Some(plan), work - base_work, exp_delta));
+                    require_area,
+                    refine,
+                )? {
+                    return Ok((Some(plan), work - base_work, exp_delta));
+                }
             }
         }
         Ok((None, work - base_work, exp_delta))
@@ -2126,9 +2268,40 @@ impl<'a> Router<'a> {
         hint: &[Rect],
         access_slot: usize,
         require_area: bool,
+        refine: bool,
     ) -> Result<Option<RawPlan>> {
         let input = self.input;
-        let starts = self.starts_readonly(t, tables, true)?;
+        let mut starts = self.starts_readonly(t, tables, true)?;
+        if refine {
+            // Quartiles can miss the legal interval by one manufacturing
+            // grid step on a short pin. Include the two inset endpoints and
+            // center on each axis, snapping inwards to fit the pin metal.
+            for s in &t.shapes {
+                let half = self.width(s.layer) / 2;
+                let axis = |a: i64, b: i64| {
+                    let lo = a.saturating_add(half);
+                    let hi = b.saturating_sub(half);
+                    let snap = |v: i64| v.saturating_sub(v.rem_euclid(input.grid));
+                    [
+                        snap(lo.saturating_add(input.grid - 1)),
+                        snap(lo.midpoint(hi)),
+                        snap(hi),
+                    ]
+                };
+                for x in axis(s.rect.lx, s.rect.ux) {
+                    for y in axis(s.rect.ly, s.rect.uy) {
+                        let at = [x, y];
+                        if starts.len() < 256
+                            && contains(s.rect, at)
+                            && contains(input.die, at)
+                            && !starts.iter().any(|a| a.0 == s.layer && a.1 == at)
+                        {
+                            starts.push((s.layer, at, input.step as u64, None));
+                        }
+                    }
+                }
+            }
+        }
         if starts.is_empty() {
             return Ok(None);
         }
@@ -2174,6 +2347,10 @@ impl<'a> Router<'a> {
             let y1 = yv.partition_point(|&y| y <= bounds.uy);
             scratch.xs.extend_from_slice(&xv[x0..x1]);
             scratch.ys.extend_from_slice(&yv[y0..y1]);
+            if refine {
+                half_tracks(&mut scratch.xs, &xv[x0..x1], input.grid);
+                half_tracks(&mut scratch.ys, &yv[y0..y1], input.grid);
+            }
         }
         scratch.xs.sort_unstable();
         scratch.xs.dedup();
@@ -2207,9 +2384,9 @@ impl<'a> Router<'a> {
         }
         let nx = scratch.xs.len();
         let ny = scratch.ys.len();
-        let plane = nx * ny;
+        let plane = nx.saturating_mul(ny);
         let local_len = plane.saturating_mul(slots.len());
-        if local_len > self.limits.max_grid_nodes {
+        if local_len > self.limits.max_grid_nodes.min(u32::MAX as usize) {
             return Err(budget("pin access lattice"));
         }
         if scratch.pin_by_layer.len() < input.layers.len() {
@@ -2379,6 +2556,7 @@ impl<'a> Router<'a> {
                         at,
                         t.net,
                         enough,
+                        avoid,
                     )?
                 } else {
                     None
@@ -3045,8 +3223,7 @@ impl<'a> Router<'a> {
         let (mut upper_attempts, mut upper_kept) = (0, 0);
         let mut rounds = 0usize;
         let base_slot = self.graph.slot[&self.input.access_layer];
-        let top_slot = (base_slot + usize::from(short_net_access))
-            .min(self.graph.layers.len().saturating_sub(1));
+        let top_slot = (base_slot + 1).min(self.graph.layers.len().saturating_sub(1));
         let portal_slot = (top_slot + 1).min(self.graph.layers.len().saturating_sub(1));
         let access_top_layer = self.graph.layers[portal_slot].layer;
         let max_access_layer = terminals
@@ -3489,6 +3666,11 @@ impl<'a> Router<'a> {
             // Rotate the victims so repeated repairs try different orders.
             let rot = attempts[i] % back.len().max(1);
             back.rotate_left(rot);
+            // Overlapping search windows can span several independent rows.
+            // Re-establish the most constrained escapes before a neighbour
+            // with more options can consume their only legal landing site.
+            // Stable sorting preserves the rotation among equal retry counts.
+            back.sort_by_key(|&j| Reverse(attempts[j]));
             for j in back.into_iter().rev() {
                 queue.push_front(j);
             }
@@ -6327,6 +6509,12 @@ fn reduce_vias_passes(
                     }
                 }
                 let (vias, length) = routed_size(route, terminals, plans);
+                if let [a, b] = terminals.as_slice() {
+                    let slot = |t: &Terminal| r.graph.slot[&r.graph.point(plans[&t.pin].top).0];
+                    if vias <= u64::from(r.access_hops[slot(a)][slot(b)]) {
+                        return None;
+                    }
+                }
                 let connections = terminals.len().saturating_sub(1).max(1) as u64;
                 (vias as usize >= cfg.min_vias
                     && cfg
@@ -8995,19 +9183,19 @@ fn dedupe_coincident_vias(
         .filter(|&n| n <= cap)
         .ok_or_else(|| budget("coincident via work"))?;
     let mut order: Vec<usize> = (0..vias.len()).collect();
-    order.sort_unstable_by_key(|&i| (vias[i].at, pair(vias[i]), vias[i].kind));
+    order.sort_unstable_by_key(|&i| (vias[i].net, vias[i].at, pair(vias[i]), vias[i].kind));
     let mut drop = vec![false; vias.len()];
     let mut dropped = 0usize;
     let mut start = 0;
     while start < order.len() {
-        let key = |i: usize| (vias[i].at, pair(vias[i]));
+        let key = |i: usize| (vias[i].net, vias[i].at, pair(vias[i]));
         let first = order[start];
         let mut end = start + 1;
         while end < order.len() && key(order[end]) == key(first) {
             end += 1;
         }
         if end - start > 1 {
-            let (at, (lower, upper)) = key(first);
+            let (net, at, (lower, upper)) = key(first);
             *work = work
                 .checked_add(wires.len())
                 .filter(|&n| n <= cap)
@@ -9016,7 +9204,10 @@ fn dedupe_coincident_vias(
             // if they share one.
             let axis = |layer: u32| -> Option<bool> {
                 let mut found = None;
-                for w in wires.iter().filter(|w| w.layer == layer && on_wire(w, at)) {
+                for w in wires
+                    .iter()
+                    .filter(|w| w.net == net && w.layer == layer && on_wire(w, at))
+                {
                     if w.start == w.end {
                         continue;
                     }
@@ -12229,6 +12420,52 @@ mod tests {
         design
     }
 
+    #[test]
+    fn placement_query_reserves_pins_locally_and_is_repeatable() {
+        use crate::routing::{AccessClass, CandidatePin};
+        let mut design = access_row(
+            12_600,
+            1,
+            &[
+                (7, rect(630, 1260, 1050, 1680)),
+                (7, rect(9870, 1260, 10290, 1680)),
+            ],
+        );
+        design.access_classes.push(AccessClass {
+            shapes: vec![LayerRect {
+                layer: 0,
+                rect: rect(0, 0, 420, 420),
+            }],
+            blockers: vec![],
+        });
+        let limits = limits();
+        let check = PinAccessChecker::new(&design, &limits).unwrap();
+        let pin = CandidatePin { net: 8, class: 0 };
+        let free = [4830, 1260];
+        assert!(check.pins_accessible_at(&[pin], free).unwrap());
+        assert!(!check.pins_accessible_at(&[pin], [4830, 0]).unwrap());
+        assert!(!check.pins_accessible_at(&[pin], [4831, 1260]).unwrap());
+        assert!(!check.pins_accessible_at(&[pin], [-5, 1260]).unwrap());
+        assert!(
+            !check
+                .pins_accessible_at(&[pin, CandidatePin { net: 9, ..pin }], free)
+                .unwrap()
+        );
+        assert!(
+            check
+                .pins_accessible_at(&[CandidatePin { class: 1, ..pin }], free)
+                .is_err()
+        );
+        assert!(check.pins_accessible_at(&[pin], free).unwrap());
+    }
+
+    #[test]
+    fn half_pitch_escape_axes_snap_to_the_manufacturing_grid() {
+        let mut coords = vec![];
+        half_tracks(&mut coords, &[0, 425, 850], 5);
+        assert_eq!(coords, [210, 635]);
+    }
+
     /// Pin access only: (escapes as (access, top, wires, vias) by pin, or
     /// the error; net-aware passes redone without hints).
     #[allow(clippy::type_complexity)]
@@ -12317,13 +12554,8 @@ mod tests {
 
     #[test]
     fn net_aware_access_falls_back_to_the_cheapest_tops_after_a_failed_escape() {
-        // Smallest row of a seeded search over random EZ130-like rows (3,000
-        // rows; 140 behave like this) that reproduces the Ibex flow-placement
-        // livelock (pin 30742 net 7237): with the net-nearer tops kept after
-        // a repair, a displaced neighbour re-blocks the failed pin on every
-        // attempt and the hinted pass ends with "has no legal access"; the
-        // failed pin and the escapes it displaced falling back to their
-        // cheapest tops converges in the hinted pass itself.
+        // A tight row that used to livelock with hints retained.
+        // The refined local search now completes both repair orders.
         let design = access_row(
             2940,
             1,
@@ -12343,14 +12575,10 @@ mod tests {
         assert_eq!(fallback.unwrap().len(), 9);
         assert_eq!(retries, 0, "the hinted pass converges by itself");
         let (kept, _) = access_only(&design, true, true);
-        match kept {
-            Err(crate::Error::PinAccess { .. }) => {}
-            other => panic!("kept hints must livelock: {:?}", other.map(|p| p.len())),
-        }
-        // With the whole-pass retry even kept hints end with legal access.
-        let (kept, retries) = access_only(&design, true, false);
-        assert_eq!(kept.unwrap().len(), 9);
-        assert_eq!(retries, 1);
+        let (retried, retries) = access_only(&design, true, false);
+        assert_eq!(kept.as_ref().unwrap().len(), 9);
+        assert_eq!(retried.unwrap(), kept.unwrap());
+        assert_eq!(retries, 0);
         // Deterministic.
         assert_eq!(
             access_only(&design, false, false).0.unwrap(),
@@ -12423,13 +12651,10 @@ mod tests {
         // closes every jog above y = 205. A wire can only leave downwards; its
         // second step (and the jog to a track) lies 10 DBU below the pin, less
         // than the 20 DBU spacing, with the gap covered by the first step.
-        // Pin shapes alone do not cover it, so the legacy access fails.
-        let (legacy, _) = access_only(&off_track_block_pin(false), false, false);
-        assert!(
-            matches!(legacy, Err(crate::Error::PinAccess { .. })),
-            "legacy access must fail: {:?}",
-            legacy.map(|p| p.len())
-        );
+        // Pin shapes alone do not cover the original jog. The fallback
+        // must find a different legal escape without path-aware access.
+        let (refined, _) = access_only(&off_track_block_pin(false), false, false);
+        assert_eq!(refined.unwrap().len(), 2);
         let (aware, _) = access_only(&off_track_block_pin(true), false, false);
         let aware = aware.unwrap();
         let (_, _, wires, vias) = &aware[&0];
@@ -12792,6 +13017,14 @@ mod tests {
             1
         );
         assert_eq!(refs[0].kind, 0);
+        // A conflict between different nets must remain visible to DRC.
+        let other = Via { net: 6, ..vias[0] };
+        let mut refs = vec![&vias[0], &other];
+        assert_eq!(
+            dedupe_coincident_vias(&design, &mut refs, &wire_refs, &mut work, usize::MAX).unwrap(),
+            0
+        );
+        assert_eq!(refs.len(), 2);
         // The work is charged against the comparison budget.
         let mut refs: Vec<&Via> = vias.iter().collect();
         let mut work = 0;

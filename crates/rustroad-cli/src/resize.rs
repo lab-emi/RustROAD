@@ -28,6 +28,9 @@ pub(crate) struct Args {
     /// Wire capacitance in pF per micron.
     #[arg(long, requires = "wire_r_per_um")]
     wire_c_per_um: Option<f64>,
+    /// Long-wire guard capacitance in fF per micron.
+    #[arg(long, default_value_t = ResizerLimits::default().long_wire_cap_ff_per_um)]
+    long_wire_cap_ff_per_um: f64,
     #[arg(long, value_enum, default_value = "post-place")]
     phase: PhaseArg,
     #[arg(long)]
@@ -128,6 +131,7 @@ impl Args {
                 operations,
                 limits: ResizerLimits {
                     max_iterations: self.max_iterations,
+                    long_wire_cap_ff_per_um: self.long_wire_cap_ff_per_um,
                     max_density_pct: self.max_density_pct,
                     hold_margin_ns: self.hold_margin_ns,
                     ..ResizerLimits::default()

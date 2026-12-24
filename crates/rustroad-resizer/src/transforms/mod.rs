@@ -1,0 +1,1406 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Deterministic candidate construction and multi-corner acceptance.
+use crate::family::{CellKind, Families, Variant};
+use crate::legalize::Legalizer;
+use crate::model::{Model, pin_info};
+use crate::rc::{RcTable, WireModel, distance};
+use crate::session::{Checks, Estimate, Timing, TimingView};
+use crate::{
+    CornerMetrics, Error, LegalizationStats, Operations, ResizerLimits, Result, TransformCounts,
+};
+use rustc_hash::FxHashMap;
+use rusteda_compute::timing::pred_source;
+use rusteda_core::liberty::Library;
+use rusteda_core::names;
+use rusteda_core::netlist::{Conn, GateNetlist, NetId, PinDir, PinId, PortDir};
+use rusteda_formats::sdc::{CmdKind, Obj, Sdc};
+use rusteda_workspace::edits::{Edit, Sink};
+use rustroad_workspace::resize::Changes;
+use ruststa::engine::incr::SessionNodeKey;
+use ruststa::engine::limits::LimitKind;
+use ruststa::engine::prop::SlackRecord;
+use ruststa::engine::types::{An, NodeId};
+use std::collections::{BTreeMap, BTreeSet};
+
+mod drv;
+mod hold;
+mod setup;
+
+const EPSILON: f64 = 1e-9;
+
+pub(crate) struct Problem<'a> {
+    pub model: Model<'a>,
+    pub netlist: GateNetlist,
+    pub legal: Legalizer,
+    pub rc: RcTable,
+    pub rates: WireModel,
+    pub families: Families,
+    pub libs: Vec<(String, Vec<Library>)>,
+    pub sdc: Sdc,
+    pub limits: &'a ResizerLimits,
+    pub operations: Operations,
+    pub long_wire_dbu: u64,
+    pub device: rusteda_compute::device::DeviceChoice,
+}
+
+pub(crate) struct Outcome {
+    pub before: Vec<CornerMetrics>,
+    pub after: Vec<CornerMetrics>,
+    pub changes: Option<Changes>,
+    pub transforms: TransformCounts,
+    pub legalization: LegalizationStats,
+    pub iterations: usize,
+    pub forward_nodes: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    Drv,
+    LongWire,
+    Setup,
+    Hold,
+    Skew,
+    Area,
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Up,
+    Down,
+    Buffer,
+    Clone,
+    Swap,
+    Skew,
+    Hold,
+}
+
+struct PlaceAt {
+    instance: String,
+    master: String,
+    anchor: [i64; 2],
+}
+
+struct Proposal {
+    edit: Edit,
+    place: Option<PlaceAt>,
+    kind: Kind,
+    target: Target,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Setup,
+    Drv((usize, SessionNodeKey, LimitKind)),
+    LongWire,
+    Hold(SessionNodeKey),
+    Skew(SessionNodeKey),
+    Area,
+}
+
+pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
+    let Problem {
+        model,
+        netlist,
+        mut legal,
+        mut rc,
+        rates,
+        families,
+        libs,
+        sdc,
+        limits,
+        operations,
+        long_wire_dbu,
+        device,
+    } = problem;
+    let default_max_fanout = libs
+        .iter()
+        .flat_map(|(_, corner_libs)| corner_libs.iter())
+        .filter_map(|lib| lib.default_max_fanout)
+        .chain(sdc.cmds.iter().filter_map(|cmd| match &cmd.kind {
+            CmdKind::SetMaxFanout {
+                value,
+                objects: Obj::CurrentDesign,
+            } => Some(*value),
+            _ => None,
+        }))
+        .filter(|&v| v.is_finite() && v >= 2.0)
+        .fold(16.0f64, f64::min)
+        .floor() as usize;
+    // Respect tighter design-wide SDC limits as well as Liberty. A
+    // one-sink limit cannot be repaired by branching and stays a STA check.
+    let default_max_fanout = default_max_fanout.clamp(2, 16);
+    let mut timing = Timing::new_with_device(
+        netlist,
+        libs,
+        sdc,
+        &mut rc,
+        limits,
+        device,
+        operations.recover_area,
+    )?;
+    let mut checks = {
+        let v = timing.view();
+        Checks::new(v.keys, v.corners)?
+    };
+    let before = checks.corners.clone();
+    let mut transforms = TransformCounts::default();
+    let mut legalization = LegalizationStats::default();
+    let mut changed = false;
+    let mut iterations = 0;
+    let mut sequence = 0;
+    let mut leaf_masters = BTreeMap::new();
+    let mut forward_nodes = timing.forward_nodes();
+    let mut long_wire_checked = rates.zero() || !operations.repair_drv;
+    let passes = [
+        (Pass::Drv, operations.repair_drv),
+        (Pass::LongWire, operations.repair_drv),
+        (Pass::Setup, operations.repair_setup),
+        (Pass::Hold, operations.repair_hold),
+        (Pass::Skew, operations.useful_skew),
+        (Pass::Area, operations.recover_area),
+    ];
+    for _ in 0..limits.max_iterations {
+        iterations += 1;
+        let mut accepted = false;
+        for (pass, enabled) in passes {
+            if pass == Pass::LongWire {
+                if long_wire_checked {
+                    continue;
+                }
+                long_wire_checked = true;
+            }
+            if !enabled || !has_work(pass, &checks) {
+                continue;
+            }
+            // Fast batched closure for DRV buffer trees and non-critical area/power recovery.
+            if matches!(pass, Pass::Drv | Pass::LongWire | Pass::Area) {
+                let remaining_cells = limits
+                    .max_new_cells
+                    .saturating_sub(transforms.buffers_inserted + transforms.cloned);
+                let mut batches = {
+                    let view = timing.view();
+                    let plan = Planner::new(
+                        view,
+                        &checks,
+                        &model,
+                        &legal,
+                        &families,
+                        limits,
+                        long_wire_dbu,
+                        (String::new(), String::new()),
+                        remaining_cells > 0,
+                        default_max_fanout,
+                    );
+                    match pass {
+                        Pass::Drv => plan.drv_combined_batch(&mut sequence, remaining_cells),
+                        Pass::LongWire => plan
+                            .long_wire_guard_batch(&mut sequence, remaining_cells, rates.units())
+                            .into_iter()
+                            .collect(),
+                        Pass::Area => plan.area_batches(),
+                        _ => Vec::new(),
+                    }
+                };
+                let mut tried_drv_fallback = pass != Pass::Drv;
+                let mut batch_idx = 0usize;
+                let mut batch_accepted = false;
+                while batch_idx < batches.len() {
+                    let batch = std::mem::replace(
+                        &mut batches[batch_idx],
+                        ProposalBatch {
+                            proposals: Vec::new(),
+                            target: Target::Area,
+                        },
+                    );
+                    batch_idx += 1;
+                    if batch.proposals.is_empty() {
+                        continue;
+                    }
+                    let BatchPlacement {
+                        undo: batch_undo,
+                        placed: placed_edits,
+                        kept,
+                    } = legalize_batch(
+                        &mut legal,
+                        &model.masters,
+                        batch.proposals,
+                        &mut legalization,
+                    );
+                    if kept.is_empty() {
+                        continue;
+                    }
+                    let batch = ProposalBatch {
+                        proposals: kept,
+                        target: batch.target,
+                    };
+                    let repairs_slew = batch.proposals.iter().any(|p| p.target.is_slew());
+                    let edit_list: Vec<Edit> =
+                        batch.proposals.iter().map(|p| p.edit.clone()).collect();
+                    let placed_names: Vec<&str> =
+                        placed_edits.iter().map(|(n, _, _)| n.as_str()).collect();
+                    let estimate = Estimate {
+                        model: &model,
+                        legal: &legal,
+                        rates: &rates,
+                    };
+                    let (mut candidate, undo) = match timing.try_edits(
+                        &estimate,
+                        &mut rc,
+                        &edit_list,
+                        &legal,
+                        &placed_names,
+                    ) {
+                        Ok(result) => result,
+                        Err(Error::Edit(_)) => {
+                            legal.rollback_apply(batch_undo);
+                            transforms.rollbacks += 1;
+                            transforms.slew_rollbacks += usize::from(repairs_slew);
+                            continue;
+                        }
+                        Err(e) => {
+                            legal.rollback_apply(batch_undo);
+                            return Err(e);
+                        }
+                    };
+                    forward_nodes = forward_nodes.saturating_add(candidate.forward_nodes());
+                    if !accept(&checks, &candidate.checks, batch.target, limits) {
+                        legal.rollback_apply(batch_undo);
+                        transforms.rollbacks += 1;
+                        rc.rollback(undo);
+                        transforms.slew_rollbacks += usize::from(repairs_slew);
+                        if pass == Pass::Area && batch_idx == 1 && batch.proposals.len() > 1 {
+                            let mut proposals = batch.proposals;
+                            proposals.truncate(proposals.len() / 2);
+                            batches.push(ProposalBatch {
+                                proposals,
+                                target: Target::Area,
+                            });
+                        } else if pass == Pass::LongWire && batch_idx < 3 {
+                            // Exclude the complete tree of a newly overloaded
+                            // driver, including an upsized load on a bad net.
+                            if let Some(retry) = drv::retry_guard(
+                                batch,
+                                &candidate.netlist,
+                                &candidate.checks,
+                                &checks,
+                            ) {
+                                batches.push(retry);
+                            }
+                        }
+                        if !tried_drv_fallback && batch_idx >= batches.len() {
+                            tried_drv_fallback = true;
+                            let view = timing.view();
+                            let plan = Planner::new(
+                                view,
+                                &checks,
+                                &model,
+                                &legal,
+                                &families,
+                                limits,
+                                long_wire_dbu,
+                                (String::new(), String::new()),
+                                remaining_cells > 0,
+                                default_max_fanout,
+                            );
+                            batches
+                                .extend(plan.drv_fallback_batches(&mut sequence, remaining_cells));
+                        }
+                        continue;
+                    }
+                    for (_, pos, moved) in &placed_edits {
+                        legalization.placements += 1;
+                        legalization.moved_existing += usize::from(*moved);
+                        legalization.total_displacement_dbu = legalization
+                            .total_displacement_dbu
+                            .saturating_add(pos.displacement);
+                        legalization.max_displacement_dbu =
+                            legalization.max_displacement_dbu.max(pos.displacement);
+                    }
+                    for p in &batch.proposals {
+                        record_kind(
+                            p.kind,
+                            &mut transforms,
+                            p.place.as_ref(),
+                            &model,
+                            &mut leaf_masters,
+                        );
+                    }
+                    checks = std::mem::take(&mut candidate.checks);
+                    timing.accept(candidate);
+                    batch_accepted = true;
+                    accepted = true;
+                    changed = true;
+                    break;
+                }
+                if batch_accepted || pass == Pass::LongWire {
+                    continue;
+                }
+            }
+            let view = timing.view();
+            let generated = model.names(view.nl, &mut sequence);
+            let budget = transforms.buffers_inserted + transforms.cloned < limits.max_new_cells;
+            let plan = Planner::new(
+                view,
+                &checks,
+                &model,
+                &legal,
+                &families,
+                limits,
+                long_wire_dbu,
+                generated,
+                budget,
+                default_max_fanout,
+            );
+            let mut consecutive_fail = 0usize;
+            for proposal in plan
+                .proposals(pass)
+                .into_iter()
+                .take(limits.max_candidates_per_pass)
+            {
+                if consecutive_fail >= 16 {
+                    break;
+                }
+                let allowed = proposal.place.as_ref().and_then(|p| {
+                    legal
+                        .plan(&p.instance, &model.masters[&p.master], p.anchor)
+                        .map(|pos| (p.instance.as_str(), pos))
+                });
+                if proposal.place.is_some() && allowed.is_none() {
+                    legalization.rejected += 1;
+                    transforms.rollbacks += 1;
+                    transforms.slew_rollbacks += usize::from(proposal.target.is_slew());
+                    consecutive_fail += 1;
+                    continue;
+                }
+                let estimate = Estimate {
+                    model: &model,
+                    legal: &legal,
+                    rates: &rates,
+                };
+                let (mut candidate, undo) =
+                    match timing.try_edit(&estimate, &mut rc, &proposal.edit, allowed) {
+                        Ok(result) => result,
+                        Err(Error::Edit(_)) => {
+                            transforms.rollbacks += 1;
+                            transforms.slew_rollbacks += usize::from(proposal.target.is_slew());
+                            consecutive_fail += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                forward_nodes = forward_nodes.saturating_add(candidate.forward_nodes());
+                if !accept(&checks, &candidate.checks, proposal.target, limits) {
+                    transforms.rollbacks += 1;
+                    rc.rollback(undo);
+                    consecutive_fail += 1;
+                    continue;
+                }
+                if let Some((name, placement)) = allowed {
+                    legalization.placements += 1;
+                    legalization.moved_existing +=
+                        usize::from(legal.position(name).is_some_and(|(p, _)| {
+                            [p.x, p.y] != [placement.placed.x, placement.placed.y]
+                        }));
+                    legalization.total_displacement_dbu = legalization
+                        .total_displacement_dbu
+                        .saturating_add(placement.displacement);
+                    legalization.max_displacement_dbu = legalization
+                        .max_displacement_dbu
+                        .max(placement.displacement);
+                    legal.apply(name, placement);
+                }
+                record_kind(
+                    proposal.kind,
+                    &mut transforms,
+                    proposal.place.as_ref(),
+                    &model,
+                    &mut leaf_masters,
+                );
+                checks = std::mem::take(&mut candidate.checks);
+                timing.accept(candidate);
+                accepted = true;
+                changed = true;
+                break;
+            }
+        }
+        if !accepted {
+            break;
+        }
+    }
+    if legalization.placements != 0 {
+        legalization.mean_displacement_dbu =
+            legalization.total_displacement_dbu as f64 / legalization.placements as f64;
+    }
+    let changes = changed
+        .then(|| model.finish(timing.view().nl, &legal, leaf_masters))
+        .transpose()?;
+    Ok(Outcome {
+        before,
+        after: checks.corners,
+        changes,
+        transforms,
+        legalization,
+        iterations,
+        forward_nodes,
+    })
+}
+
+impl Target {
+    fn is_slew(self) -> bool {
+        matches!(self, Self::Drv((_, _, LimitKind::MaxTransition)))
+    }
+}
+
+#[derive(Default)]
+struct BatchPlacement {
+    undo: Vec<(String, Option<crate::legalize::CellPosition>)>,
+    placed: Vec<(String, crate::legalize::PlacementEdit, bool)>,
+    kept: Vec<Proposal>,
+}
+
+// A tree is emitted in bottom-up order. Every edit for that tree moves
+// loads from the same original net, including the final root buffer.
+fn same_tree(a: &Proposal, b: &Proposal) -> bool {
+    matches!((&a.edit, &b.edit), (Edit::InsertBuffer { net: x, .. }, Edit::InsertBuffer { net: y, .. }) if x == y)
+}
+
+fn legalize_batch(
+    legal: &mut Legalizer,
+    masters: &BTreeMap<String, rustroad_core::connectivity::Master>,
+    proposals: Vec<Proposal>,
+    stats: &mut LegalizationStats,
+) -> BatchPlacement {
+    let mut batch = BatchPlacement::default();
+    let mut iter = proposals.into_iter().peekable();
+    while let Some(first) = iter.next() {
+        let start = batch.kept.len();
+        let checkpoint = batch.undo.len();
+        batch.kept.push(first);
+        while iter
+            .peek()
+            .is_some_and(|p| same_tree(&batch.kept[start], p))
+        {
+            batch.kept.push(iter.next().unwrap());
+        }
+        let mut complete = true;
+        for proposal in &batch.kept[start..] {
+            let Some(at) = &proposal.place else { continue };
+            let Some(pos) = legal.plan(&at.instance, &masters[&at.master], at.anchor) else {
+                complete = false;
+                break;
+            };
+            let moved = legal
+                .position(&at.instance)
+                .is_some_and(|(o, _)| [o.x, o.y] != [pos.placed.x, pos.placed.y]);
+            let prior = legal.apply_undoable(&at.instance, pos);
+            batch.undo.push((at.instance.clone(), prior));
+            batch.placed.push((at.instance.clone(), pos, moved));
+        }
+        if !complete {
+            legal.rollback_apply(batch.undo.split_off(checkpoint));
+            batch.placed.truncate(checkpoint);
+            stats.rejected += batch.kept.len() - start;
+            batch.kept.truncate(start);
+        }
+    }
+    batch
+}
+
+fn has_work(pass: Pass, checks: &Checks) -> bool {
+    match pass {
+        Pass::Drv => !checks.drvs.is_empty(),
+        Pass::LongWire => true,
+        Pass::Setup | Pass::Skew => checks.corners.iter().any(|c| c.setup_violations > 0),
+        Pass::Hold => checks.corners.iter().any(|c| c.hold_violations > 0),
+        Pass::Area => {
+            checks.drvs.is_empty() && checks.corners.iter().all(|c| c.hold_violations == 0)
+        }
+    }
+}
+
+fn drv_severity(drvs: &FxHashMap<(usize, SessionNodeKey, LimitKind), f64>) -> (f64, f64) {
+    let mut sum = 0.0f64;
+    let mut worst = 0.0f64;
+    for &v in drvs.values() {
+        let mag = (-v).max(0.0);
+        sum += mag;
+        worst = worst.max(mag);
+    }
+    (sum, worst)
+}
+
+fn record_kind(
+    kind: Kind,
+    transforms: &mut TransformCounts,
+    place: Option<&PlaceAt>,
+    model: &Model<'_>,
+    leaf_masters: &mut BTreeMap<String, String>,
+) {
+    match kind {
+        Kind::Up => transforms.upsized += 1,
+        Kind::Down => transforms.downsized += 1,
+        Kind::Clone => transforms.cloned += 1,
+        Kind::Buffer => transforms.buffers_inserted += 1,
+        Kind::Swap => transforms.pins_swapped += 1,
+        Kind::Skew => {
+            transforms.skew_adjusted += 1;
+            if let Some(p) = place
+                && model.clock_leaves.contains(&p.instance)
+            {
+                leaf_masters.insert(names::unescape(&p.instance), p.master.clone());
+            }
+        }
+        Kind::Hold => {
+            transforms.hold_buffers += 1;
+            transforms.buffers_inserted += 1;
+        }
+    }
+}
+
+struct ProposalBatch {
+    proposals: Vec<Proposal>,
+    target: Target,
+}
+
+fn accept(before: &Checks, after: &Checks, target: Target, limits: &ResizerLimits) -> bool {
+    if matches!(target, Target::Drv(_) | Target::LongWire) {
+        // Electrical repair precedes timing optimization. Preserve coverage,
+        // but do not veto a slew repair over temporary setup/hold slack changes.
+        let (sum0, worst0) = drv_severity(&before.drvs);
+        let (sum1, worst1) = drv_severity(&after.drvs);
+        return before.corners.len() == after.corners.len()
+            && before.setup.keys().all(|k| after.setup.contains_key(k))
+            && before.hold.keys().all(|k| after.hold.contains_key(k))
+            && sum1 <= sum0 + EPSILON
+            && worst1 <= worst0 + EPSILON;
+    }
+
+    // All candidates may remove rules/violations through a legitimate rewrite.
+    // Timing and area passes must not introduce new violations.
+    if after.drvs.keys().any(|k| !before.drvs.contains_key(k))
+        || before.setup.keys().any(|k| !after.setup.contains_key(k))
+        || before.hold.keys().any(|k| !after.hold.contains_key(k))
+    {
+        return false;
+    }
+    if after.hold.iter().any(|(key, &slack)| {
+        let old = before.hold.get(key).copied().unwrap_or(0.0);
+        slack < 0.0 && (old >= 0.0 || slack + EPSILON < old)
+    }) {
+        return false;
+    }
+    let mut improves_setup = false;
+    for (a, b) in before.corners.iter().zip(&after.corners) {
+        let (w0, w1) = (a.wns_ns.unwrap_or(0.0), b.wns_ns.unwrap_or(0.0));
+        if w1 + EPSILON < w0 || b.tns_ns + EPSILON < a.tns_ns {
+            return false;
+        }
+        improves_setup |= w1 > w0 + EPSILON || b.tns_ns > a.tns_ns + EPSILON;
+        if matches!(target, Target::Area) {
+            let before_slk = a.worst_setup_slack_ns.unwrap_or(f64::NEG_INFINITY);
+            let after_slk = b.worst_setup_slack_ns.unwrap_or(f64::NEG_INFINITY);
+            let floor = before_slk.min(limits.area_margin_ns);
+            if after_slk + EPSILON < floor {
+                return false;
+            }
+        }
+    }
+    match target {
+        Target::Setup => improves_setup,
+        Target::Drv(_) | Target::LongWire => unreachable!("electrical acceptance handled above"),
+        Target::Hold(target) => after.hold.iter().any(|(key, &slack)| {
+            key.1 == target
+                && before
+                    .hold
+                    .get(key)
+                    .is_some_and(|&old| old < 0.0 && slack > old + EPSILON)
+        }),
+        Target::Skew(target) => {
+            improves_setup
+                && after.hold.iter().all(|(key, &slack)| {
+                    let old = before.hold.get(key).copied().unwrap_or(f64::INFINITY);
+                    slack > limits.hold_margin_ns || key.1 != target && slack + EPSILON >= old
+                })
+                && after.setup.iter().all(|(key, &slack)| {
+                    before
+                        .setup
+                        .get(key)
+                        .is_none_or(|old| (slack - old).abs() <= limits.max_skew_delta_ns)
+                })
+        }
+        Target::Area => after.drvs.is_empty(),
+    }
+}
+
+struct Planner<'a> {
+    view: TimingView<'a>,
+    checks: &'a Checks,
+    model: &'a Model<'a>,
+    legal: &'a Legalizer,
+    families: &'a Families,
+    limits: &'a ResizerLimits,
+    long_wire_dbu: u64,
+    generated: (String, String),
+    allow_new_cell: bool,
+    default_max_fanout: usize,
+    nodes: FxHashMap<SessionNodeKey, NodeId>,
+    port_nets: BTreeMap<u32, NetId>,
+    clocks: BTreeSet<NetId>,
+}
+
+#[derive(Clone, Copy)]
+struct PlacedSink {
+    pin: PinId,
+    at: [i64; 2],
+}
+
+impl<'a> Planner<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        view: TimingView<'a>,
+        checks: &'a Checks,
+        model: &'a Model<'a>,
+        legal: &'a Legalizer,
+        families: &'a Families,
+        limits: &'a ResizerLimits,
+        long_wire_dbu: u64,
+        generated: (String, String),
+        allow_new_cell: bool,
+        default_max_fanout: usize,
+    ) -> Self {
+        let nodes = view
+            .keys
+            .iter()
+            .enumerate()
+            .map(|(i, &key)| (key, NodeId(i as u32)))
+            .collect();
+        let port_nets = model
+            .ports
+            .iter()
+            .flat_map(|(&n, ps)| ps.iter().map(move |p| (p.bit, n)))
+            .collect();
+        let mut this = Self {
+            view,
+            checks,
+            model,
+            legal,
+            families,
+            limits,
+            long_wire_dbu,
+            generated,
+            allow_new_cell,
+            default_max_fanout,
+            nodes,
+            port_nets,
+            clocks: BTreeSet::new(),
+        };
+        for (i, &key) in this.view.keys.iter().enumerate() {
+            if this.view.corners.iter().any(|c| {
+                let n = NodeId(i as u32);
+                !c.clock_model.node_clocks(n).is_empty()
+                    || !c.clock_model.logic_network_clocks(n).is_empty()
+            }) && let Some(n) = this.net_of(key)
+            {
+                this.clocks.insert(n);
+            }
+        }
+        this
+    }
+
+    fn proposals(&self, pass: Pass) -> Vec<Proposal> {
+        match pass {
+            Pass::Drv => self.drv(),
+            Pass::LongWire => Vec::new(),
+            Pass::Setup => self.setup(),
+            Pass::Hold => self.hold(),
+            Pass::Skew => self.skew(),
+            Pass::Area => self.area(),
+        }
+    }
+
+    fn net_of(&self, key: SessionNodeKey) -> Option<NetId> {
+        match key {
+            SessionNodeKey::Pin(p) => match self.view.nl.pin(p).ok()?.conn? {
+                Conn::Net(n) => Some(n),
+                Conn::Const(_) => None,
+            },
+            SessionNodeKey::PortBit(p) => self.port_nets.get(&p).copied(),
+        }
+    }
+
+    fn driver(&self, n: NetId) -> Option<PinId> {
+        let mut drivers = self
+            .view
+            .nl
+            .net(n)
+            .ok()?
+            .pins
+            .iter()
+            .copied()
+            .filter(|&p| pin_info(self.view.nl, p).direction.drives());
+        let driver = drivers.next()?;
+        (drivers.next().is_none() && pin_info(self.view.nl, driver).direction == PinDir::Output)
+            .then_some(driver)
+    }
+
+    fn location(&self, key: SessionNodeKey) -> Option<[i64; 2]> {
+        match key {
+            SessionNodeKey::Pin(p) => self.model.pin_location(self.view.nl, p, self.legal, None),
+            SessionNodeKey::PortBit(b) => {
+                self.model
+                    .ports
+                    .get(&self.net_of(key)?)?
+                    .iter()
+                    .find(|p| p.bit == b)?
+                    .at
+            }
+        }
+    }
+
+    fn driver_location(&self, net: NetId) -> Option<[i64; 2]> {
+        self.driver(net)
+            .and_then(|p| self.location(SessionNodeKey::Pin(p)))
+            .or_else(|| {
+                self.model
+                    .ports
+                    .get(&net)?
+                    .iter()
+                    .find(|p| p.direction == PortDir::Input)?
+                    .at
+            })
+    }
+
+    fn editable(&self, instance: &str) -> bool {
+        !self.legal.is_fixed(instance) && !self.model.protected_cells.contains(instance)
+    }
+
+    fn data_net(&self, net: NetId) -> bool {
+        !self.clocks.contains(&net) && !self.model.protected_nets.contains(&net)
+    }
+
+    fn sinks(&self, net: NetId) -> Vec<PlacedSink> {
+        let mut sinks: Vec<_> = self
+            .view
+            .nl
+            .net(net)
+            .into_iter()
+            .flat_map(|n| &n.pins)
+            .filter_map(|&p| {
+                let info = pin_info(self.view.nl, p);
+                if info.direction == PinDir::Input
+                    && self.model.can_rewire(p)
+                    && !self.model.protected_cells.contains(info.instance)
+                {
+                    self.location(SessionNodeKey::Pin(p))
+                        .map(|at| PlacedSink { pin: p, at })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        // Subsequent stable spatial and distance sorts preserve name ties.
+        sinks.sort_unstable_by_key(|s| {
+            let p = pin_info(self.view.nl, s.pin);
+            (p.instance, p.pin)
+        });
+        sinks
+    }
+
+    fn sink_pins(&self, sinks: &[PlacedSink]) -> Vec<Sink> {
+        let mut ordered: Vec<_> = sinks
+            .iter()
+            .map(|s| {
+                let info = pin_info(self.view.nl, s.pin);
+                (info.instance, info.pin)
+            })
+            .collect();
+        ordered.sort_unstable();
+        ordered
+            .into_iter()
+            .map(|(i, p)| Sink::Pin {
+                instance: i.to_owned(),
+                pin: p.to_owned(),
+            })
+            .collect()
+    }
+
+    fn resize(
+        &self,
+        instance: &str,
+        variant: &Variant,
+        kind: Kind,
+        target: Target,
+    ) -> Option<Proposal> {
+        if !self.allowed_variant(variant, target) {
+            return None;
+        }
+        let (p, _) = self.legal.position(instance)?;
+        Some(Proposal {
+            edit: Edit::Resize {
+                instance: instance.to_owned(),
+                cell: variant.name.clone(),
+            },
+            place: Some(PlaceAt {
+                instance: instance.to_owned(),
+                master: variant.name.clone(),
+                anchor: [p.x, p.y],
+            }),
+            kind,
+            target,
+        })
+    }
+
+    fn upsizes(&self, pin: PinId, target: Target) -> Vec<Proposal> {
+        let info = pin_info(self.view.nl, pin);
+        let Some((family, rank)) = self
+            .families
+            .family(info.cell)
+            .filter(|_| self.editable(info.instance))
+        else {
+            return Vec::new();
+        };
+        family.variants[rank + 1..]
+            .iter()
+            .filter_map(|v| self.resize(info.instance, v, Kind::Up, target))
+            .collect()
+    }
+
+    fn named_buffer(
+        &self,
+        net: NetId,
+        sinks: Vec<Sink>,
+        anchor: [i64; 2],
+        variant: &Variant,
+        target: Target,
+    ) -> Proposal {
+        let (instance, wire) = &self.generated;
+        Proposal {
+            edit: Edit::InsertBuffer {
+                net: self.view.nl.net_label(net),
+                cell: variant.name.clone(),
+                instance: instance.clone(),
+                net_out: wire.clone(),
+                sinks,
+            },
+            place: Some(PlaceAt {
+                instance: instance.clone(),
+                master: variant.name.clone(),
+                anchor,
+            }),
+            kind: if matches!(target, Target::Hold(_)) {
+                Kind::Hold
+            } else {
+                Kind::Buffer
+            },
+            target,
+        }
+    }
+
+    fn allowed_variant(&self, v: &Variant, target: Target) -> bool {
+        self.families
+            .family(&v.name)
+            .is_some_and(|(family, _)| allowed_cell(&v.name, family.kind, target))
+    }
+
+    fn buffer_variants(&self, target: Target, wanted_delay: f64) -> Vec<&Variant> {
+        let mut variants: Vec<_> = self
+            .families
+            .buffers()
+            .filter(|v| v.delay_ns.is_some() && self.allowed_variant(v, target))
+            .collect();
+        variants.sort_by(|a, b| {
+            let score = |v: &Variant| match target {
+                Target::Hold(_) => (v.delay_ns.unwrap() - wanted_delay).abs(),
+                Target::Drv(_) => v.drive.unwrap_or(v.area),
+                _ => v.delay_ns.unwrap(),
+            };
+            score(a)
+                .total_cmp(&score(b))
+                .then(a.area.total_cmp(&b.area))
+                .then(a.name.cmp(&b.name))
+        });
+        variants.truncate(8);
+        variants
+    }
+
+    fn buffers(&self, net: NetId, group: &[PlacedSink], target: Target, out: &mut Vec<Proposal>) {
+        if group.is_empty() || !self.allow_new_cell {
+            return;
+        }
+        let center = center(group);
+        let at = self
+            .driver_location(net)
+            .map_or(center, |driver| midpoint(driver, center));
+        let sinks = self.sink_pins(group);
+        for variant in self.buffer_variants(target, 0.0) {
+            out.push(self.named_buffer(
+                net,
+                sinks.clone(),
+                cell_origin(at, &self.model.masters[&variant.name]),
+                variant,
+                target,
+            ));
+        }
+    }
+
+    fn area_batches(&self) -> Vec<ProposalBatch> {
+        let mut candidates: Vec<(f64, f64, String, Proposal)> = Vec::new();
+        for (_, i) in self.view.nl.instances() {
+            let name = self.view.nl.resolve(i.name);
+            if !self.editable(name) {
+                continue;
+            }
+            let master = self
+                .view
+                .nl
+                .resolve(self.view.nl.cell(i.cell).unwrap().name);
+            let Some((family, rank)) = self.families.family(master) else {
+                continue;
+            };
+            let before = &family.variants[rank];
+            let mut outputs = i
+                .connected
+                .iter()
+                .filter(|&&p| pin_info(self.view.nl, p).direction == PinDir::Output)
+                .peekable();
+            let is_noncritical = outputs.peek().is_some()
+                && outputs.all(|&p| {
+                    let n = self.nodes[&SessionNodeKey::Pin(p)];
+                    let Some(net) = self.net_of(SessionNodeKey::Pin(p)) else {
+                        return false;
+                    };
+                    if !self.data_net(net) {
+                        return false;
+                    }
+                    // Preserve drive strength on multi-load or long-span nets so
+                    // post-route 3D coupled wire capacitance never triggers cap/slew DRVs.
+                    let sinks = self.sinks(net);
+                    if sinks.len() >= 5 {
+                        return false;
+                    }
+                    if let Some(d_pos) = self.location(SessionNodeKey::Pin(p)) {
+                        let (mut lx, mut ux, mut ly, mut uy) =
+                            (d_pos[0], d_pos[0], d_pos[1], d_pos[1]);
+                        for s in &sinks {
+                            lx = lx.min(s.at[0]);
+                            ux = ux.max(s.at[0]);
+                            ly = ly.min(s.at[1]);
+                            uy = uy.max(s.at[1]);
+                        }
+                        let span_dbu = ux.abs_diff(lx).saturating_add(uy.abs_diff(ly));
+                        let limit_dbu = self.long_wire_dbu / 2;
+                        if span_dbu >= limit_dbu {
+                            return false;
+                        }
+                    }
+                    self.view.backward.iter().all(|s| {
+                        s.pin_slack[n.index()]
+                            .iter()
+                            .map(|p| p[An::Late.index()])
+                            .filter(|x| x.is_finite())
+                            .reduce(f64::min)
+                            .is_some_and(|slack| slack > self.limits.area_margin_ns)
+                    })
+                });
+            if !is_noncritical {
+                continue;
+            }
+            let best = family.variants[..rank]
+                .iter()
+                .filter(|v| {
+                    (v.area < before.area - EPSILON
+                        && v.leakage
+                            .zip(before.leakage)
+                            .is_none_or(|(a, b)| a <= b + EPSILON))
+                        || ((v.area - before.area).abs() <= EPSILON
+                            && v.leakage
+                                .zip(before.leakage)
+                                .is_some_and(|(a, b)| a + EPSILON < b))
+                })
+                .min_by(|a, b| {
+                    a.area
+                        .total_cmp(&b.area)
+                        .then_with(|| {
+                            a.leakage
+                                .unwrap_or(f64::INFINITY)
+                                .total_cmp(&b.leakage.unwrap_or(f64::INFINITY))
+                        })
+                        .then(a.name.cmp(&b.name))
+                });
+            if let Some(v) = best
+                && let Some(prop) = self.resize(name, v, Kind::Down, Target::Area)
+            {
+                let area_gain = (before.area - v.area).max(0.0);
+                let leak_gain = before
+                    .leakage
+                    .zip(v.leakage)
+                    .map_or(0.0, |(b, a)| (b - a).max(0.0));
+                candidates.push((area_gain, leak_gain, name.to_owned(), prop));
+            }
+        }
+        candidates.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then(b.1.total_cmp(&a.1))
+                .then(a.2.cmp(&b.2))
+        });
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let batch_size = 256.min(candidates.len());
+        let proposals: Vec<Proposal> = candidates
+            .into_iter()
+            .take(batch_size)
+            .map(|(_, _, _, p)| p)
+            .collect();
+        vec![ProposalBatch {
+            proposals,
+            target: Target::Area,
+        }]
+    }
+
+    fn ranked(&self, hold: bool) -> Vec<(usize, SessionNodeKey, f64)> {
+        let list = if hold {
+            &self.checks.hold
+        } else {
+            &self.checks.setup
+        };
+        let mut list: Vec<_> = list
+            .iter()
+            .filter(|(_, s)| **s < 0.0)
+            .map(|(&(c, key), &slack)| (c, key, slack))
+            .collect();
+        list.sort_by(|a, b| {
+            a.2.total_cmp(&b.2)
+                .then(key_order(a.1).cmp(&key_order(b.1)))
+                .then(a.0.cmp(&b.0))
+        });
+        list.truncate(self.limits.max_critical_paths);
+        list
+    }
+
+    fn timing_path(&self, corner: usize, record: &SlackRecord) -> Vec<NodeId> {
+        let c = &self.view.corners[corner];
+        let mut node = record.endpoint;
+        let mut tr = record.data_tr.index();
+        let mut path = vec![node];
+        while path.len() < self.limits.max_path_depth {
+            let pred =
+                c.node_values
+                    .predecessor(node.index(), record.tag.index(), tr, An::Late.index());
+            let Some((src, src_tr)) = pred_source(pred) else {
+                break;
+            };
+            node = NodeId(src);
+            tr = src_tr;
+            path.push(node);
+        }
+        path
+    }
+
+    fn area(&self) -> Vec<Proposal> {
+        let mut cells: Vec<_> = self.view.nl.instances().collect();
+        cells.sort_unstable_by_key(|(_, i)| self.view.nl.resolve(i.name));
+        let mut out = Vec::new();
+        for (_, i) in cells {
+            let name = self.view.nl.resolve(i.name);
+            if !self.editable(name) {
+                continue;
+            }
+            let master = self
+                .view
+                .nl
+                .resolve(self.view.nl.cell(i.cell).unwrap().name);
+            let Some((family, rank)) = self.families.family(master) else {
+                continue;
+            };
+            let before = &family.variants[rank];
+            let mut outputs = i
+                .connected
+                .iter()
+                .filter(|&&p| pin_info(self.view.nl, p).direction == PinDir::Output)
+                .peekable();
+            let is_noncritical = outputs.peek().is_some()
+                && outputs.all(|&p| {
+                    let n = self.nodes[&SessionNodeKey::Pin(p)];
+                    let Some(net) = self.net_of(SessionNodeKey::Pin(p)) else {
+                        return false;
+                    };
+                    if !self.data_net(net) {
+                        return false;
+                    }
+                    // Preserve drive strength on multi-load or long-span nets so
+                    // post-route 3D coupled wire capacitance never triggers cap/slew DRVs.
+                    let sinks = self.sinks(net);
+                    if sinks.len() >= 5 {
+                        return false;
+                    }
+                    if let Some(d_pos) = self.location(SessionNodeKey::Pin(p)) {
+                        let (mut lx, mut ux, mut ly, mut uy) =
+                            (d_pos[0], d_pos[0], d_pos[1], d_pos[1]);
+                        for s in &sinks {
+                            lx = lx.min(s.at[0]);
+                            ux = ux.max(s.at[0]);
+                            ly = ly.min(s.at[1]);
+                            uy = uy.max(s.at[1]);
+                        }
+                        let span_dbu = ux.abs_diff(lx).saturating_add(uy.abs_diff(ly));
+                        let limit_dbu = self.long_wire_dbu / 2;
+                        if span_dbu >= limit_dbu {
+                            return false;
+                        }
+                    }
+                    self.view.backward.iter().all(|s| {
+                        s.pin_slack[n.index()]
+                            .iter()
+                            .map(|p| p[An::Late.index()])
+                            .filter(|x| x.is_finite())
+                            .reduce(f64::min)
+                            .is_some_and(|slack| slack > self.limits.area_margin_ns)
+                    })
+                });
+            if is_noncritical {
+                for v in family.variants[..rank].iter().filter(|v| {
+                    v.area < before.area
+                        && v.leakage.zip(before.leakage).is_none_or(|(a, b)| a <= b)
+                }) {
+                    out.extend(self.resize(name, v, Kind::Down, Target::Area));
+                }
+            }
+            if out.len() >= self.limits.max_candidates_per_pass {
+                break;
+            }
+        }
+        out
+    }
+
+    fn skew(&self) -> Vec<Proposal> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        let sequential_clock_pins: BTreeSet<_> = self
+            .view
+            .graph
+            .launches()
+            .iter()
+            .map(|launch| launch.clock_pin)
+            .chain(self.view.graph.checks().iter().map(|check| check.clock_pin))
+            .collect();
+        for (corner, key, _) in self.ranked(false) {
+            let c = &self.view.corners[corner];
+            let Some(record) = c.endpoint(self.nodes[&key]).and_then(|r| r.setup.as_ref()) else {
+                continue;
+            };
+            if !self.checks.hold.iter().any(|(k, _)| k.1 == key)
+                || self
+                    .checks
+                    .hold
+                    .iter()
+                    .any(|(k, &s)| k.1 == key && s <= self.limits.hold_margin_ns)
+                || !c.clock_model.is_propagated(record.capture_clock)
+            {
+                continue;
+            }
+            let capture = record.clock_pin;
+            let path = self.timing_path(corner, record);
+            let launch = path.last().and_then(|&node| {
+                self.view
+                    .graph
+                    .launches()
+                    .iter()
+                    .find(|a| a.out_pin == node)
+                    .map(|a| a.clock_pin)
+            });
+            for n in [capture, launch].into_iter().flatten() {
+                let Some(net) = self.net_of(self.view.keys[n.index()]) else {
+                    continue;
+                };
+                let Some(driver) = self.driver(net) else {
+                    continue;
+                };
+                let info = pin_info(self.view.nl, driver);
+                let linked_leaf = self.model.clock_leaves.contains(info.instance);
+                let external_leaf = self.editable(info.instance)
+                    && !self.model.ports.contains_key(&net)
+                    && self.view.nl.net(net).is_ok_and(|n| {
+                        n.pins.iter().all(|&pin| {
+                            pin == driver
+                                || self
+                                    .nodes
+                                    .get(&SessionNodeKey::Pin(pin))
+                                    .is_some_and(|node| sequential_clock_pins.contains(node))
+                        })
+                    });
+                if (!linked_leaf && !external_leaf) || !seen.insert((key_order(key), driver)) {
+                    continue;
+                }
+                let Some((family, rank)) = self.families.family(info.cell) else {
+                    continue;
+                };
+                if !matches!(family.kind, CellKind::Buffer | CellKind::Delay) {
+                    continue;
+                }
+                let target = Target::Skew(key);
+                for step in 1..family.variants.len() {
+                    for k in [rank.checked_sub(step), Some(rank + step)]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(variant) = family.variants.get(k) {
+                            out.extend(self.resize(info.instance, variant, Kind::Skew, target));
+                        }
+                    }
+                }
+            }
+            if out.len() >= self.limits.max_candidates_per_pass {
+                break;
+            }
+        }
+        out
+    }
+}
+
+fn allowed_cell(name: &str, kind: CellKind, target: Target) -> bool {
+    if matches!(target, Target::Hold(_)) {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    kind != CellKind::Delay
+        && !["dlygate", "clkdlybuf", "dlymetal"]
+            .iter()
+            .any(|s| lower.contains(s))
+}
+
+fn center(sinks: &[PlacedSink]) -> [i64; 2] {
+    [0, 1].map(|axis| {
+        let mut values: Vec<_> = sinks.iter().map(|s| s.at[axis]).collect();
+        let middle = values.len() / 2;
+        *values.select_nth_unstable(middle).1
+    })
+}
+
+fn spatial_sort(sinks: &mut [PlacedSink]) {
+    if sinks.is_empty() {
+        return;
+    }
+    let spans = [0, 1].map(|axis| {
+        let (lo, hi) = sinks
+            .iter()
+            .map(|s| s.at[axis])
+            .fold((i64::MAX, i64::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)));
+        hi.abs_diff(lo)
+    });
+    let axis = usize::from(spans[1] > spans[0]);
+    sinks.sort_by_key(|s| (s.at[axis], s.at[1 - axis]));
+}
+
+fn spatial_halves(sinks: &[PlacedSink], driver: Option<[i64; 2]>) -> [&[PlacedSink]; 2] {
+    let (a, b) = sinks.split_at(sinks.len() / 2);
+    if driver.is_some_and(|driver| distance(driver, center(a)) > distance(driver, center(b))) {
+        [a, b]
+    } else {
+        [b, a]
+    }
+}
+
+fn midpoint(a: [i64; 2], b: [i64; 2]) -> [i64; 2] {
+    [a[0].midpoint(b[0]), a[1].midpoint(b[1])]
+}
+
+fn cell_origin(mid: [i64; 2], master: &rustroad_core::connectivity::Master) -> [i64; 2] {
+    [
+        mid[0].saturating_sub(master.size[0] / 2),
+        mid[1].saturating_sub(master.size[1] / 2),
+    ]
+}
+
+fn key_order(k: SessionNodeKey) -> (u32, Option<PinId>) {
+    match k {
+        SessionNodeKey::PortBit(b) => (b, None),
+        SessionNodeKey::Pin(p) => (u32::MAX, Some(p)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drv_batches_may_leave_violations_but_must_preserve_total_and_worst() {
+        let a = (0, SessionNodeKey::PortBit(0), LimitKind::MaxTransition);
+        let b = (0, SessionNodeKey::PortBit(1), LimitKind::MaxCapacitance);
+        let checks = |x, y| Checks {
+            drvs: FxHashMap::from_iter([(a, x), (b, y)]),
+            ..Default::default()
+        };
+        let before = checks(-2.0, -1.0);
+        for target in [Target::LongWire, Target::Drv(a)] {
+            let limits = ResizerLimits::default();
+            assert!(accept(&before, &checks(-1.5, -1.0), target, &limits));
+            assert!(accept(&before, &checks(-2.0, -1.0), target, &limits));
+            assert!(!accept(&before, &checks(-2.2, -0.5), target, &limits));
+            assert!(!accept(&before, &checks(-1.9, -1.2), target, &limits));
+        }
+    }
+
+    #[test]
+    fn delay_cells_are_exclusive_to_hold() {
+        let key = SessionNodeKey::PortBit(0);
+        for (name, kind) in [
+            ("lib__dlygate4sd3_1", CellKind::Buffer),
+            ("CLKDLYBUF_4", CellKind::Buffer),
+            ("dlymetal6_2", CellKind::Logic),
+            ("wait_1", CellKind::Delay),
+        ] {
+            for target in [
+                Target::Drv((0, key, LimitKind::MaxTransition)),
+                Target::LongWire,
+                Target::Setup,
+                Target::Area,
+            ] {
+                assert!(!allowed_cell(name, kind, target));
+                assert!(allowed_cell("buf_2", CellKind::Buffer, target));
+            }
+            assert!(allowed_cell(name, kind, Target::Hold(key)));
+        }
+    }
+
+    #[test]
+    fn failed_tree_rolls_back_its_legalized_leaves_only() {
+        let (mut legal, master) = crate::legalize::tests::fixture();
+        let mut wide = master.clone();
+        wide.size[0] = 100_000;
+        let masters = BTreeMap::from([("small".into(), master), ("wide".into(), wide)]);
+        let insert = |net: &str, cell: &str, name: &str| Proposal {
+            kind: Kind::Buffer,
+            edit: Edit::InsertBuffer {
+                net: net.into(),
+                cell: cell.into(),
+                instance: name.into(),
+                net_out: format!("{name}_out"),
+                sinks: vec![],
+            },
+            place: Some(PlaceAt {
+                instance: name.into(),
+                master: cell.into(),
+                anchor: [2_000, 0],
+            }),
+            target: Target::LongWire,
+        };
+        let proposals = vec![
+            insert("a", "small", "leaf"),
+            insert("a", "wide", "root"),
+            insert("b", "small", "good"),
+        ];
+        let mut stats = LegalizationStats::default();
+        let batch = legalize_batch(&mut legal, &masters, proposals, &mut stats);
+        assert_eq!(stats.rejected, 2);
+        assert_eq!(
+            (batch.kept.len(), batch.placed.len(), batch.undo.len()),
+            (1, 1, 1)
+        );
+        assert!(legal.position("leaf").is_none());
+        assert!(legal.position("root").is_none());
+        assert_eq!(legal.position("good").unwrap().0.x, 2_000);
+        legal.rollback_apply(batch.undo);
+        assert!(legal.position("good").is_none());
+    }
+}

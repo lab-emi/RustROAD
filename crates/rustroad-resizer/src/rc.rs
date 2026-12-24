@@ -188,18 +188,30 @@ impl WireModel {
     }
 }
 
+/// Each row is [spacing, coupling per side, ground per side] in um and pF/um.
+/// Use a fixed mixture of adjacent and one-spare-track neighbors. Some
+/// calibrations already fold weak coupling into ground (zero in column 1).
+fn signal_cap(rows: &[[f64; 3]]) -> Option<f64> {
+    let first = rows.first()?;
+    let typical = rows.iter().min_by(|a, b| {
+        let delta = |r: &[f64; 3]| (r[0] - 2.0 * first[0]).abs();
+        delta(a).total_cmp(&delta(b))
+    })?;
+    let both_sides = |r: &[f64; 3]| 2.0 * (r[1] + r[2]);
+    Some(0.2 * both_sides(first) + 0.8 * both_sides(typical))
+}
+
 fn profile_rates(p: &RcProfile) -> Result<BTreeMap<String, WireRates>> {
     let calibration = p.calibration();
     p.layers
         .iter()
         .map(|l| {
-            let ground = l
+            let signal = l
                 .contexts
                 .iter()
                 .find(|c| c.over == 0 && c.under.is_none())
-                .and_then(|c| c.rows.last())
-                .map(|r| 2.0 * r[2]);
-            let Some(pf_per_um) = ground else {
+                .and_then(|c| signal_cap(&c.rows));
+            let Some(pf_per_um) = signal else {
                 return Err(Error::Invalid(format!(
                     "RC layer {} lacks substrate calibration",
                     l.name
@@ -301,11 +313,8 @@ impl Terminals {
                 "distributed RC needs a single driver and directional pins on {name}"
             )));
         }
-        if pins.len() <= 32 {
-            // Break the bounded Prim search's ties by terminal name. Large
-            // nets use a median star and retain deterministic connection order.
-            pins.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        }
+        // Terminal indices are name ranks for both MST builders and tie breaks.
+        pins.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.port.cmp(&b.port)));
         Ok(Some(Self { net: name, pins }))
     }
 
@@ -317,27 +326,15 @@ impl Terminals {
             median(at.iter().map(|p| p[0])),
             median(at.iter().map(|p| p[1])),
         ];
-        // Dense Prim is bounded to small fanout. For large nets a Hanan
-        // median junction gives a linear-time tree with bounded scratch.
-        let edges = if at.len() <= 32 {
-            let (total, edges) = prim(&at);
-            if at.len() > 2 && !at.contains(&median) {
-                at.push(median);
-                let (alternative, tree) = prim(&at);
-                if alternative < total {
-                    net.node();
-                    tree
-                } else {
-                    edges
-                }
-            } else {
-                edges
-            }
-        } else {
-            let anchor = net.node();
+        let (total, mut edges) = mst(&at);
+        if at.len() > 2 && !at.contains(&median) {
             at.push(median);
-            (0..anchor).map(|p| (p, anchor)).collect()
-        };
+            let (alternative, tree) = mst(&at);
+            if alternative < total {
+                net.node();
+                edges = tree;
+            }
+        }
         for (a, b) in edges {
             net.edge(a, b, rates.estimate(at[a], at[b]));
         }
@@ -353,6 +350,80 @@ fn median(values: impl Iterator<Item = i64>) -> i64 {
 
 pub(crate) fn distance(a: [i64; 2], b: [i64; 2]) -> u64 {
     a[0].abs_diff(b[0]).saturating_add(a[1].abs_diff(b[1]))
+}
+
+fn mst(at: &[[i64; 2]]) -> (u64, Vec<(usize, usize)>) {
+    if at.len() <= 64 {
+        prim(at)
+    } else {
+        sweep_mst(at)
+    }
+}
+
+/// Manhattan MST in O(n log n) time and O(n) space. In each orientation
+/// sweep increasing x+y. Retire a point on meeting its nearest neighbor
+/// in the octant 0 <= dy <= dx. Four sweeps cover all undirected octants.
+/// Widen before rotating so negative coordinates and large dies are safe.
+fn sweep_mst(at: &[[i64; 2]]) -> (u64, Vec<(usize, usize)>) {
+    let mut candidates = Vec::new();
+    let mut order: Vec<_> = (0..at.len()).collect();
+    for dir in 0..4 {
+        let point = |i: usize| {
+            let [x, y] = at[i].map(i128::from);
+            match dir {
+                0 => (x, y),
+                1 => (y, x),
+                2 => (-y, x),
+                _ => (x, -y),
+            }
+        };
+        order.sort_unstable_by_key(|&i| {
+            let (x, y) = point(i);
+            (x + y, x, i)
+        });
+        let mut active = BTreeMap::<i128, usize>::new();
+        for &i in &order {
+            let (x, y) = point(i);
+            while let Some((&key, &j)) = active.range(..=y).next_back() {
+                let (px, py) = point(j);
+                if x - px < y - py {
+                    break;
+                }
+                candidates.push((distance(at[i], at[j]), i.min(j), i.max(j)));
+                active.remove(&key);
+            }
+            active.insert(y, i);
+        }
+    }
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while i != parent[i] {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    candidates.sort_unstable();
+    let mut parent: Vec<_> = (0..at.len()).collect();
+    let mut size = vec![1; at.len()];
+    let mut edges = Vec::new();
+    let mut total = 0u64;
+    for (length, i, j) in candidates {
+        let (mut a, mut b) = (root(&mut parent, i), root(&mut parent, j));
+        if a == b {
+            continue;
+        }
+        if size[a] < size[b] {
+            std::mem::swap(&mut a, &mut b);
+        }
+        parent[b] = a;
+        size[a] += size[b];
+        total = total.saturating_add(length);
+        edges.push((i, j));
+        if edges.len() + 1 == at.len() {
+            break;
+        }
+    }
+    (total, edges)
 }
 
 fn prim(at: &[[i64; 2]]) -> (u64, Vec<(usize, usize)>) {
@@ -673,5 +744,45 @@ impl RcTable {
             }
         }
         Ok(nets)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn signal_cap_includes_neighbors_and_folded_coupling() {
+        let ihp = [
+            [0.21, 0.000117597, 0.0000162371],
+            [0.42, 0.0, 0.0000842924],
+            [2.52, 0.0, 0.000040774],
+        ];
+        let sky = [
+            [0.14, 0.000105491, 0.00000952417],
+            [0.28, 0.0000815844, 0.0000117812],
+            [1.68, 0.0, 0.0000466363],
+        ];
+        for rows in [ihp, sky] {
+            let cap = signal_cap(&rows).unwrap();
+            assert!((0.00018..0.00020).contains(&cap));
+            assert!(cap > 2.0 * rows[2][2]);
+        }
+        assert_eq!(signal_cap(&[]), None);
+    }
+    #[test]
+    fn large_net_mst_tracks_prim_across_cutoff_and_coincident_pins() {
+        for n in [32, 33, 64, 65, 123, 256] {
+            let line: Vec<_> = (0..n).map(|i| [3 * i, 0]).collect();
+            assert_eq!(mst(&line).0, 3 * (n as u64 - 1));
+            for seed in 0..12 {
+                let pts: Vec<_> = (0..n)
+                    .map(|i| [(i * 97 + seed * i * i) % 39 - 30, (i * 17 + seed) % 13 - 7])
+                    .collect();
+                let (length, edges) = sweep_mst(&pts);
+                assert_eq!(edges.len(), pts.len() - 1);
+                assert_eq!(length, prim(&pts).0);
+                assert_eq!(sweep_mst(&pts).1, edges);
+            }
+        }
     }
 }

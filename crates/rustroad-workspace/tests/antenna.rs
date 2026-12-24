@@ -430,6 +430,38 @@ fn inventory_holds_its_shared_lock_until_output_owner_is_dropped() {
 }
 
 #[test]
+fn consistent_first_layer_history_is_charged_once_and_inconsistent_history_stays_partial() {
+    let tech = TECHNOLOGY.replace("ANTENNASIDEAREARATIO 400", "ANTENNACUMAREARATIO 1000");
+    for (ratio, supported) in [(2, true), (3, false)] {
+        let cells = library().replace(
+            "ANTENNAGATEAREA 0.1 ;",
+            &format!("ANTENNAGATEAREA 0.1 LAYER M1 ; ANTENNAPARTIALMETALAREA 0.2 LAYER M1 ; ANTENNAMAXAREACAR {ratio} LAYER M1 ;"),
+        );
+        let f = routed_with_cells(
+            PLAIN,
+            &tech,
+            rustroad_workspace::routing::RouteScope::All,
+            &cells,
+        );
+        let report = check_antenna(&f.workspace, &request(None), &limits()).unwrap();
+        if supported {
+            assert_eq!(report.status, "passed");
+            let row = report
+                .checks
+                .iter()
+                .find(|row| {
+                    row.layer == "M1" && row.kind == "cumulative_area" && row.gate_area_um2 == 0.1
+                })
+                .unwrap();
+            assert!((row.effective_metal_um2.unwrap() - row.metal_um2 - 0.2).abs() < 1e-10);
+            assert!((row.ratio - row.metal_um2 / 0.1 - 2.).abs() < 1e-10);
+        } else {
+            assert_eq!(report.status, "partial");
+        }
+    }
+}
+
+#[test]
 fn selected_hierarchical_pin_history_is_still_rejected() {
     let cells = library().replace(
         "ANTENNAGATEAREA 0.1 ;",
@@ -1905,7 +1937,9 @@ fn ranked_group_repair_keeps_declared_order_and_pins_its_model_source() {
         &limits(),
     )
     .unwrap();
-    assert!(diode.diodes_inserted > 0, "{diode:?}");
+    // Even an explicitly configured diode is a fallback after metal repair.
+    assert!(diode.metal_jumpers_applied > 0, "{diode:?}");
+    assert!(diode.violations_after <= native.violations_after);
     assert!(
         diode.violations_after < diode.violations_before,
         "{diode:?}"

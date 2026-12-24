@@ -3,6 +3,48 @@ use crate::routing::OwnPinIndex;
 use crate::routing::{budget, invalid, overlap};
 use crate::{Rect, Result};
 
+/// A pin on a candidate master, using its orientation-specific access class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CandidatePin {
+    pub class: u32,
+    pub net: u32,
+}
+
+impl CandidatePin {
+    pub(crate) fn at(
+        self,
+        input: &crate::routing::RouteInput,
+        origin: [i64; 2],
+        pin: u32,
+    ) -> Result<crate::routing::Terminal> {
+        use crate::routing::{LayerRect, Terminal, shifted};
+        let class = input
+            .access_classes
+            .get(self.class as usize)
+            .ok_or_else(|| invalid("candidate access class"))?;
+        let shapes = class
+            .shapes
+            .iter()
+            .map(|s| {
+                if input.layers[s.layer as usize].vertical.is_none() {
+                    return Err(invalid("candidate pin on cut layer"));
+                }
+                Ok(LayerRect {
+                    layer: s.layer,
+                    rect: shifted(s.rect, origin)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Terminal {
+            pin,
+            net: self.net,
+            driver: false,
+            shapes,
+            class: Some((self.class, origin)),
+        })
+    }
+}
+
 type PinShape = (u32, Rect, [i64; 2]);
 
 pub(crate) struct OwnPins {

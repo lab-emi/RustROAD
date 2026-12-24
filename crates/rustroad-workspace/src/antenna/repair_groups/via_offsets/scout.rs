@@ -135,6 +135,7 @@ fn offers_for_net(
     offers: &mut Vec<Offer>,
     work: &mut usize,
     limits: &ResourceLimits,
+    retry: bool,
 ) -> Result<()> {
     let (Some(model), Some(tracks)) = (&prep.cut_area, &prep.input.tracks) else {
         return Ok(());
@@ -195,7 +196,12 @@ fn offers_for_net(
         let retained = retained_shapes(prep, local, old, [lo, hi])?;
         let kind = &prep.input.vias[old.kind as usize];
         let old_shapes = placed_shapes(kind, old.at)?;
-        for displacement in [-2, -1, 1, 2] {
+        let shifts: &[i64] = if retry {
+            &[-3, 3, -4, 4, -5, 5, -6, 6]
+        } else {
+            &[-2, -1, 1, 2]
+        };
+        for &displacement in shifts {
             let new_at = [
                 old.at[0]
                     .checked_add(
@@ -462,6 +468,7 @@ pub(in super::super) fn scout(
     pdk: Option<AntennaPdk>,
     model_path: &Path,
     limits: &ResourceLimits,
+    retry: bool,
 ) -> Result<(Option<ViaOffsetPlan>, usize)> {
     let Some(model) = &prep.cut_area else {
         return Ok((None, 0));
@@ -484,7 +491,16 @@ pub(in super::super) fn scout(
         if local.wires.len() + local.vias.len() + local.patches.len() + local.access.len()
             <= super::MAX_COMPONENT_RECORDS
         {
-            offers_for_net(prep, &local, net, &row, &mut offers, &mut work, limits)?;
+            offers_for_net(
+                prep,
+                &local,
+                net,
+                &row,
+                &mut offers,
+                &mut work,
+                limits,
+                retry,
+            )?;
         }
     }
     screen(session, prep, &mut offers, &mut work, limits)?;

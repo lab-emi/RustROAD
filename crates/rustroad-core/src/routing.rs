@@ -4171,7 +4171,8 @@ pub fn track_memory_estimate(
     crate::troute::estimate_for(input, limits)
 }
 
-pub use crate::troute::{PriorEscapeCache, PriorRoutes};
+pub use crate::own_pins::CandidatePin;
+pub use crate::troute::{PinAccessChecker, PriorEscapeCache, PriorRoutes};
 
 /// Track-router ECO: keep the still-valid prior geometry (see
 /// `troute::route_with_prior`); the lattice router has no ECO mode.

@@ -154,6 +154,7 @@ pub struct JumperPlanner<'a> {
     /// Per net: (pin id, routing-layer shapes) of every terminal.
     terminals: HashMap<u32, NetTerminals>,
     rule_work: usize,
+    index_work: usize,
     /// The input's terminal order for the per-candidate rule checks.
     terminal_order: crate::rule_index::TerminalOrder,
     /// Present on a planner kept across repair attempts (`persistent`).
@@ -214,6 +215,12 @@ impl<'a> JumperPlanner<'a> {
                 .or_default()
                 .push((t.pin, t.shapes.iter().map(|s| (s.layer, s.rect)).collect()));
         }
+        let mut index_work = 0;
+        let terminal_order = crate::rule_index::TerminalOrder::for_jumper(
+            input,
+            &mut index_work,
+            limits.max_comparisons,
+        )?;
         Ok(Self {
             input,
             limits,
@@ -221,8 +228,9 @@ impl<'a> JumperPlanner<'a> {
             rank: ranks(input)?,
             pins,
             terminals,
-            rule_work: 0,
-            terminal_order: crate::rule_index::TerminalOrder::new(input)?,
+            rule_work: index_work,
+            index_work,
+            terminal_order,
             order: None,
         })
     }
@@ -281,7 +289,7 @@ impl<'a> JumperPlanner<'a> {
             return Err(invalid("jumper: attempt not rebased"));
         }
         self.spatial.reset_work(order.base_work);
-        self.rule_work = 0;
+        self.rule_work = self.index_work;
         Ok(())
     }
 
@@ -440,6 +448,31 @@ impl<'a> JumperPlanner<'a> {
         layer: u32,
         gate_pins: &[u32],
         jl: &JumperLimits,
+    ) -> Result<Vec<Jumper>> {
+        self.ordered_candidates(routes, net, layer, gate_pins, jl, false)
+    }
+
+    /// Probe the widest legal bridge at each position first. This costs
+    /// extra probes, so closure uses it only on a stalled cumulative rule.
+    pub fn wide_candidates(
+        &mut self,
+        routes: &Routes,
+        net: u32,
+        layer: u32,
+        gate_pins: &[u32],
+        jl: &JumperLimits,
+    ) -> Result<Vec<Jumper>> {
+        self.ordered_candidates(routes, net, layer, gate_pins, jl, true)
+    }
+
+    fn ordered_candidates(
+        &mut self,
+        routes: &Routes,
+        net: u32,
+        layer: u32,
+        gate_pins: &[u32],
+        jl: &JumperLimits,
+        widest_first: bool,
     ) -> Result<Vec<Jumper>> {
         jl.validate()?;
         let Some((upper, kinds)) = self.upper_of(layer) else {
@@ -761,18 +794,38 @@ impl<'a> JumperPlanner<'a> {
             if !gate_lo {
                 positions.reverse();
             }
+            // A cut next to a gate may strand the opposite gate with all
+            // the conductor. Sample the interior before adjacent sites in
+            // an expanded search, without dropping any legal position.
+            if jl.per_run > 1 && jl.max_gap_pitches > JumperLimits::default().max_gap_pitches {
+                let n = positions.len();
+                for (i, num) in [4usize, 2, 6, 1, 7, 3, 5].into_iter().enumerate() {
+                    let k = n * num / 8;
+                    if i + 1 < k {
+                        positions.swap(i + 1, k);
+                    }
+                }
+            }
             let mut kept = 0;
             for &p in positions.iter().take(jl.max_positions) {
                 if kept >= jl.per_run || out.len() >= jl.max_candidates {
                     break;
                 }
-                for k in 1..=jl.max_gap_pitches as i64 {
+                for gap in 1..=jl.max_gap_pitches {
+                    let k = if widest_first {
+                        jl.max_gap_pitches + 1 - gap
+                    } else {
+                        gap
+                    } as i64;
                     let q = if gate_lo {
                         p + k * pitch
                     } else {
                         p - k * pitch
                     };
                     if q <= r.lo || q >= r.hi {
+                        if widest_first {
+                            continue;
+                        }
                         break;
                     }
                     let point = |t: i64| -> [i64; 2] {

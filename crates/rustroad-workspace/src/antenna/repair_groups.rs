@@ -566,6 +566,7 @@ impl Session {
         remaining: usize,
         max_planner_work: Option<usize>,
         antenna: AntennaRequest,
+        jumper: rustroad_core::jumper::JumperLimits,
     ) -> Result<RepairReport> {
         let base = self.metadata.revision.clone();
         let mut result = repair_prepared(
@@ -575,6 +576,7 @@ impl Session {
                 antenna,
                 scope: RepairScope::SelectedSupportedNets(names.to_vec()),
                 max_jumpers: remaining,
+                jumper,
                 max_planner_work,
                 ..RepairRequest::default()
             },
@@ -938,6 +940,7 @@ pub fn repair_antenna_groups(
                 p.max_total_jumpers - total_jumpers,
                 max_planner_work,
                 AntennaRequest::default(),
+                Default::default(),
             )?;
             drop(before);
             repairs_total += repair_tick.elapsed().as_secs_f64();

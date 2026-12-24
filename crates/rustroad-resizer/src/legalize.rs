@@ -385,12 +385,11 @@ fn subtract_blockages(row: Row, site: [i64; 2], blocks: &[Rect]) -> Vec<(i64, i6
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    #[test]
-    fn bounded_row_search_avoids_blocked_sites_and_stays_below_five_ms() {
+    pub(crate) fn fixture() -> (Legalizer, Master) {
         let row = Row {
             x_start: -20_000,
             x_end: 20_000,
@@ -456,6 +455,12 @@ mod tests {
                 displacement: 0,
             },
         );
+        (legal, master)
+    }
+
+    #[test]
+    fn bounded_row_search_avoids_blocked_sites_and_stays_below_five_ms() {
+        let (legal, master) = fixture();
         let mut samples = Vec::new();
         for _ in 0..64 {
             let start = Instant::now();

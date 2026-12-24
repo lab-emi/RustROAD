@@ -524,7 +524,7 @@ pub(super) fn try_insert(
         }
         let existing = cur_sinks.get(target.net).copied().unwrap_or(0);
         let added = added_per_net.get(target.net).copied().unwrap_or(0);
-        if existing.saturating_add(added).saturating_add(1) > headroom.max_sinks_for(target.net) {
+        if !headroom.fits_diode(target.net, existing, added) {
             continue;
         }
         let Some([x, y]) = place_at(

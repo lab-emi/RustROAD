@@ -92,6 +92,8 @@ pub struct ResizerLimits {
     pub max_displacement_sites: u32,
     pub max_displacement_rows: u32,
     pub long_wire_sites: u32,
+    /// Conservative routed wire load used by the DRV guard, in fF/um.
+    pub long_wire_cap_ff_per_um: f64,
     pub max_row_work: usize,
     pub max_drv_rows: usize,
     pub max_timing_bytes: u64,
@@ -112,6 +114,7 @@ impl Default for ResizerLimits {
             max_displacement_sites: 128,
             max_displacement_rows: 12,
             long_wire_sites: 32,
+            long_wire_cap_ff_per_um: 0.50,
             max_row_work: 64_000_000,
             max_drv_rows: 1_000_000,
             max_timing_bytes: 16 << 30,
@@ -132,6 +135,8 @@ impl ResizerLimits {
             || self.hold_margin_ns < 0.0
             || !self.max_skew_delta_ns.is_finite()
             || self.max_skew_delta_ns <= 0.0
+            || !self.long_wire_cap_ff_per_um.is_finite()
+            || self.long_wire_cap_ff_per_um <= 0.0
             || !self.area_margin_ns.is_finite()
             || self.area_margin_ns < 0.0
             || self.max_displacement_sites > 4096
@@ -191,6 +196,8 @@ pub struct TransformCounts {
     pub skew_adjusted: usize,
     pub hold_buffers: usize,
     pub rollbacks: usize,
+    /// Rejected timing trials containing a transition repair.
+    pub slew_rollbacks: usize,
 }
 
 #[derive(Debug, Default, Serialize)]

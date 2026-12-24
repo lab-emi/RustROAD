@@ -613,6 +613,35 @@ struct PinArea {
     values: Vec<(PinAntennaKind, Option<usize>, i64)>,
     unsupported_qualification: bool,
     contact_area: i128,
+    base_history: Option<BaseHistory>,
+}
+
+/// A single gate with all of its internal metal on the first routing layer.
+/// Only combine PAR and MAXCAR when the two annotations describe the same
+/// damage (to LEF ratio precision). Multi-level histories remain unmodeled.
+#[derive(Clone, Copy)]
+struct BaseHistory {
+    rank: usize,
+    metal: i64,
+    car: i64,
+}
+
+fn base_history(pin: &lef::PinAntenna, base: Option<(usize, &str)>) -> Option<BaseHistory> {
+    let (rank, layer) = base?;
+    if pin.values.len() != 3 || pin.values.iter().any(|v| v.layer.as_deref() != Some(layer)) {
+        return None;
+    }
+    let quantity = |kind| {
+        pin.values
+            .iter()
+            .find(|v| v.kind == kind && v.value > 0)
+            .map(|v| v.value)
+    };
+    let gate = quantity(PinAntennaKind::GateArea)?;
+    let metal = quantity(PinAntennaKind::PartialMetalArea)?;
+    let car = quantity(PinAntennaKind::MaxAreaCar)?;
+    let error = i128::from(metal) * i128::from(RATIO_SCALE) - i128::from(gate) * i128::from(car);
+    (error.abs() <= i128::from(gate)).then_some(BaseHistory { rank, metal, car })
 }
 
 impl PinArea {
@@ -760,23 +789,28 @@ fn prepare(
         })
         .map(|m| m.name.as_str())
         .collect();
+    let base_layer = tech
+        .layers
+        .iter()
+        .enumerate()
+        .find(|(_, layer)| layer.kind.as_deref() == Some("ROUTING"))
+        .map(|(i, layer)| (i, layer.name.as_str()));
     let mut pin_area: HashMap<String, HashMap<String, PinArea>> = HashMap::new();
     for d in &docs {
         for p in &d.antenna.pins {
             let is_diode_cell = diode_macros.contains(p.macro_name.as_str()) && p.diff_area > 0;
             let mut unsupported_qualification = p.layer_qualified && p.values.is_empty();
-            // Preserve complete macro quantities in the parser. Until the
-            // hierarchical PAR/MAXCAR combination is independently qualified,
-            // the native verdict must remain partial for such terminals.
-            unsupported_qualification |= p.values.iter().any(|value| {
-                !matches!(
-                    value.kind,
-                    PinAntennaKind::GateArea | PinAntennaKind::DiffArea
-                ) && !pin_contact.as_ref().is_some_and(|(contact, _)| {
-                    value.kind == PinAntennaKind::PartialCutArea
-                        && value.layer.as_deref() == Some(contact.layer.as_str())
-                })
-            });
+            let base_history = base_history(p, base_layer).filter(|_| !is_diode_cell);
+            unsupported_qualification |= base_history.is_none()
+                && p.values.iter().any(|value| {
+                    !matches!(
+                        value.kind,
+                        PinAntennaKind::GateArea | PinAntennaKind::DiffArea
+                    ) && !pin_contact.as_ref().is_some_and(|(contact, _)| {
+                        value.kind == PinAntennaKind::PartialCutArea
+                            && value.layer.as_deref() == Some(contact.layer.as_str())
+                    })
+                });
             let values = p
                 .values
                 .iter()
@@ -808,6 +842,7 @@ fn prepare(
                     values,
                     unsupported_qualification,
                     contact_area,
+                    base_history,
                 },
             );
         }
@@ -1174,6 +1209,7 @@ fn terminal_info(
 
 #[derive(Default)]
 struct ComponentAreas {
+    internal_metal: i128,
     gate: i64,
     diffusion: i64,
     terminals: usize,
@@ -1429,6 +1465,15 @@ fn evaluate_net(
                 .checked_add(d)
                 .ok_or_else(|| Error::Budget("ANTENNA: diffusion area overflow".into()))?;
             if g > 0 {
+                if let Some(history) = pin_antenna(prep, model, t).and_then(|pin| pin.base_history)
+                {
+                    let rank = prep.positions[layer as usize];
+                    // No base-layer port geometry means the stage cannot be bound.
+                    *qualified |= prep.positions[shapes[first].layer as usize] != history.rank;
+                    if rank == history.rank {
+                        e.internal_metal += i128::from(history.metal);
+                    }
+                }
                 e.gates.push((t, name.clone()));
             }
             if d > 0 {
@@ -1496,7 +1541,13 @@ fn evaluate_net(
             let mut kinds = vec![(
                 false,
                 area as f64 / dbu2,
-                effective_area.map(|a| a as f64 / dbu2),
+                // The internal polygons are unavailable. Conservatively allow
+                // no overlap between the declared partial metal and routed union.
+                if component.internal_metal > 0 {
+                    Some((area + component.internal_metal) as f64 / dbu2)
+                } else {
+                    effective_area.map(|a| a as f64 / dbu2)
+                },
             )];
             if !is_cut && let Some(side_area) = sidewall_area(prep, lname, rule, perimeter) {
                 let modeled = match (bridge, bridges.get(&root)) {
@@ -1527,7 +1578,17 @@ fn evaluate_net(
                 let mut worst: Option<(usize, String, f64)> = None;
                 for (terminal, name) in &component.gates {
                     let value = damage.entry(*terminal).or_default().for_kind(side, is_cut);
-                    *value += partial_ratio;
+                    let mut increment = partial_ratio;
+                    if !side
+                        && component.internal_metal > 0
+                        && let Some(history) =
+                            pin_antenna(prep, model, *terminal).and_then(|pin| pin.base_history)
+                    {
+                        // Never dilute a gate's own damage when gates merge.
+                        increment = increment
+                            .max(metal_um2 / denominator + history.car as f64 / RATIO_SCALE as f64);
+                    }
+                    *value += increment;
                     stats.cumulative_gate_updates += 1;
                     if worst.as_ref().is_none_or(|(old, _, ratio)| {
                         value.total_cmp(ratio).is_gt() || (*value == *ratio && terminal < old)
@@ -2820,6 +2881,7 @@ trait Planner {
         layer: u32,
         gate_pins: &[u32],
         limits: &rustroad_core::jumper::JumperLimits,
+        wide: bool,
     ) -> rustroad_core::Result<Vec<rustroad_core::jumper::Jumper>>;
     fn commit(&mut self, jumper: &rustroad_core::jumper::Jumper) -> rustroad_core::Result<()>;
     fn work(&self) -> usize;
@@ -2835,8 +2897,13 @@ impl Planner for rustroad_core::jumper::JumperPlanner<'_> {
         layer: u32,
         gate_pins: &[u32],
         limits: &rustroad_core::jumper::JumperLimits,
+        wide: bool,
     ) -> rustroad_core::Result<Vec<rustroad_core::jumper::Jumper>> {
-        Self::candidates(self, routes, net, layer, gate_pins, limits)
+        if wide {
+            Self::wide_candidates(self, routes, net, layer, gate_pins, limits)
+        } else {
+            Self::candidates(self, routes, net, layer, gate_pins, limits)
+        }
     }
     fn commit(&mut self, jumper: &rustroad_core::jumper::Jumper) -> rustroad_core::Result<()> {
         Self::commit(self, jumper)
@@ -3399,6 +3466,7 @@ fn repair_prepared<'a>(
                         layer,
                         &seeds,
                         &request.jumper,
+                        false,
                     ) {
                         // Only the planner's own work and spatial limits are charged here.
                         Err(rustroad_core::Error::Budget(m)) => {
@@ -3439,11 +3507,18 @@ fn repair_prepared<'a>(
                         for (name, pin) in &gate_names {
                             if !row_gates.contains(name)
                                 || inserted + chosen.len() >= request.max_jumpers_per_net
+                                || jumpers.len() + chosen.len() >= request.max_jumpers
                             {
                                 continue;
                             }
-                            let c = match planner.candidates(&trial, net, layer, &[*pin], &nearest)
-                            {
+                            let c = match planner.candidates(
+                                &trial,
+                                net,
+                                layer,
+                                &[*pin],
+                                &nearest,
+                                false,
+                            ) {
                                 Err(rustroad_core::Error::Budget(m)) => {
                                     if trace {
                                         eprintln!("[jumper] {net_name}: {m}");
@@ -3470,6 +3545,128 @@ fn repair_prepared<'a>(
                             best = Some(choice);
                         }
                     }
+                    // C: On a multi-gate trunk a single cut can concentrate
+                    // the conductor on either side. During an expanded retry
+                    // only, keep cutting the longest run of the worst remaining
+                    // island in a private trial. Only a fully judged set of cuts
+                    // can enter the planner or change the published route.
+                    if request.jumper.max_gap_pitches
+                        > rustroad_core::jumper::JumperLimits::default().max_gap_pitches
+                        && !best.as_ref().is_some_and(|b| b.1)
+                    {
+                        // Prefer the short, low-capacitance edit. Only if it
+                        // stalls, try a wider span on later layers, then on all.
+                        for (wide_upper, wide_base) in [(false, false), (true, false), (true, true)]
+                        {
+                            if best.as_ref().is_some_and(|b| b.1) {
+                                break;
+                            }
+                            let mut trial = routes_net.clone();
+                            let mut chosen = Vec::new();
+                            let mut island = seeds.clone();
+                            let mut target_layer = layer;
+                            let longest = rustroad_core::jumper::JumperLimits {
+                                nearest_first: false,
+                                per_run: 1,
+                                max_candidates: 1,
+                                ..request.jumper.clone()
+                            };
+                            while inserted + chosen.len() < request.max_jumpers_per_net
+                                && jumpers.len() + chosen.len() < request.max_jumpers
+                            {
+                                let wide = if target_layer == layer {
+                                    wide_base
+                                } else {
+                                    wide_upper
+                                };
+                                let candidates = planner.candidates(
+                                    &trial,
+                                    net,
+                                    target_layer,
+                                    &island,
+                                    &longest,
+                                    wide,
+                                );
+                                let cuts = match candidates {
+                                    Err(rustroad_core::Error::Budget(_)) => break,
+                                    other => other?,
+                                };
+                                let Some(cut) = cuts.into_iter().next() else {
+                                    // A short upper run may leave no legal landing pair.
+                                    // Reduce the gate's earlier contribution instead.
+                                    if target_layer != layer && wide_base {
+                                        target_layer = layer;
+                                        continue;
+                                    }
+                                    break;
+                                };
+                                trial = apply(input, &trial, &cut)?;
+                                chosen.push(cut);
+                                evaluated += 1;
+                                let checked = eval(&trial, &routes_net, full, &mut stats)?;
+                                charge_work(
+                                    &mut stats.work,
+                                    checked.data.iter().map(|r| r.gates.len()).sum(),
+                                    antenna.max_work,
+                                )?;
+                                // A Metal N bridge can create a cumulative violation
+                                // on N+1. Chase that island only in this private trial.
+                                // The published edit still has to pass the full judge.
+                                let next = checked
+                                    .data
+                                    .iter()
+                                    .filter(|r| r.violated)
+                                    .filter_map(|r| Some((layer_id(&r.layer)?, r)))
+                                    .min_by(|(la, a), (lb, b)| {
+                                        rank.get(la).cmp(&rank.get(lb)).then_with(|| {
+                                            (b.ratio / b.effective_limit)
+                                                .total_cmp(&(a.ratio / a.effective_limit))
+                                        })
+                                    });
+                                let Some((next_layer, worst)) = next else {
+                                    if let Some(choice) = judge(trial, chosen, &mut stats)?
+                                        && better(&choice, &best)
+                                    {
+                                        best = Some(choice);
+                                    }
+                                    break;
+                                };
+                                if trace {
+                                    eprintln!(
+                                        "[jumper] {net_name} trial {} remaining {} {:.3}",
+                                        chosen.len(),
+                                        worst.layer,
+                                        worst.ratio / worst.effective_limit
+                                    );
+                                }
+                                if next_layer != layer
+                                    && !new_gate_violation(&checked.data, &violated0)
+                                {
+                                    if let Some(choice) = judge(trial, chosen, &mut stats)?
+                                        && better(&choice, &best)
+                                    {
+                                        best = Some(choice);
+                                    }
+                                    break;
+                                }
+                                if input.layers[next_layer as usize].vertical.is_none()
+                                    || planner.upper_of(next_layer).is_none()
+                                {
+                                    break;
+                                }
+                                target_layer = next_layer;
+                                let gates: BTreeSet<_> = worst.gates.iter().collect();
+                                island = gate_names
+                                    .iter()
+                                    .filter(|(name, _)| gates.contains(name))
+                                    .map(|(_, pin)| *pin)
+                                    .collect();
+                                if island.is_empty() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     let Some((_, _, trial, chosen, after)) = best else {
                         unrepaired.push(stop(if evaluated == tried {
                             "no legal jumper position on the gates' partial net"
@@ -3479,8 +3676,15 @@ fn repair_prepared<'a>(
                         break;
                     };
                     let e1 = excess_by_layer(&after.data);
-                    let (_, r0, lim) = excess0[&row.layer];
                     for c in &chosen {
+                        let cut_layer = name_of(c.layer);
+                        let (_, r0, lim) = excess0.get(&cut_layer).copied().unwrap_or_else(|| {
+                            (
+                                0.0,
+                                0.0,
+                                e1.get(&cut_layer).map_or(row.effective_limit, |e| e.2),
+                            )
+                        });
                         planner.commit(c)?;
                         if let Some(hold) = &mut output_hold {
                             hold.grow(
@@ -3502,7 +3706,7 @@ fn repair_prepared<'a>(
                             gate_distance_um: c.gate_distance as f64 / f64::from(prep.dbu),
                             run_length_um: c.run_length as f64 / f64::from(prep.dbu),
                             ratio_before: r0,
-                            ratio_after: e1.get(&row.layer).map_or(0.0, |e| e.1),
+                            ratio_after: e1.get(&cut_layer).map_or(0.0, |e| e.1),
                             effective_limit: lim,
                         });
                     }
