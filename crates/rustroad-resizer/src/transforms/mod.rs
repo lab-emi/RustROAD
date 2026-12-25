@@ -29,6 +29,7 @@ mod setup;
 mod steiner;
 
 const EPSILON: f64 = 1e-9;
+const CRITICAL_WINDOW_NS: f64 = 0.3;
 
 pub(crate) struct Problem<'a> {
     pub model: Model<'a>,
@@ -177,6 +178,14 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
     // and derated transition demand to a fixed point before setup. Neither
     // setup nor hold can re-enter the preventive wire pass.
     let mut setup_pending = operations.repair_setup;
+    // A dense row may have no legal site within one local wire length.
+    // Allow a second one for preventive edits while keeping the configured
+    // displacement, pin-access and electrical checks in force.
+    let preventive_detour = if drv::packed_tree(&model, default_max_fanout) {
+        long_wire_dbu.saturating_mul(2)
+    } else {
+        long_wire_dbu
+    };
     let mut cleanup = true;
     for (pass, enabled) in repair_passes(operations) {
         if !enabled || (pass == Pass::Drv && !cleanup) {
@@ -223,7 +232,9 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
         }
         for _ in 0..if once { 1 } else { limits.max_iterations } {
             let mut accepted = false;
-            if !has_work(pass, &checks, limits.hold_margin_ns) {
+            // Input drivers and block boundary loads can have no explicit
+            // STA limit row. Give them one electrical planning pass as well.
+            if !(pass == Pass::Drv && once) && !has_work(pass, &checks, limits.hold_margin_ns) {
                 break;
             }
             // Stage independent repairs in one legalizer and timing transaction.
@@ -290,7 +301,7 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                         &mut legalization,
                         access,
                         &families,
-                        (pass == Pass::Drv && checks.drvs.is_empty()).then_some(long_wire_dbu),
+                        (pass == Pass::Drv && checks.drvs.is_empty()).then_some(preventive_detour),
                     )?;
                     if kept.is_empty() {
                         continue;
@@ -705,7 +716,8 @@ fn legalize_batch(
                 continue;
             };
             // Avoid adding a long detour for a purely preventive wire edit.
-            let expand = max_detour.is_none() && matches!(proposal.target, Target::Drv(_));
+            let expand =
+                max_detour.is_none() && matches!(proposal.target, Target::Drv(_) | Target::Hold(_));
             let mut selected = legal.plan_with_retry(
                 &at.instance,
                 &masters[&at.master],
@@ -717,17 +729,25 @@ fn legalize_batch(
                 expand,
             )?;
             // A legal row need not provide an escape for every master.
-            // Try stronger pin-compatible options, then reject this entire
-            // tree. The subsequent STA transaction sees the actual masters.
+            // Prefer a stronger pin-compatible option. If a necessary
+            // electrical repair has no room, also try a smaller characterized
+            // drive. Only the subsequent STA transaction can accept it.
             if selected.is_none()
                 && let Edit::InsertBuffer { cell, sinks, .. } = &mut proposal.edit
                 && let Some((family, rank)) = families.family(cell)
             {
                 let initial = &family.variants[rank];
                 let mid = [0, 1].map(|i| at.anchor[i].saturating_add(masters[cell].size[i] / 2));
-                for alt in &family.variants[rank + 1..] {
+                for alt in family.variants[rank + 1..]
+                    .iter()
+                    .chain(family.variants[..rank].iter().rev())
+                {
+                    let compact = expand
+                        && matches!(proposal.target, Target::Drv(_))
+                        && alt.area < initial.area
+                        && families.capacity(alt) > 0.;
                     if !allowed_cell(&alt.name, family.kind, proposal.target)
-                        || families.capacity(alt) < families.capacity(initial)
+                        || !compact && families.capacity(alt) < families.capacity(initial)
                         || alt.max_fanout.is_some_and(|f| f < sinks.len() as f64)
                     {
                         continue;
@@ -860,9 +880,10 @@ fn accept_candidate(
 ) -> bool {
     if matches!(target, Target::Drv(_) | Target::LongWire) {
         // Electrical repair precedes timing optimization. Preserve coverage,
-        // guarding setup at every propagated corner. The later hold pass
-        // handles removal and hold. Preserve the hold floor when that pass
-        // is disabled, including in stand-alone electrical repairs.
+        // guarding setup at every propagated corner. Transition repair
+        // is independent of TNS and hold. Other electrical work retains
+        // the hold floor when there is no subsequent hold pass.
+        let transition = target.is_slew() || batch.iter().any(|p| p.target.is_slew());
         let (sum0, worst0) = drv_severity(&before.drvs);
         let (sum1, worst1) = drv_severity(&after.drvs);
         // A pre-setup batch may need a slower, electrically safe path.
@@ -886,7 +907,9 @@ fn accept_candidate(
                 a.corner == b.corner
                     && (safe(a.worst_setup_slack_ns, b.worst_setup_slack_ns)
                         || (staged && b.worst_setup_slack_ns.is_some()))
-                    && (repair_hold || safe(a.worst_hold_slack_ns, b.worst_hold_slack_ns))
+                    && (transition
+                        || repair_hold
+                        || safe(a.worst_hold_slack_ns, b.worst_hold_slack_ns))
             })
             && sum1 <= sum0 + EPSILON
             && worst1 <= worst0 + EPSILON;
@@ -1242,9 +1265,6 @@ impl<'a> Planner<'a> {
                 .then(a.area.total_cmp(&b.area))
                 .then(a.name.cmp(&b.name))
         });
-        if matches!(target, Target::Hold(_)) {
-            variants.truncate(8);
-        }
         variants
     }
 
@@ -1400,11 +1420,19 @@ impl<'a> Planner<'a> {
             .filter(|(_, s)| **s < target)
             .map(|(&(c, key), &slack)| (c, key, slack))
             .collect();
-        list.sort_by(|a, b| {
+        let compare = |a: &(usize, SessionNodeKey, f64), b: &(usize, SessionNodeKey, f64)| {
             a.2.total_cmp(&b.2)
                 .then_with(|| self.node_name(a.1).cmp(&self.node_name(b.1)))
                 .then(a.0.cmp(&b.0))
-        });
+        };
+        // A setup check is unique by endpoint and corner. Select the
+        // bounded frontier before sorting it. Hold also needs deduplication
+        // across corners, so retain its complete order until that step.
+        if !hold && list.len() > self.limits.max_critical_paths {
+            list.select_nth_unstable_by(self.limits.max_critical_paths, compare);
+            list.truncate(self.limits.max_critical_paths);
+        }
+        list.sort_by(compare);
         // One repair covers the pin at every corner. Keep its worst
         // hold/removal check before applying the endpoint budget.
         if hold {
@@ -1722,6 +1750,14 @@ mod tests {
             ..Default::default()
         };
         let before = checks(-0.2, 0.2, -0.5);
+        let slew = Target::Drv((0, SessionNodeKey::PortBit(0), LimitKind::MaxTransition));
+        assert!(accept(
+            &before,
+            &checks(-0.2, -0.1, -1.0),
+            slew,
+            &ResizerLimits::default(),
+            false
+        ));
         let ok = |s, h| {
             accept(
                 &before,

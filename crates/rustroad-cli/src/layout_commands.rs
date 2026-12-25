@@ -139,6 +139,7 @@ impl LayoutCommand {
         self,
         workspace: Option<&Path>,
         ws_limits: &Limits,
+        max_input_mib: Option<u64>,
         ctx: RunContext,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let limits = ResourceLimits::default();
@@ -211,6 +212,21 @@ impl LayoutCommand {
             }
             Self::MetalFill(args) => {
                 let json = args.json || force_json;
+                let mut limits = limits;
+                if let Some(mib) = max_input_mib {
+                    // A routed DEF can be much larger than its mapped Verilog.
+                    // Bound flattened geometry independently of the text cap.
+                    limits.max_text_bytes = mib << 20;
+                    let factor = mib.div_ceil(64).clamp(1, 8) as usize;
+                    limits.max_shapes *= factor;
+                    limits.max_vertices *= factor;
+                    limits.max_region_items *= factor;
+                    limits.max_work *= factor;
+                    limits.max_tiles_per_phase *= factor;
+                    limits.max_output_tiles *= factor.min(4);
+                    limits.max_output_bytes *= factor.min(4) as u64;
+                    limits.max_output_records *= factor.min(4) as u64;
+                }
                 let report = metal_fill(
                     &FillRequest {
                         input_gds: args.input_gds,
@@ -283,7 +299,14 @@ impl LayoutCommand {
                     "LATCHUP_UNVERIFIED: contacted-tie coverage could not be certified",
                 )
             }
-            Self::CheckDensity(args) => args.run(&limits, force_json),
+            Self::CheckDensity(args) => {
+                let mut limits = limits;
+                if let Some(mib) = max_input_mib {
+                    limits.max_text_bytes = mib << 20;
+                }
+                limits.max_instances = ws_limits.max_cells;
+                args.run(&limits, force_json)
+            }
         }
     }
 }

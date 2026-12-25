@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Bounded level-balanced clock-buffer topology. No routed/skew claim.
 //! State and work estimates were recorded in docs/tap-budget.md before this pass.
+mod gate;
 mod liberty;
 
 use crate::pdk::PhysicalBundle;
@@ -16,6 +17,19 @@ use std::path::Path;
 #[serde(deny_unknown_fields)]
 pub struct ClockConfig {
     pub port: String,
+    /// Independent scalar sources, in deterministic tree construction order.
+    /// The optional gated root below applies only to the primary port.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_ports: Vec<String>,
+    /// Optional post-CTS ceiling on padded row occupancy, in thousandths.
+    /// The placement gap is retained wherever it leaves this much room
+    /// for the propagated-timing repair passes. Hard block halos never change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_padded_utilization_milli: Option<u16>,
+    /// For an existing legal placement, legalize the new clock cells and
+    /// defer optional detailed moves until after sizing and hold repair.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub defer_seeded_detail: bool,
     /// Optional already-gated internal clock net. `port` still identifies the
     /// source clock in SDC; buffering this net preserves the gating logic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -373,6 +387,9 @@ fn regroup_trees(
 }
 
 impl ClockConfig {
+    pub(crate) fn ports(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.port.as_str()).chain(self.extra_ports.iter().map(String::as_str))
+    }
     /// True when `pin` matches the primary `sink_pin` or any configured `extra_sink_pins`.
     pub fn is_sink_pin(&self, pin: &str) -> bool {
         pin == self.sink_pin || self.extra_sink_pins.iter().any(|extra| extra == pin)
@@ -403,11 +420,25 @@ impl ClockConfig {
     }
     pub fn validate(&self) -> Result<()> {
         if self
+            .max_padded_utilization_milli
+            .is_some_and(|p| !(1..=1000).contains(&p))
+        {
+            return Err(fail("invalid padded clock placement utilization"));
+        }
+        if self
             .root_net
             .as_ref()
             .is_some_and(|n| !rustroad_core::valid_object_name(n))
         {
             return Err(Error::Invalid("invalid internal clock root name".into()));
+        }
+        let mut ports = HashSet::new();
+        if self.extra_ports.len() >= 64
+            || self
+                .ports()
+                .any(|name| !rustroad_core::valid_object_name(name) || !ports.insert(name))
+        {
+            return Err(fail("invalid or duplicate clock port"));
         }
         if self.extra_sink_pins.len() > 16
             || self
@@ -443,7 +474,7 @@ impl ClockConfig {
         if self.max_fanout < 2
             || self.max_fanout > 1024
             || self.max_buffers > 250_000
-            || self.max_work > 10_000_000
+            || self.max_work > 16_000_000
             || self.max_work == 0
         {
             return Err(Error::Budget("clock configuration limit".into()));
@@ -473,6 +504,10 @@ pub struct ClockSink {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClockReport {
+    /// Counts partition the flat, storage-backed endpoint arrays by source.
+    /// Omitted for the original single-root workspace format.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<ClockDomain>,
     pub sinks: Vec<ClockSink>,
     pub buffers: Vec<String>,
     pub levels: usize,
@@ -508,6 +543,19 @@ pub struct ClockReport {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ClockDomain {
+    pub port: String,
+    pub sinks: usize,
+    pub buffers: usize,
+    pub levels: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_net: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_function: Option<RootFunction>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RootFunction {
     pub cell: String,
     pub inverted: bool,
@@ -520,6 +568,7 @@ struct RootCandidate<'a> {
     cell: &'a str,
     input: &'a str,
     output: &'a str,
+    enable: Option<gate::Enable<'a>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -527,6 +576,46 @@ struct RootCandidate<'a> {
 pub struct ClockConstraintBinding {
     pub source: crate::pdk::SourcePin,
     pub clock: rustroad_formats::sdc::ClockConstraints,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_clocks: Vec<rustroad_formats::sdc::ClockConstraints>,
+}
+
+fn read_constraints(path: &Path, cfg: &ClockConfig) -> Result<ClockConstraintBinding> {
+    let (text, source) = crate::pdk::read_input(path, 1024 * 1024, "cts_sdc")?;
+    let parse = |s: &str| rustroad_formats::sdc::parse(s).map_err(Error::Invalid);
+    let mut by_port = BTreeMap::new();
+    if cfg.extra_ports.is_empty() {
+        let clock = parse(&text)?;
+        by_port.insert(clock.port.clone(), clock);
+    } else {
+        // A multi-domain CTS projection contains one primary declaration per
+        // line. Do not silently drop unsupported timing commands.
+        for line in text
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        {
+            let clock = parse(line)?;
+            if by_port.len() >= 64 || by_port.insert(clock.port.clone(), clock).is_some() {
+                return Err(fail("duplicate or excessive SDC clock roots"));
+            }
+        }
+    }
+    let mut clocks = cfg.ports().map(|port| {
+        by_port
+            .remove(port)
+            .ok_or_else(|| fail("SDC clock port differs from physical clock configuration"))
+    });
+    let clock = clocks.next().unwrap()?;
+    let extra_clocks = clocks.collect::<Result<_>>()?;
+    if !by_port.is_empty() {
+        return Err(fail("SDC has unconfigured clock roots"));
+    }
+    Ok(ClockConstraintBinding {
+        source,
+        clock,
+        extra_clocks,
+    })
 }
 fn is_zero(n: &usize) -> bool {
     *n == 0
@@ -538,20 +627,34 @@ fn budget(s: &str) -> Error {
     Error::Budget(s.into())
 }
 pub(crate) fn root_net(bundle: &PhysicalBundle, cfg: &ClockConfig) -> Result<u32> {
+    let internal = cfg.root_net.as_deref().or_else(|| {
+        bundle
+            .clock_tree
+            .as_ref()
+            .and_then(|t| t.root_net.as_deref())
+    });
+    source_net(bundle, &cfg.port, internal)
+}
+
+pub(crate) fn source_net(
+    bundle: &PhysicalBundle,
+    port_name: &str,
+    internal_name: Option<&str>,
+) -> Result<u32> {
     let p = bundle
         .connectivity
         .ports
         .iter()
-        .find(|p| p.name == cfg.port)
+        .find(|p| p.name == port_name)
         .ok_or_else(|| fail("clock port absent"))?;
-    if p.direction != Direction::Input || p.bits != [cfg.port.clone()] {
+    if p.direction != Direction::Input || p.bits.len() != 1 || p.bits[0] != port_name {
         return Err(fail("clock must be one scalar input port"));
     }
     let root = bundle
         .connectivity
         .nets
         .iter()
-        .position(|n| n.aliases.contains(&cfg.port))
+        .position(|n| n.aliases.iter().any(|name| name == port_name))
         .map(|n| n as u32)
         .ok_or_else(|| fail("clock source net absent"))?;
     let classes = bundle.connectivity.net_classes();
@@ -561,17 +664,11 @@ pub(crate) fn root_net(bundle: &PhysicalBundle, cfg: &ClockConfig) -> Result<u32
     for pin in &bundle.connectivity.pins {
         if pin.net == Some(root)
             && let PinOwner::Port { port, .. } = pin.owner
-            && bundle.connectivity.ports[port as usize].name != cfg.port
+            && bundle.connectivity.ports[port as usize].name != port_name
         {
             return Err(fail("clock source aliases another top-level port"));
         }
     }
-    let internal_name = cfg.root_net.as_deref().or_else(|| {
-        bundle
-            .clock_tree
-            .as_ref()
-            .and_then(|t| t.root_net.as_deref())
-    });
     let Some(name) = internal_name else {
         return Ok(root);
     };
@@ -607,124 +704,6 @@ pub(crate) fn root_net(bundle: &PhysicalBundle, cfg: &ClockConfig) -> Result<u32
         return Err(fail("internal clock root must have exactly one driver"));
     }
     Ok(internal)
-}
-/// If `port_root` drives exclusively one single-input/single-output non-sink
-/// cell (for example, an inverter synthesized for `negedge clk`) whose output
-/// net is a single-driver internal scalar wire feeding clock sinks, return that
-/// internal net and its wire name.
-fn single_driver_clock_gate_root<'a>(
-    bundle: &'a PhysicalBundle,
-    cfg: &ClockConfig,
-    port_root: u32,
-) -> Option<RootCandidate<'a>> {
-    let mut only_receiver: Option<(usize, usize)> = None;
-    for pin in &bundle.connectivity.pins {
-        if pin.net != Some(port_root) {
-            continue;
-        }
-        let PinOwner::Instance { instance, terminal } = pin.owner else {
-            continue;
-        };
-        let m = &bundle.connectivity.masters
-            [bundle.connectivity.instance_masters[instance as usize] as usize];
-        if is_passive_antenna(m) {
-            continue;
-        }
-        let p = &m.pins[terminal as usize];
-        if p.use_.is_supply() || p.direction == Some(Direction::Output) {
-            continue;
-        }
-        if cfg.is_sink_pin(&p.name) || p.direction != Some(Direction::Input) {
-            return None;
-        }
-        if only_receiver
-            .replace((instance as usize, terminal as usize))
-            .is_some()
-        {
-            return None;
-        }
-    }
-    let (gate_inst, in_term) = only_receiver?;
-    let gate_master =
-        &bundle.connectivity.masters[bundle.connectivity.instance_masters[gate_inst] as usize];
-    let mut input_count = 0usize;
-    let mut output_term: Option<usize> = None;
-    for (idx, p) in gate_master.pins.iter().enumerate() {
-        if p.use_.is_supply() {
-            continue;
-        }
-        match p.direction {
-            Some(Direction::Input) => input_count += 1,
-            Some(Direction::Output) => {
-                if output_term.replace(idx).is_some() {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-    }
-    if input_count != 1 {
-        return None;
-    }
-    let out_term = output_term?;
-    let out_net = bundle.connectivity.pins.iter().find_map(|pin| {
-        matches!(
-            pin.owner,
-            PinOwner::Instance { instance, terminal }
-                if instance as usize == gate_inst && terminal as usize == out_term
-        )
-        .then_some(pin.net)
-        .flatten()
-    })?;
-    if out_net == port_root {
-        return None;
-    }
-    let mut drivers = 0usize;
-    let mut sink_count = 0usize;
-    for pin in &bundle.connectivity.pins {
-        if pin.net != Some(out_net) {
-            continue;
-        }
-        let PinOwner::Instance { instance, terminal } = pin.owner else {
-            return None;
-        };
-        let m = &bundle.connectivity.masters
-            [bundle.connectivity.instance_masters[instance as usize] as usize];
-        if is_passive_antenna(m) {
-            continue;
-        }
-        let p = &m.pins[terminal as usize];
-        if p.use_.is_supply() {
-            continue;
-        }
-        if p.direction == Some(Direction::Output) {
-            drivers += 1;
-        } else if p.direction == Some(Direction::Input) && cfg.is_sink_pin(&p.name) {
-            sink_count += 1;
-        }
-    }
-    if drivers != 1 || sink_count == 0 {
-        return None;
-    }
-    let wire_names: HashSet<&str> = bundle
-        .netlist
-        .wires
-        .iter()
-        .filter(|w| w.range.is_none())
-        .map(|w| w.name.as_str())
-        .collect();
-    let net_name = bundle.connectivity.nets[out_net as usize]
-        .aliases
-        .iter()
-        .find(|a| wire_names.contains(a.as_str()) && rustroad_core::valid_object_name(a))?
-        .clone();
-    Some(RootCandidate {
-        net: out_net,
-        name: net_name,
-        cell: &gate_master.name,
-        input: &gate_master.pins[in_term].name,
-        output: &gate_master.pins[out_term].name,
-    })
 }
 fn master<'a>(
     bundle: &'a PhysicalBundle,
@@ -786,7 +765,11 @@ pub(crate) fn validate_tree(bundle: &PhysicalBundle) -> Result<()> {
     }
     let fanout = if let Some(c) = &report.constraints {
         c.clock.validate().map_err(Error::Invalid)?;
-        if c.clock.port != cfg.port
+        for clock in &c.extra_clocks {
+            clock.validate().map_err(Error::Invalid)?;
+        }
+        if c.extra_clocks.iter().map(|c| &c.port).ne(&cfg.extra_ports)
+            || c.clock.port != cfg.port
             || c.source.bytes > 1024 * 1024
             || c.source.sha256.len() != 64
             || !c.source.sha256.bytes().all(|b| b.is_ascii_hexdigit())
@@ -858,11 +841,60 @@ pub(crate) fn validate_tree(bundle: &PhysicalBundle) -> Result<()> {
         return Err(fail("invalid clock report root_net"));
     }
     let model = &bundle.connectivity;
-    let root = root_net(bundle, cfg)?;
+    let mut queue = VecDeque::new();
+    let mut domains = HashMap::new();
+    if report.domains.is_empty() && cfg.extra_ports.is_empty() {
+        queue.push_back((root_net(bundle, cfg)?, 0usize, report.levels, 0usize));
+    } else {
+        if report.domains.len() != cfg.ports().count()
+            || report.domains.iter().map(|d| d.levels).max() != Some(report.levels)
+        {
+            return Err(fail("clock domain count or depth mismatch"));
+        }
+        let (mut nb, mut ns) = (0usize, 0usize);
+        for (domain, (port, d)) in cfg.ports().zip(&report.domains).enumerate() {
+            if port != d.port
+                || d.levels == 0
+                || d.buffers == 0
+                || d.sinks == 0
+                || d.buffers > buffers.len() - nb
+                || d.sinks > leaves.len() - ns
+                || d.root_net
+                    .as_deref()
+                    .is_some_and(|n| !rustroad_core::valid_object_name(n))
+            {
+                return Err(fail("invalid clock domain"));
+            }
+            let root = if domain == 0 {
+                if d.root_net != report.root_net {
+                    return Err(fail("primary clock root mismatch"));
+                }
+                root_net(bundle, cfg)?
+            } else {
+                source_net(bundle, port, d.root_net.as_deref())?
+            };
+            for b in &report.buffers[nb..nb + d.buffers] {
+                domains.insert((by_name[b.as_str()], cfg.input_pin.as_str()), domain);
+            }
+            for s in &report.sinks[ns..ns + d.sinks] {
+                domains.insert((by_name[s.instance.as_str()], s.pin.as_str()), domain);
+            }
+            nb += d.buffers;
+            ns += d.sinks;
+            queue.push_back((root, 0, d.levels, domain));
+        }
+        if nb != buffers.len() || ns != leaves.len() {
+            return Err(fail("clock domain coverage mismatch"));
+        }
+    }
     // Only clock-tree nets need receiver lists. Collecting every data-net
     // receiver duplicated the complete design graph during clock validation.
     let mut receivers = HashMap::with_capacity(buffers.len() + 1);
-    receivers.insert(root, Vec::new());
+    for &(root, ..) in &queue {
+        if receivers.insert(root, Vec::new()).is_some() {
+            return Err(fail("merged clock roots"));
+        }
+    }
     let mut outputs = HashMap::new();
     for pin in &model.pins {
         if let (PinOwner::Instance { instance, terminal }, Some(net)) = (pin.owner, pin.net) {
@@ -901,12 +933,11 @@ pub(crate) fn validate_tree(bundle: &PhysicalBundle) -> Result<()> {
             }
         }
     }
-    let mut queue = VecDeque::from([(root, 0usize)]);
     let mut visited = HashSet::new();
     let mut seen_buffers = HashSet::new();
     let mut seen_leaves = HashSet::new();
     let mut work = 0usize;
-    while let Some((net, depth)) = queue.pop_front() {
+    while let Some((net, depth, levels, domain)) = queue.pop_front() {
         if depth > 32 || !visited.insert(net) {
             return Err(fail("clock cycle or merged tree branch"));
         }
@@ -923,17 +954,16 @@ pub(crate) fn validate_tree(bundle: &PhysicalBundle) -> Result<()> {
             }
             let master = &model.masters[model.instance_masters[instance] as usize];
             let pin = &master.pins[terminal];
-            if depth == 0 && !buffers.contains(&instance) && is_passive_antenna(master) {
-                continue;
+            if !domains.is_empty() && domains.get(&(instance, pin.name.as_str())) != Some(&domain) {
+                return Err(fail("clock branch belongs to another domain"));
             }
             if buffers.contains(&instance) {
                 if pin.name != cfg.input_pin || !seen_buffers.insert(instance) {
                     return Err(fail("clock buffer wiring error"));
                 }
-                // A buffer driven from BFS depth d sits report.levels - d
+                // A buffer driven from BFS depth d sits levels - d
                 // levels above the sinks (1-based), i.e. index levels-d-1.
-                let level = report
-                    .levels
+                let level = levels
                     .checked_sub(depth + 1)
                     .ok_or_else(|| fail("clock buffer deeper than the reported levels"))?;
                 let inst = &bundle.netlist.instances[instance];
@@ -950,11 +980,13 @@ pub(crate) fn validate_tree(bundle: &PhysicalBundle) -> Result<()> {
                         .get(&instance)
                         .ok_or_else(|| fail("clock buffer output missing"))?,
                     depth + 1,
+                    levels,
+                    domain,
                 ));
             } else {
                 if !cfg.is_sink_pin(&pin.name)
                     || !leaves.contains(&(instance, pin.name.as_str()))
-                    || depth != report.levels
+                    || depth != levels
                 {
                     return Err(fail("clock sink/depth mismatch"));
                 }
@@ -1004,6 +1036,180 @@ fn check_masters(cfg: &ClockConfig, patterns: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Cap the soft placement gap by the whitespace actually available after
+/// adding clock cells. Work in row widths so even very large DBU coordinates
+/// need no floating-point density or die-area products.
+fn spacing_budget(total: i128, used: i128, site: i64, count: usize, limit: u16) -> u32 {
+    let per_site = i128::from(site) * count as i128;
+    let free = (total * i128::from(limit) / 1000 - used).max(0);
+    free.checked_div(per_site)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(u32::MAX)
+}
+
+struct DomainPlan {
+    current: Vec<(usize, String)>,
+    leaves: Vec<ClockSink>,
+    root_signal: String,
+    discovered_root_net: Option<String>,
+    root_function: Option<RootFunction>,
+    root_driver: Option<String>,
+    seed_order: bool,
+}
+
+fn plan_domain(
+    bundle: &PhysicalBundle,
+    positions: &[Placed],
+    cfg: &ClockConfig,
+    liberty: Option<&Path>,
+    fanout: usize,
+) -> Result<DomainPlan> {
+    let port_root = source_net(bundle, &cfg.port, cfg.root_net.as_deref())?;
+    // When no explicit internal `root_net` is configured and the top clock port
+    // drives a proven clock inverter, buffer or latch-controlled AND,
+    // balance the output net without modifying the gating circuit.
+    let mut root_function = None;
+    let (root, root_signal, discovered_root_net) = if cfg.root_net.is_none() {
+        if let Some(candidate) = gate::discover(bundle, cfg, port_root) {
+            let path = liberty.ok_or_else(|| {
+                fail(
+                    "automatic clock root requires --liberty to verify buffer or inverter function or latch-controlled gate",
+                )
+            })?;
+            let (text, source) = crate::pdk::read_input(path, 128 << 20, "cts_liberty")?;
+            let inverted = liberty::root_inverted(
+                &text,
+                candidate.cell,
+                candidate.input,
+                candidate.output,
+                candidate.enable.as_ref(),
+            )?;
+            root_function = Some(RootFunction {
+                cell: candidate.cell.into(),
+                inverted,
+                liberty_sha256: source.sha256,
+            });
+            (candidate.net, candidate.name.clone(), Some(candidate.name))
+        } else {
+            (port_root, cfg.port.clone(), None)
+        }
+    } else {
+        (
+            port_root,
+            cfg.root_net.as_ref().unwrap_or(&cfg.port).clone(),
+            None,
+        )
+    };
+    if !bundle.connectivity.net_classes()[root as usize].is_digital() {
+        return Err(fail("CTS cannot buffer a protected net"));
+    }
+    // The instance driving an internal root net, where `root_at_driver`
+    // seeds a rebuilt root buffer (root_net admits exactly one driver).
+    let root_driver = if cfg.root_at_driver {
+        bundle.connectivity.pins.iter().find_map(|pin| {
+            let PinOwner::Instance { instance, terminal } = pin.owner else {
+                return None;
+            };
+            let spec = &bundle.connectivity.masters
+                [bundle.connectivity.instance_masters[instance as usize] as usize]
+                .pins[terminal as usize];
+            (pin.net == Some(root)
+                && spec.direction == Some(Direction::Output)
+                && !spec.use_.is_supply())
+            .then(|| bundle.netlist.instances[instance as usize].name.clone())
+        })
+    } else {
+        None
+    };
+    let mut sinks = Vec::new();
+    for pin in &bundle.connectivity.pins {
+        if pin.net == Some(root)
+            && let PinOwner::Instance { instance, terminal } = pin.owner
+        {
+            let m = &bundle.connectivity.masters
+                [bundle.connectivity.instance_masters[instance as usize] as usize];
+            if is_passive_antenna(m) {
+                continue;
+            }
+            let p = &m.pins[terminal as usize];
+            if p.direction == Some(Direction::Output) {
+                continue;
+            }
+            if !cfg.is_sink_pin(&p.name) || p.direction != Some(Direction::Input) {
+                return Err(fail("clock root drives an unsupported non-clock pin"));
+            }
+            sinks.push((
+                positions[instance as usize].y,
+                positions[instance as usize].x,
+                instance as usize,
+                p.name.clone(),
+            ));
+            if sinks.len() > cfg.max_work || sinks.len() > cfg.max_buffers.saturating_mul(fanout) {
+                return Err(budget("clock sink count"));
+            }
+        }
+    }
+    if sinks.is_empty() {
+        return Err(fail("clock has no selected sinks"));
+    }
+    // Chunking follows the sink order, so the leaf order of an earlier tree
+    // over the same sinks (placement seed) reproduces its whole topology.
+    let seeded: Option<Vec<u64>> = bundle.placement_seed.as_ref().and_then(|seed| {
+        if seed.clock_sinks.len() < sinks.len() {
+            return None;
+        }
+        let order: HashMap<&str, u64> = seed
+            .clock_sinks
+            .iter()
+            .zip(0u64..)
+            .map(|(name, k)| (name.as_str(), k))
+            .collect();
+        sinks
+            .iter()
+            .map(|s| {
+                order
+                    .get(bundle.netlist.instances[s.2].name.as_str())
+                    .copied()
+            })
+            .collect()
+    });
+    let seed_order = seeded.is_some();
+    let keys = match (seeded, cfg.clustering) {
+        (Some(keys), _) => keys,
+        (None, ClockClustering::Raster) => vec![0; sinks.len()],
+        (None, ClockClustering::Hilbert) => {
+            hilbert_keys(&sinks.iter().map(|s| [s.1, s.0]).collect::<Vec<_>>())
+        }
+    };
+    let mut sinks: Vec<_> = keys.into_iter().zip(sinks).collect();
+    sinks.sort_unstable_by(|(ka, a), (kb, b)| {
+        (ka, a.0, a.1).cmp(&(kb, b.0, b.1)).then_with(|| {
+            bundle.netlist.instances[a.2]
+                .name
+                .cmp(&bundle.netlist.instances[b.2].name)
+                .then_with(|| a.3.cmp(&b.3))
+        })
+    });
+    let sinks: Vec<_> = sinks.into_iter().map(|(_, s)| s).collect();
+    let leaves: Vec<_> = sinks
+        .iter()
+        .map(|s| ClockSink {
+            instance: bundle.netlist.instances[s.2].name.clone(),
+            pin: s.3.clone(),
+        })
+        .collect();
+    let current: Vec<(usize, String)> = sinks.into_iter().map(|s| (s.2, s.3)).collect();
+    Ok(DomainPlan {
+        current,
+        leaves,
+        root_signal,
+        discovered_root_net,
+        root_function,
+        root_driver,
+        seed_order,
+    })
 }
 
 /// Reject forbidden explicitly configured masters before constructing a
@@ -1057,18 +1263,7 @@ pub fn synthesize_with_dont_use(
         .ok_or_else(|| fail("clock configuration required"))?;
     cfg.validate()?;
     check_masters(&cfg, dont_use)?;
-    let constraints = sdc
-        .map(|p| {
-            let (text, source) = crate::pdk::read_input(p, 1024 * 1024, "cts_sdc")?;
-            let clock = rustroad_formats::sdc::parse(&text).map_err(Error::Invalid)?;
-            if clock.port != cfg.port {
-                return Err(fail(
-                    "SDC clock port differs from physical clock configuration",
-                ));
-            }
-            Ok(ClockConstraintBinding { source, clock })
-        })
-        .transpose()?;
+    let constraints = sdc.map(|p| read_constraints(p, &cfg)).transpose()?;
     let fanout = cfg.max_fanout.min(
         constraints
             .as_ref()
@@ -1079,60 +1274,6 @@ pub fn synthesize_with_dont_use(
     for name in cfg.masters() {
         sizes.insert(name.clone(), master(bundle, &cfg, &name)?.size);
     }
-    let port_root = root_net(bundle, &cfg)?;
-    // When no explicit internal `root_net` is configured and the top clock port
-    // drives solely one single-input/single-output cell (for example, a clock
-    // inverter synthesized for `negedge clk` on a posedge-only library), step
-    // behind that cell so the clock tree balances its output net while
-    // preserving the clock inversion.
-    let mut root_function = None;
-    let (root, root_signal, discovered_root_net) = if cfg.root_net.is_none() {
-        if let Some(candidate) = single_driver_clock_gate_root(bundle, &cfg, port_root) {
-            let path = liberty.ok_or_else(|| {
-                fail(
-                    "automatic clock root requires --liberty to verify buffer or inverter function",
-                )
-            })?;
-            let (text, source) = crate::pdk::read_input(path, 128 << 20, "cts_liberty")?;
-            let inverted =
-                liberty::root_inverted(&text, candidate.cell, candidate.input, candidate.output)?;
-            root_function = Some(RootFunction {
-                cell: candidate.cell.into(),
-                inverted,
-                liberty_sha256: source.sha256,
-            });
-            (candidate.net, candidate.name.clone(), Some(candidate.name))
-        } else {
-            (port_root, cfg.port.clone(), None)
-        }
-    } else {
-        (
-            port_root,
-            cfg.root_net.as_ref().unwrap_or(&cfg.port).clone(),
-            None,
-        )
-    };
-    if !bundle.connectivity.net_classes()[root as usize].is_digital() {
-        return Err(fail("CTS cannot buffer a protected net"));
-    }
-    // The instance driving an internal root net, where `root_at_driver`
-    // seeds a rebuilt root buffer (root_net admits exactly one driver).
-    let root_driver = if cfg.root_at_driver {
-        bundle.connectivity.pins.iter().find_map(|pin| {
-            let PinOwner::Instance { instance, terminal } = pin.owner else {
-                return None;
-            };
-            let spec = &bundle.connectivity.masters
-                [bundle.connectivity.instance_masters[instance as usize] as usize]
-                .pins[terminal as usize];
-            (pin.net == Some(root)
-                && spec.direction == Some(Direction::Output)
-                && !spec.use_.is_supply())
-            .then(|| bundle.netlist.instances[instance as usize].name.clone())
-        })
-    } else {
-        None
-    };
     let regroup_seed = bundle
         .placement_seed
         .as_ref()
@@ -1141,83 +1282,21 @@ pub fn synthesize_with_dont_use(
     let (regrouped, kept) =
         regroup_trees(bundle, &positions, &cfg.regroup_prefixes, &regroup_seed)?;
     drop(regroup_seed);
-    let mut sinks = Vec::new();
-    for pin in &bundle.connectivity.pins {
-        if pin.net == Some(root)
-            && let PinOwner::Instance { instance, terminal } = pin.owner
-        {
-            let m = &bundle.connectivity.masters
-                [bundle.connectivity.instance_masters[instance as usize] as usize];
-            if is_passive_antenna(m) {
-                continue;
-            }
-            let p = &m.pins[terminal as usize];
-            if p.direction == Some(Direction::Output) {
-                continue;
-            }
-            if !cfg.is_sink_pin(&p.name) || p.direction != Some(Direction::Input) {
-                return Err(fail("clock root drives an unsupported non-clock pin"));
-            }
-            sinks.push((
-                positions[instance as usize].y,
-                positions[instance as usize].x,
-                instance as usize,
-                p.name.clone(),
-            ));
-            if sinks.len() > cfg.max_work || sinks.len() > cfg.max_buffers.saturating_mul(fanout) {
-                return Err(budget("clock sink count"));
-            }
+    let mut plans = Vec::new();
+    let mut total = 0usize;
+    for (index, port) in cfg.ports().enumerate() {
+        let mut domain = cfg.clone();
+        domain.port = port.to_string();
+        if index != 0 {
+            domain.root_net = None;
         }
+        let plan = plan_domain(bundle, &positions, &domain, liberty, fanout)?;
+        total += plan.leaves.len();
+        if total > cfg.max_work || total > cfg.max_buffers.saturating_mul(fanout) {
+            return Err(budget("aggregate clock sink count"));
+        }
+        plans.push(plan);
     }
-    if sinks.is_empty() {
-        return Err(fail("clock has no selected sinks"));
-    }
-    // Chunking follows the sink order, so the leaf order of an earlier tree
-    // over the same sinks (placement seed) reproduces its whole topology.
-    let seeded: Option<Vec<u64>> = bundle.placement_seed.as_ref().and_then(|seed| {
-        if seed.clock_sinks.len() != sinks.len() {
-            return None;
-        }
-        let order: HashMap<&str, u64> = seed
-            .clock_sinks
-            .iter()
-            .zip(0u64..)
-            .map(|(name, k)| (name.as_str(), k))
-            .collect();
-        sinks
-            .iter()
-            .map(|s| {
-                order
-                    .get(bundle.netlist.instances[s.2].name.as_str())
-                    .copied()
-            })
-            .collect()
-    });
-    let seed_order = seeded.is_some();
-    let keys = match (seeded, cfg.clustering) {
-        (Some(keys), _) => keys,
-        (None, ClockClustering::Raster) => vec![0; sinks.len()],
-        (None, ClockClustering::Hilbert) => {
-            hilbert_keys(&sinks.iter().map(|s| [s.1, s.0]).collect::<Vec<_>>())
-        }
-    };
-    let mut sinks: Vec<_> = keys.into_iter().zip(sinks).collect();
-    sinks.sort_unstable_by(|(ka, a), (kb, b)| {
-        (ka, a.0, a.1).cmp(&(kb, b.0, b.1)).then_with(|| {
-            bundle.netlist.instances[a.2]
-                .name
-                .cmp(&bundle.netlist.instances[b.2].name)
-        })
-    });
-    let sinks: Vec<_> = sinks.into_iter().map(|(_, s)| s).collect();
-    let leaves: Vec<_> = sinks
-        .iter()
-        .map(|s| ClockSink {
-            instance: bundle.netlist.instances[s.2].name.clone(),
-            pin: s.3.clone(),
-        })
-        .collect();
-    let mut current: Vec<(usize, String)> = sinks.into_iter().map(|s| (s.2, s.3)).collect();
     // clear_fillers retains the logical instance order. Remap the sorted sink
     // indices even when a valid loaded revision interleaves generated cells.
     let removed: Vec<usize> = {
@@ -1235,8 +1314,10 @@ pub fn synthesize_with_dont_use(
             .filter_map(|(i, instance)| generated.contains(instance.name.as_str()).then_some(i))
             .collect()
     };
-    for (index, _) in &mut current {
-        *index -= removed.partition_point(|removed| removed < index);
+    for plan in &mut plans {
+        for (index, _) in &mut plan.current {
+            *index -= removed.partition_point(|removed| removed < index);
+        }
     }
     drop(removed);
     crate::physical::clear_fillers(&mut metadata.design, bundle)?;
@@ -1259,91 +1340,122 @@ pub fn synthesize_with_dont_use(
         .saturating_sub(bundle.port_buffers.len())
         .saturating_sub(bundle.input_buffers.as_ref().map_or(0, |r| r.buffers.len()))
         .saturating_sub(bundle.ties.as_ref().map_or(0, |t| t.new_cells));
-    let mut levels = 0usize;
     let mut work = 0usize;
+    let mut domains = Vec::new();
+    let mut leaves = Vec::with_capacity(total);
+    let mut root_seeds = Vec::new();
+    let seed_order = plans.iter().all(|plan| plan.seed_order);
     let mut sequence = 0usize;
-    loop {
-        levels += 1;
-        if levels > 32 {
-            return Err(budget("clock tree depth"));
-        }
-        let cell = cfg.cell_for_level(levels - 1).to_string();
-        let size = sizes[&cell];
-        let mut next = Vec::new();
-        for group in balanced_groups(&current, cfg.fanout_for_level(levels - 1, fanout)) {
-            work = work
-                .checked_add(group.len() + 1)
-                .ok_or_else(|| budget("clock work overflow"))?;
-            if work > cfg.max_work {
-                return Err(budget("clock max_work"));
+    for (port, plan) in cfg.ports().zip(plans) {
+        let first = buffers.len();
+        let mut levels = 0usize;
+        let DomainPlan {
+            mut current,
+            root_signal,
+            ..
+        } = plan;
+        loop {
+            levels += 1;
+            if levels > 32 {
+                return Err(budget("clock tree depth"));
             }
-            if buffers.len() >= cfg.max_buffers
-                || buffers.len() >= available_buffers
-                || metadata.design.cells.len() >= limits.max_cells
-            {
-                return Err(budget("clock buffer count"));
-            }
-            let (name, net) = loop {
-                if sequence > cfg.max_work {
-                    return Err(budget("clock name collision budget"));
+            let cell = cfg.cell_for_level(levels - 1).to_string();
+            let size = sizes[&cell];
+            let mut next = Vec::new();
+            for group in balanced_groups(&current, cfg.fanout_for_level(levels - 1, fanout)) {
+                work = work
+                    .checked_add(group.len() + 1)
+                    .ok_or_else(|| budget("clock work overflow"))?;
+                if work > cfg.max_work {
+                    return Err(budget("clock max_work"));
                 }
-                let n = format!("rr_clkbuf_{sequence}");
-                let w = format!("rr_clock_{sequence}");
-                sequence += 1;
-                if !names.contains(&n) && !names.contains(&w) {
-                    names.insert(n.clone());
-                    names.insert(w.clone());
-                    break (n, w);
+                if buffers.len() >= cfg.max_buffers
+                    || buffers.len() >= available_buffers
+                    || metadata.design.cells.len() >= limits.max_cells
+                {
+                    return Err(budget("clock buffer count"));
                 }
-            };
-            for (instance, sink_pin) in group {
-                let pin = if levels == 1 {
-                    sink_pin.as_str()
-                } else {
-                    cfg.input_pin.as_str()
+                let (name, net) = loop {
+                    if sequence > cfg.max_work {
+                        return Err(budget("clock name collision budget"));
+                    }
+                    let n = format!("rr_clkbuf_{sequence}");
+                    let w = format!("rr_clock_{sequence}");
+                    sequence += 1;
+                    if !names.contains(&n) && !names.contains(&w) {
+                        names.insert(n.clone());
+                        names.insert(w.clone());
+                        break (n, w);
+                    }
                 };
-                bundle.netlist.instances[*instance]
-                    .connections
-                    .iter_mut()
-                    .find(|c| c.pin == pin)
-                    .ok_or_else(|| fail("clock sink connection absent"))?
-                    .signal = verilog::Expr::Ident(net.clone());
+                for (instance, sink_pin) in group {
+                    let pin = if levels == 1 {
+                        sink_pin.as_str()
+                    } else {
+                        cfg.input_pin.as_str()
+                    };
+                    bundle.netlist.instances[*instance]
+                        .connections
+                        .iter_mut()
+                        .find(|c| c.pin == pin)
+                        .ok_or_else(|| fail("clock sink connection absent"))?
+                        .signal = verilog::Expr::Ident(net.clone());
+                }
+                let i = bundle.netlist.instances.len();
+                bundle.netlist.instances.push(verilog::Instance {
+                    name: name.clone(),
+                    cell: cell.clone(),
+                    connections: vec![
+                        verilog::Connection {
+                            pin: cfg.input_pin.clone(),
+                            signal: verilog::Expr::Ident(root_signal.clone()),
+                        },
+                        verilog::Connection {
+                            pin: cfg.output_pin.clone(),
+                            signal: verilog::Expr::Ident(net.clone()),
+                        },
+                    ],
+                });
+                bundle.netlist.wires.push(verilog::Wire {
+                    name: net,
+                    range: None,
+                });
+                metadata.design.cells.push(Cell {
+                    fixed: None,
+                    name: name.clone(),
+                    master: cell.clone(),
+                    width: size[0],
+                    height: size[1],
+                });
+                buffers.push(name);
+                next.push((i, cfg.input_pin.clone()));
             }
-            let i = bundle.netlist.instances.len();
-            bundle.netlist.instances.push(verilog::Instance {
-                name: name.clone(),
-                cell: cell.clone(),
-                connections: vec![
-                    verilog::Connection {
-                        pin: cfg.input_pin.clone(),
-                        signal: verilog::Expr::Ident(root_signal.clone()),
-                    },
-                    verilog::Connection {
-                        pin: cfg.output_pin.clone(),
-                        signal: verilog::Expr::Ident(net.clone()),
-                    },
-                ],
-            });
-            bundle.netlist.wires.push(verilog::Wire {
-                name: net,
-                range: None,
-            });
-            metadata.design.cells.push(Cell {
-                fixed: None,
-                name: name.clone(),
-                master: cell.clone(),
-                width: size[0],
-                height: size[1],
-            });
-            buffers.push(name);
-            next.push((i, cfg.input_pin.clone()));
+            current = next;
+            if current.len() == 1 {
+                break;
+            }
         }
-        current = next;
-        if current.len() == 1 {
-            break;
+        if let Some(driver) = plan.root_driver {
+            root_seeds.push((buffers.last().unwrap().clone(), driver));
         }
+        domains.push(ClockDomain {
+            port: port.to_owned(),
+            levels,
+            buffers: buffers.len() - first,
+            sinks: plan.leaves.len(),
+            root_net: plan.discovered_root_net,
+            root_function: plan.root_function,
+        });
+        leaves.extend(plan.leaves);
+    }
+    let levels = domains.iter().map(|d| d.levels).max().unwrap();
+    let discovered_root_net = domains[0].root_net.clone();
+    let root_function = domains[0].root_function.clone();
+    if domains.len() == 1 {
+        domains.clear();
     }
     bundle.clock_tree = Some(ClockReport {
+        domains,
         sinks: leaves,
         buffers,
         levels,
@@ -1379,23 +1491,49 @@ pub fn synthesize_with_dont_use(
             seed.cells.remove(name);
             seed.mirrored_x.remove(name);
         }
-        if !seed_order
-            && let Some(at) = root_driver
-                .as_ref()
-                .and_then(|d| seed.cells.get(d))
-                .copied()
-        {
-            seed.cells.insert(tree.buffers.last().unwrap().clone(), at);
-            root_seeded = true;
+        for (name, driver) in root_seeds {
+            if !seed_order && let Some(at) = seed.cells.get(&driver).copied() {
+                seed.cells.insert(name, at);
+                root_seeded = true;
+            }
         }
     }
     if root_seeded {
         bundle.clock_tree.as_mut().unwrap().root_at_driver = true;
     }
+    if let Some(limit) = cfg.max_padded_utilization_milli
+        && let Some(physical) = bundle.config.as_mut()
+    {
+        let d = &metadata.design;
+        let width = d
+            .rows
+            .iter()
+            .map(|row| i128::from(row.x_end) - i128::from(row.x_start))
+            .sum();
+        let used = d
+            .cells
+            .iter()
+            .map(|c| i128::from(c.width) * (i128::from(c.height) / i128::from(d.site.height)))
+            .sum();
+        let count = d.cells.iter().filter(|c| c.fixed.is_none()).count();
+        let gap = spacing_budget(width, used, d.site.width, count, limit);
+        physical.cell_spacing_sites = physical.cell_spacing_sites.min(gap);
+    }
     crate::physical::relink(bundle)?;
     validate_tree(bundle)?;
     let supply = crate::physical::plan_supply(&metadata.design, bundle, limits.max_expansions)?;
     let initial = rustroad_core::place_design_cpu_ref(&metadata.design, limits)?;
+    // Keep pin escape, site, halo, supply, tap and filler checks active.
+    // Only the optional detailed refinement is shared with the resize pass.
+    let saved_passes = if cfg.defer_seeded_detail && bundle.placement_seed.is_some() {
+        bundle
+            .config
+            .as_mut()
+            .and_then(|c| c.placer.as_mut())
+            .map(|p| std::mem::take(&mut p.detailed_passes))
+    } else {
+        None
+    };
     let (records, extra) = crate::physical::prepare_with_device(
         &mut metadata.design,
         bundle,
@@ -1404,6 +1542,11 @@ pub fn synthesize_with_dont_use(
         rusteda_compute::device::DeviceChoice::Cpu,
         supply,
     )?;
+    if let Some(passes) = saved_passes
+        && let Some(placer) = bundle.config.as_mut().and_then(|c| c.placer.as_mut())
+    {
+        placer.detailed_passes = passes;
+    }
     if seeded_here {
         bundle.placement_seed = None;
     }
@@ -1421,6 +1564,14 @@ pub fn synthesize_with_dont_use(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spacing_budget_reserves_repair_space_and_rounds_down() {
+        assert_eq!(spacing_budget(1000, 600, 10, 10, 800), 2);
+        assert_eq!(spacing_budget(1000, 601, 10, 10, 800), 1);
+        assert_eq!(spacing_budget(1000, 810, 10, 10, 800), 0);
+        assert_eq!(spacing_budget(1000, 810, 10, 0, 800), u32::MAX);
+    }
+
     #[test]
     fn spatial_siblings_are_balanced_at_every_level() {
         let sizes = |n| {
@@ -1441,6 +1592,27 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn multi_clock_ports_are_distinct_bounded_and_round_trip_with_macro_sinks() {
+        let json = serde_json::json!({
+            "port":"fast", "extra_ports":["slow", "aux"], "clustering":"hilbert",
+            "cell":"BUF", "input_pin":"A", "output_pin":"Y", "sink_pin":"CK",
+            "max_fanout":8, "max_buffers":65536, "max_work":16000000,
+            "extra_sink_pins":["CLKN", "CLK_N", "A_CLK"]
+        });
+        let mut cfg: ClockConfig = serde_json::from_value(json.clone()).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.ports().collect::<Vec<_>>(), ["fast", "slow", "aux"]);
+        assert!(cfg.is_sink_pin("A_CLK"));
+        assert!(!cfg.is_sink_pin("A_ADDR"));
+        assert_eq!(serde_json::to_value(&cfg).unwrap(), json);
+        cfg.extra_ports.push("fast".into());
+        assert!(cfg.validate().is_err());
+        let mut bad = json;
+        bad["extra_port"] = serde_json::json!("misspelled");
+        assert!(serde_json::from_value::<ClockConfig>(bad).is_err());
+    }
 
     #[test]
     fn clock_exclusions_cover_default_and_per_level_buffers() {

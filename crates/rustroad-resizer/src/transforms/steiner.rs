@@ -120,6 +120,7 @@ pub(super) struct Load {
     pub at: Point,
     pub pin_pf: f64,
     pub depth: usize,
+    pub critical: bool,
     pub violating: bool,
 }
 
@@ -218,9 +219,17 @@ impl Policy<'_> {
         let mut direct = Vec::new();
         if self.critical && !self.isolate_root && !self.asynchronous {
             let urgent = sinks.iter().filter(|l| l.violating).count();
-            if urgent > 0 && urgent + (sinks.len() - urgent).div_ceil(f) <= f {
-                (direct, front) = sinks.iter().copied().partition(|l| l.violating);
-                front = builder.shallow_layer(front, root)?;
+            let mixed = sinks.iter().any(|l| l.critical) && sinks.iter().any(|l| !l.critical);
+            if let Some(branches) = mixed.then(|| builder.mixed(root, sinks)).flatten() {
+                front = branches;
+            } else {
+                // A failed mixed plan consumes neither names nor budget. Try
+                // a minimum-height tree, bypassing urgent pins when possible.
+                builder.stages.clear();
+                if urgent > 0 && urgent + (sinks.len() - urgent).div_ceil(f) <= f {
+                    (direct, front) = sinks.iter().copied().partition(|l| l.violating);
+                    front = builder.shallow_layer(front, root)?;
+                }
             }
         }
         let mut loads = loop {
@@ -337,11 +346,12 @@ impl Builder<'_> {
         }
         let cap = load_pf(at, &loads, self.rules.wire_pf_per_dbu);
         // Avoid accumulating the entire slew budget at every level of
-        // a chain. A leaf need not reserve as much margin as a trunk.
-        let margin = if self.rules.asynchronous {
+        // a chain. Narrow trees tend to be deeper, so reserve a larger
+        // drive for trunks. Never lengthen an asynchronous branch for it.
+        let margin = if self.rules.asynchronous || self.rules.fanout > 8 {
             1.0
         } else {
-            1.0 + 0.65 * depth as f64
+            1.8 + depth as f64
         };
         let drive = select(self.rules.drives, cap * margin, loads.len())
             .or_else(|| select(self.rules.drives, cap, loads.len()))?;
@@ -356,8 +366,30 @@ impl Builder<'_> {
             at,
             pin_pf: self.rules.drives[drive].input_pf,
             depth,
+            critical: false,
             violating: false,
         })
+    }
+
+    // Reserve the shortest paths for near-critical pins. Give remaining
+    // root slots to shared branches of the non-critical Steiner tree.
+    fn mixed(&mut self, root: Point, sinks: &[Load]) -> Option<Vec<Load>> {
+        let f = self.rules.fanout;
+        let (mut hot, cold): (Vec<_>, Vec<_>) = sinks.iter().copied().partition(|l| l.critical);
+        while hot.len() >= f {
+            hot = self.shallow_layer(hot, root)?;
+        }
+        let slots = f - hot.len();
+        let checkpoint = self.stages.len();
+        let mut branches = self.trunk(root, &cold).unwrap_or_else(|| {
+            self.stages.truncate(checkpoint);
+            cold
+        });
+        while branches.len() > slots {
+            branches = self.shallow_layer(branches, root)?;
+        }
+        hot.extend(branches);
+        Some(hot)
     }
 
     fn trunk(&mut self, root: Point, sinks: &[Load]) -> Option<Vec<Load>> {
@@ -523,6 +555,7 @@ mod tests {
                 id,
                 at: [id as i64 * 13000, (id % 5) as i64 * 7000],
                 depth: 0,
+                critical: false,
                 violating: false,
                 pin_pf: 0.002,
             })
@@ -620,6 +653,26 @@ mod tests {
         let stages = rules.plan([0, 0], &pins).unwrap();
         assert!(stages.iter().any(|s| s.loads.contains(&5)));
         assert_eq!(check(&rules, &pins, &stages), 2);
+    }
+
+    #[test]
+    fn mixed_slacks_leave_critical_pins_direct_and_share_cold_branches() {
+        let mut rules = policy();
+        rules.critical = true;
+        let mut s = loads(48);
+        s[2].critical = true;
+        s[2].violating = true;
+        s[7].critical = true;
+        let tree = rules.plan([0, 0], &s).unwrap();
+        assert!((2..=6).contains(&check(&rules, &s, &tree)));
+        assert!(
+            tree.iter()
+                .all(|t| !t.loads.contains(&2) && !t.loads.contains(&7))
+        );
+        rules.asynchronous = true;
+        let reset = rules.plan([0, 0], &s).unwrap();
+        assert!(reset.iter().any(|t| t.loads.contains(&2)));
+        assert_eq!(check(&rules, &s, &reset), 3);
     }
 
     #[test]

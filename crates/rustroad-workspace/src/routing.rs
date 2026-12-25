@@ -583,9 +583,18 @@ pub(crate) fn clock_nets(bundle: &PhysicalBundle) -> Result<BTreeSet<u32>> {
     // A selected gated root is also a clock net even though its driver is
     // an existing functional gate instead of an inserted clock buffer.
     nets.insert(crate::clock::root_net(bundle, cfg)?);
+    for domain in report.domains.iter().skip(1) {
+        nets.insert(crate::clock::source_net(
+            bundle,
+            &domain.port,
+            domain.root_net.as_deref(),
+        )?);
+    }
     for p in &model.pins {
         let source = match p.owner {
-            PinOwner::Port { port, .. } => model.ports[port as usize].name == cfg.port,
+            PinOwner::Port { port, .. } => cfg
+                .ports()
+                .any(|name| model.ports[port as usize].name == name),
             PinOwner::Instance { instance, terminal } => {
                 buffers[instance as usize]
                     && model.masters[model.instance_masters[instance as usize] as usize].pins

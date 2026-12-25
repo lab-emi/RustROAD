@@ -57,6 +57,12 @@ pub(crate) struct Args {
     useful_skew: bool,
     #[arg(long, default_value_t = 20)]
     max_iterations: usize,
+    /// Number of distinct timing endpoints considered in one iteration.
+    #[arg(long, default_value_t = ResizerLimits::default().max_critical_paths)]
+    max_critical_paths: usize,
+    /// Bound both single-move attempts and the size of independent hold batches.
+    #[arg(long, default_value_t = ResizerLimits::default().max_candidates_per_pass)]
+    max_candidates_per_pass: usize,
     #[arg(long, default_value_t = 85.0)]
     max_density_pct: f64,
     /// Pre-route setup headroom in ns. Does not change the SDC or reported slacks.
@@ -146,6 +152,8 @@ impl Args {
                 operations,
                 limits: ResizerLimits {
                     max_iterations: self.max_iterations,
+                    max_critical_paths: self.max_critical_paths,
+                    max_candidates_per_pass: self.max_candidates_per_pass,
                     max_depth: self.max_depth,
                     post_resize_detail_passes: self.post_resize_detail_passes,
                     routing_config: self

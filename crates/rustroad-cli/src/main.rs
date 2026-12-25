@@ -121,9 +121,9 @@ struct Cli {
         help_heading = "Resource Limits"
     )]
     max_cells: usize,
-    /// Maximum mapped-Verilog input size; storage/parser scratch stays bounded.
-    #[arg(long, global = true, default_value_t = 16, value_parser = clap::value_parser!(u64).range(1..=2048), help_heading = "Resource Limits")]
-    max_input_mib: u64,
+    /// Maximum mapped-Verilog (default 16 MiB) or fill/density DEF (default 64 MiB) input size.
+    #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..=2048), help_heading = "Resource Limits")]
+    max_input_mib: Option<u64>,
     #[arg(
         long,
         global = true,
@@ -915,7 +915,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 max_rows: cli.max_rows,
                 max_expansions: cli.max_expansions,
             };
-            return command.run(cli.workspace.as_deref(), &limits, ctx);
+            return command.run(cli.workspace.as_deref(), &limits, cli.max_input_mib, ctx);
         }
         Command::View(args) => {
             let limits = Limits {
@@ -943,9 +943,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         command => Cli { command, ..cli },
     };
+    let max_input_mib = cli.max_input_mib.unwrap_or(16);
     let parser_limits = rustroad_formats::verilog::VerilogLimits {
-        max_input_bytes: cli.max_input_mib as usize * 1024 * 1024,
-        max_tokens: (cli.max_input_mib as usize * 1024 * 1024).clamp(2_000_000, 500_000_000),
+        max_input_bytes: max_input_mib as usize * 1024 * 1024,
+        max_tokens: (max_input_mib as usize * 1024 * 1024).clamp(2_000_000, 500_000_000),
         max_instances: cli.max_cells,
         max_connections: cli.max_pins,
         max_expr_nodes: cli.max_pins,
@@ -971,8 +972,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         },
         ..Default::default()
     };
-    if cli.max_input_mib > 16 || cli.max_cells > 250_000 {
-        floor_limits.ties.max_work = (cli.max_input_mib as usize * 1024 * 1024).saturating_mul(16);
+    if max_input_mib > 16 || cli.max_cells > 250_000 {
+        floor_limits.ties.max_work = (max_input_mib as usize * 1024 * 1024).saturating_mul(16);
     }
     // File-only ECO commands read netlists/reports and write new files; they
     // never open a workspace, so --workspace is not required for them.

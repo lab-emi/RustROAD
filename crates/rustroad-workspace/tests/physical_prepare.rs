@@ -214,6 +214,9 @@ fn tapped_fixture() -> Fixture {
 fn clock_fixture(max_buffers: usize) -> Fixture {
     let mut c = config();
     c.clock = Some(rustroad_workspace::clock::ClockConfig {
+        extra_ports: Vec::new(),
+        max_padded_utilization_milli: None,
+        defer_seeded_detail: false,
         root_net: None,
         port: "a".into(),
         cell: "BUF".into(),
@@ -824,6 +827,9 @@ fn internal_clock_tree_preserves_its_original_driver() {
     // externally selected root must not silently bypass the original gate.
     let mut c = config();
     c.clock = Some(rustroad_workspace::clock::ClockConfig {
+        extra_ports: Vec::new(),
+        max_padded_utilization_milli: None,
+        defer_seeded_detail: false,
         root_net: Some("gated".into()),
         port: "a".into(),
         cell: "BUF".into(),
@@ -929,6 +935,9 @@ fn input_trees_preserve_bus_bits_and_clock_ownership_after_replacement() {
         cfg.max_added_cells = 128;
         cfg.input_buffer = Some(input_policy());
         cfg.clock = Some(rustroad_workspace::clock::ClockConfig {
+            extra_ports: Vec::new(),
+            max_padded_utilization_milli: None,
+            defer_seeded_detail: false,
             root_net: None,
             port: "clk".into(),
             cell: "BUF".into(),
@@ -1152,6 +1161,9 @@ PIN VDD DIRECTION INOUT ; USE POWER ; PORT LAYER M1 ; RECT 0 1.9 2 2.1 ; END END
     ] {
         let mut c = config();
         c.clock = Some(rustroad_workspace::clock::ClockConfig {
+            extra_ports: Vec::new(),
+            max_padded_utilization_milli: None,
+            defer_seeded_detail: false,
             root_net: None,
             port: "a".into(),
             cell: "BUF".into(),
@@ -1230,6 +1242,9 @@ fn clock_level_fanout_narrows_upper_levels_only() {
     ] {
         let mut c = config();
         c.clock = Some(rustroad_workspace::clock::ClockConfig {
+            extra_ports: Vec::new(),
+            max_padded_utilization_milli: None,
+            defer_seeded_detail: false,
             root_net: None,
             port: "a".into(),
             cell: "BUF".into(),
@@ -1280,6 +1295,9 @@ PIN VSS DIRECTION INOUT ; USE GROUND ; PORT LAYER M1 ; RECT 0 -0.1 1 0.1 ; END E
 PIN VDD DIRECTION INOUT ; USE POWER ; PORT LAYER M1 ; RECT 0 1.9 1 2.1 ; END END VDD\nEND DIO\nEND LIBRARY\n";
     let mut c = config();
     c.clock = Some(rustroad_workspace::clock::ClockConfig {
+        extra_ports: Vec::new(),
+        max_padded_utilization_milli: None,
+        defer_seeded_detail: false,
         root_net: None,
         port: "a".into(),
         cell: "BUF".into(),
@@ -2079,6 +2097,9 @@ fn output_aliases_and_feedthroughs_have_distinct_external_nets() {
 
 fn regroup_clock(clustering: ClockClustering, prefixes: &[&str]) -> ClockConfig {
     ClockConfig {
+        extra_ports: Vec::new(),
+        max_padded_utilization_milli: None,
+        defer_seeded_detail: false,
         root_net: None,
         port: "clk".into(),
         cell: "BUF".into(),
@@ -2473,6 +2494,9 @@ fn rebuilt_root_buffer_starts_at_the_gate_only_when_asked() {
     cfg.max_added_cells = 128;
     cfg.placer = Some(Default::default());
     cfg.clock = Some(ClockConfig {
+        extra_ports: Vec::new(),
+        max_padded_utilization_milli: None,
+        defer_seeded_detail: false,
         root_net: Some("gated".into()),
         max_fanout: 2,
         max_buffers: 16,
@@ -2694,6 +2718,9 @@ fn placement_blockages_keep_every_placed_cell_out_and_need_the_analytic_placer()
 fn clock_tree_accepts_extra_sink_pins_for_mixed_edge_flops() {
     let mut c = config();
     c.clock = Some(ClockConfig {
+        extra_ports: Vec::new(),
+        max_padded_utilization_milli: None,
+        defer_seeded_detail: false,
         root_net: None,
         port: "clk".into(),
         cell: "BUF".into(),
@@ -2761,6 +2788,9 @@ fn clock_tree_accepts_extra_sink_pins_for_mixed_edge_flops() {
 fn clock_tree_steps_behind_single_clock_root_inverter() {
     let mut c = config();
     c.clock = Some(ClockConfig {
+        extra_ports: Vec::new(),
+        max_padded_utilization_milli: None,
+        defer_seeded_detail: false,
         root_net: None,
         port: "clk".into(),
         cell: "BUF".into(),
@@ -3010,4 +3040,87 @@ fn legal_tie_copies_and_their_sink_groups_survive_reversed_instance_order() {
         bytes
     };
     assert_eq!(solve([0, 1, 2, 3]), solve([3, 2, 1, 0]));
+}
+
+#[test]
+fn separate_clock_sources_keep_their_own_depth_and_macro_loads() {
+    let mut c = config();
+    c.clock = Some(ClockConfig {
+        extra_ports: vec!["slow".into()],
+        extra_sink_pins: vec!["A_CLK".into()],
+        max_fanout: 2,
+        ..regroup_clock(ClockClustering::Hilbert, &[])
+    });
+    let f = Fixture::new(
+        "module chip(input clk, input slow, output z, output x, output y, output h);
+        BUF rr_clkbuf_0(.A(clk),.Y(z)); BUF b1(.A(clk),.Y(x)); BUF b2(.A(clk),.Y(y));
+        SRAM bank(.A_CLK(slow),.Y(h)); endmodule",
+        &c,
+    );
+    let lib = library();
+    let part = lib
+        .split_once("MACRO BUF")
+        .unwrap()
+        .1
+        .split_once("END BUF")
+        .unwrap()
+        .0;
+    let ram = part
+        .replace("PIN A ", "PIN A_CLK ")
+        .replace("END END A\n", "END END A_CLK\n");
+    fs::write(
+        &f.sources.cell_lef,
+        lib.replace(
+            "END LIBRARY",
+            &format!("MACRO SRAM{ram}END SRAM\nEND LIBRARY"),
+        ),
+    )
+    .unwrap();
+    f.import().unwrap();
+    place(&f.workspace, "rev1", &limits()).unwrap();
+    let sdc = f.root.join("cts.sdc");
+    let fast = "create_clock -period 10 [get_ports clk]\n";
+    fs::write(&sdc, fast).unwrap();
+    let run = || {
+        rustroad_workspace::clock::synthesize_with_sdc(&f.workspace, "rev2", &limits(), Some(&sdc))
+    };
+    assert!(run().is_err());
+    assert_eq!(f.head(), "rev2\n");
+    fs::write(
+        &sdc,
+        format!("create_clock -period 17 [get_ports slow]\n{fast}"),
+    )
+    .unwrap();
+    run().unwrap();
+    let snapshot = read(&f.workspace, &limits()).unwrap();
+    let bundle = snapshot.metadata().physical.as_ref().unwrap();
+    let tree = bundle.clock_tree.as_ref().unwrap();
+    let domains = tree
+        .domains
+        .iter()
+        .map(|d| (d.port.as_str(), d.sinks, d.buffers, d.levels))
+        .collect::<Vec<_>>();
+    assert_eq!(domains, [("clk", 3, 3, 2), ("slow", 1, 1, 1)]);
+    assert_eq!(tree.sinks[3].pin, "A_CLK");
+    assert_eq!(
+        tree.constraints.as_ref().unwrap().extra_clocks[0].period_ns,
+        17.
+    );
+    assert_eq!(
+        tree.buffers,
+        ["rr_clkbuf_1", "rr_clkbuf_2", "rr_clkbuf_3", "rr_clkbuf_4"]
+    );
+    for (name, src) in [("rr_clkbuf_3", "clk"), ("rr_clkbuf_4", "slow")] {
+        let cell = bundle
+            .netlist
+            .instances
+            .iter()
+            .find(|i| i.name == name)
+            .unwrap();
+        assert!(
+            cell.connections
+                .iter()
+                .any(|c| c.pin == "A" && matches!(&c.signal,verilog::Expr::Ident(n) if n==src))
+        );
+    }
 }

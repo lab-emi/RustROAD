@@ -113,6 +113,9 @@ fn config() -> PhysicalConfig {
         port_buffer: None,
         input_buffer: None,
         clock: Some(rustroad_workspace::clock::ClockConfig {
+            extra_ports: Vec::new(),
+            max_padded_utilization_milli: None,
+            defer_seeded_detail: false,
             root_net: None,
             port: "a".into(),
             cell: "BUF".into(),

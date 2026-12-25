@@ -26,14 +26,14 @@ pub(crate) struct Model<'a> {
     pub initial_nets: Vec<Option<NetId>>,
     pub ports: BTreeMap<NetId, Vec<PortTerminal>>,
     pub physical_pin: FxHashMap<PinId, u32>,
-    scalar_pins: FxHashSet<PinId>,
+    rewirable_pins: FxHashSet<PinId>,
     initial_pin_nets: FxHashMap<PinId, NetId>,
-    wires: BTreeMap<NetId, Expr>,
+    wires: FxHashMap<NetId, Expr>,
     offsets: BTreeMap<String, BTreeMap<String, [i64; 2]>>,
     pub protected_cells: BTreeSet<String>,
     pub protected_nets: BTreeSet<NetId>,
     pub clock_leaves: BTreeSet<String>,
-    pub(crate) reserved_names: BTreeSet<String>,
+    pub(crate) reserved_names: FxHashSet<String>,
 }
 
 impl<'a> Model<'a> {
@@ -44,8 +44,10 @@ impl<'a> Model<'a> {
         let c = &bundle.connectivity;
         let mut netlist = GateNetlist::new(&bundle.netlist.module)?;
         let classes = c.net_classes();
-        let mut reserved_names = BTreeSet::new();
-        let mut aliases = BTreeMap::new();
+        // Lookup-only indices. Graph and output order follow the original
+        // AST and linked terminal lists, never hash table traversal.
+        let mut reserved_names = FxHashSet::default();
+        let mut aliases = FxHashMap::default();
         let mut port_bit = BTreeMap::new();
         for (i, p) in bundle.netlist.ports.iter().enumerate() {
             let dir = match p.direction {
@@ -92,8 +94,8 @@ impl<'a> Model<'a> {
                 }
             }
         }
-        let mut initial_nets = Vec::new();
-        let mut wires = BTreeMap::new();
+        let mut initial_nets = Vec::with_capacity(c.nets.len());
+        let mut wires = FxHashMap::default();
         // The digital timing/repair graph ends at analog and resolved
         // terminals. finish() applies edits to the original physical AST,
         // preserving every electrical connection omitted from this graph.
@@ -145,7 +147,10 @@ impl<'a> Model<'a> {
             }
             offsets.insert(m.name.clone(), offsets_for_master);
         }
-        let mut instances = Vec::new();
+        // Each physical master has one pin list. Preserve the order
+        // of first occurrence and intern its cell type only once.
+        let mut cell_types = vec![None; c.masters.len()];
+        let mut instances = Vec::with_capacity(bundle.netlist.instances.len());
         for (i, instance) in bundle.netlist.instances.iter().enumerate() {
             let name = names::escape_segment(&instance.name);
             reserved_names.insert(name.clone());
@@ -154,7 +159,14 @@ impl<'a> Model<'a> {
                 instances.push(None);
                 continue;
             }
-            let cell = netlist.add_cell_type(&instance.cell, &cell_pins(m))?;
+            let entry = &mut cell_types[c.instance_masters[i] as usize];
+            let cell = if let Some(cell) = *entry {
+                cell
+            } else {
+                let cell = netlist.add_cell_type(&instance.cell, &cell_pins(m))?;
+                *entry = Some(cell);
+                cell
+            };
             instances.push(Some(netlist.add_instance(&name, cell)?));
         }
         let mut protected_cells: BTreeSet<_> = bundle
@@ -182,11 +194,11 @@ impl<'a> Model<'a> {
             .flat_map(|r| &r.buffers)
             .map(|s| names::escape_segment(s))
             .collect();
-        let tree_sinks: BTreeSet<_> = bundle
+        let tree_sinks: FxHashSet<_> = bundle
             .clock_tree
             .iter()
             .flat_map(|r| &r.sinks)
-            .map(|s| (names::escape_segment(&s.instance), s.pin.as_str()))
+            .map(|s| (s.instance.as_str(), s.pin.as_str()))
             .collect();
         let input_buffers: BTreeSet<_> = bundle
             .input_buffers
@@ -209,7 +221,7 @@ impl<'a> Model<'a> {
         let mut protected_nets = BTreeSet::new();
         let mut ports: BTreeMap<_, Vec<_>> = BTreeMap::new();
         let mut physical_pin = FxHashMap::default();
-        let mut scalar_pins = FxHashSet::default();
+        let mut rewirable_pins = FxHashSet::default();
         let mut initial_pin_nets = FxHashMap::default();
         for (i, p) in c.pins.iter().enumerate() {
             let Some(index) = p.net.map(|n| n as usize) else {
@@ -238,11 +250,17 @@ impl<'a> Model<'a> {
                     let pin_id = netlist.connect(id, pin.name.as_str(), Conn::Net(net))?;
                     physical_pin.insert(pin_id, i as u32);
                     initial_pin_nets.insert(pin_id, net);
-                    if instance.connections.iter().any(|c| c.pin == pin.name) {
-                        scalar_pins.insert(pin_id);
+                    if instance.connections.iter().any(|c| c.pin == pin.name)
+                        || (pin.direction == Some(Direction::Input)
+                            && m.bus_for_pin(&pin.name).is_some_and(|(bus, bounds)| {
+                                bounds[0].abs_diff(bounds[1]) < 65_536
+                                    && instance.connections.iter().any(|c| c.pin == bus)
+                            }))
+                    {
+                        rewirable_pins.insert(pin_id);
                     }
                     let name = instance_name(&netlist, id);
-                    if tree_sinks.contains(&(name.to_owned(), pin.name.as_str())) {
+                    if tree_sinks.contains(&(instance.name.as_str(), pin.name.as_str())) {
                         clock_nets.insert(net);
                     }
                     if input_buffers.contains(instance.name.as_str())
@@ -288,7 +306,7 @@ impl<'a> Model<'a> {
                 initial_nets,
                 ports,
                 physical_pin,
-                scalar_pins,
+                rewirable_pins,
                 initial_pin_nets,
                 wires,
                 offsets,
@@ -302,7 +320,7 @@ impl<'a> Model<'a> {
     }
 
     pub fn can_rewire(&self, pin: PinId) -> bool {
-        self.scalar_pins.contains(&pin) || !self.initial_pin_nets.contains_key(&pin)
+        self.rewirable_pins.contains(&pin) || !self.initial_pin_nets.contains_key(&pin)
     }
 
     pub fn pin_location(
@@ -362,7 +380,7 @@ impl<'a> Model<'a> {
             .map(String::as_str)
             .collect();
         ast.instances.retain(|i| !fills.contains(i.name.as_str()));
-        let mut original: BTreeSet<String> = BTreeSet::new();
+        let mut original = FxHashSet::default();
         let expr = |net: NetId| -> Result<Expr> {
             if let Some(e) = self.wires.get(&net) {
                 return Ok(e.clone());
@@ -386,7 +404,42 @@ impl<'a> Model<'a> {
                 port_buffer_masters.insert(inst.name.clone(), cell.to_owned());
             }
             inst.cell = cell.to_owned();
+            let master = &self.masters[cell];
             for c in &mut inst.connections {
+                // A macro port can be a slice, a whole signal or an arbitrary
+                // concatenation. Rebuild only edited ports, in the declared
+                // Verilog order, from the linked scalar connections. Never
+                // interpret a LEF pin's numeric order as the port direction.
+                if let Some(&[msb, lsb]) = master.buses.get(&c.pin) {
+                    let mut changed = false;
+                    let mut bits = Vec::new();
+                    for i in bus_indices(msb, lsb)? {
+                        let bit = format!("{}[{i}]", c.pin);
+                        let net = nl.find_pin(id, bit.as_str()).ok().and_then(|pin| {
+                            let Conn::Net(n) = nl.pin(pin).ok()?.conn? else {
+                                return None;
+                            };
+                            changed |= self.initial_pin_nets.get(&pin) != Some(&n);
+                            Some(n)
+                        });
+                        bits.push(net);
+                    }
+                    if changed {
+                        c.signal = Expr::Concat(
+                            bits.into_iter()
+                                .map(|n| {
+                                    expr(n.ok_or_else(|| {
+                                        Error::Invalid(format!(
+                                            "incomplete macro bus {}.{}",
+                                            inst.name, c.pin
+                                        ))
+                                    })?)
+                                })
+                                .collect::<Result<_>>()?,
+                        );
+                    }
+                    continue;
+                }
                 if let Ok(pin) = nl.find_pin(id, c.pin.as_str())
                     && let Some(Conn::Net(net)) = nl.pin(pin)?.conn
                     && self.initial_pin_nets.get(&pin) != Some(&net)
@@ -418,7 +471,7 @@ impl<'a> Model<'a> {
             });
         }
         // Every newly created net is a scalar with a stable generated name.
-        let known: BTreeSet<_> = self.initial_nets.iter().flatten().copied().collect();
+        let known: FxHashSet<_> = self.initial_nets.iter().flatten().copied().collect();
         for (id, n) in nl.nets() {
             if !known.contains(&id)
                 && let Some(name) = n.name
@@ -443,6 +496,26 @@ impl<'a> Model<'a> {
             port_buffer_masters,
         })
     }
+}
+
+fn bus_indices(msb: i64, lsb: i64) -> Result<impl Iterator<Item = i64>> {
+    let span = msb.abs_diff(lsb);
+    if span >= 65_536 {
+        return Err(Error::Invalid(
+            "macro bus exceeds connection edit budget".into(),
+        ));
+    }
+    Ok((0..=span as i64).map(move |bit| if msb > lsb { msb - bit } else { msb + bit }))
+}
+
+#[test]
+fn macro_connections_follow_declared_bit_order() {
+    assert_eq!(bus_indices(5, 2).unwrap().collect::<Vec<_>>(), [5, 4, 3, 2]);
+    assert_eq!(
+        bus_indices(-2, 1).unwrap().collect::<Vec<_>>(),
+        [-2, -1, 0, 1]
+    );
+    assert!(bus_indices(i64::MAX, i64::MIN).is_err());
 }
 
 fn range(r: Option<verilog::Range>) -> Result<Option<(i32, i32)>> {

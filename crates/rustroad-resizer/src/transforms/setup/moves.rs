@@ -265,10 +265,8 @@ impl Planner<'_> {
         let mut seen = BTreeSet::new();
         let mut endpoints = BTreeSet::new();
         let variants = self.buffer_variants(Target::Setup, 0.);
-        // Aggregate family strength works well when optimizing a single
-        // operating point. If several corners miss setup, use the actual
-        // path's NLDM at each endpoint's limiting corner. Extrapolating
-        // launch strength across corners is especially unreliable.
+        // Score every characterized arc at the path's actual load and
+        // slew. Do not extrapolate launch strength across failing corners.
         let multiple = self
             .checks
             .corners
@@ -277,7 +275,7 @@ impl Planner<'_> {
             .nth(1)
             .is_some();
         for (corner, key, slack) in self.ranked(false) {
-            if endpoints.len() >= 12 {
+            if endpoints.len() >= self.limits.max_critical_paths.min(16) {
                 break;
             }
             if !endpoints.insert(self.node_name(key)) {
@@ -339,7 +337,9 @@ impl Planner<'_> {
                     .filter(|x| x.is_finite())
                     .fold(f64::NEG_INFINITY, f64::max)
             };
-            let weight = 1. / (1. + (slack - worst).max(0.));
+            // Roughly halve the priority one critical window behind the
+            // limiting endpoint, without starving the next path group.
+            let weight = 1. / (1. + 3. * (slack - worst).max(0.));
             for (i, &node) in path.iter().enumerate() {
                 let key = self.view.keys[node.index()];
                 let SessionNodeKey::Pin(pin) = key else {
@@ -426,7 +426,7 @@ impl Planner<'_> {
                             let input = pin_info(nl, p).pin;
                             Some(arc.delay(info.cell, input)? - arc.delay(&larger.name, input)?)
                         };
-                        let saved = multiple.then(arc_gain).flatten().unwrap_or_else(|| {
+                        let saved = arc_gain().unwrap_or_else(|| {
                             effort * fraction + base - larger.delay_ns.unwrap_or(base)
                         });
                         let gain = weight * (saved - up_r * extra);

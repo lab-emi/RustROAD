@@ -38,6 +38,7 @@ pub struct Families {
     families: Vec<Family>,
     index: BTreeMap<String, (usize, usize)>,
     inputs: BTreeMap<String, BTreeMap<String, Input>>,
+    macro_outputs: BTreeMap<String, BTreeMap<String, f64>>,
     capacity: BTreeMap<String, f64>,
 }
 
@@ -292,6 +293,14 @@ impl Families {
         self.inputs.get(cell).map_or(usize::MAX, BTreeMap::len)
     }
 
+    pub(crate) fn macro_cap(&self, cell: &str, pin: &str) -> Option<f64> {
+        self.macro_outputs.get(cell)?.get(pin).copied()
+    }
+
+    pub(crate) fn has_macros(&self) -> bool {
+        !self.macro_outputs.is_empty()
+    }
+
     pub(crate) fn capacity(&self, variant: &Variant) -> f64 {
         self.capacity.get(&variant.name).copied().unwrap_or(0.0)
     }
@@ -369,6 +378,27 @@ impl Families {
             for (&name, &(cell, lib)) in index {
                 if !masters.contains_key(name) {
                     continue;
+                }
+                let master = &masters[name];
+                // Fixed blocks have no interchangeable family. Retain the
+                // strictest driven-pin load limit across all supplied corners.
+                if cell.is_macro_cell
+                    || master
+                        .class
+                        .as_deref()
+                        .is_some_and(|s| s.split_whitespace().next() == Some("BLOCK"))
+                {
+                    let outputs = out.macro_outputs.entry(name.to_owned()).or_default();
+                    for pin in cell.outputs() {
+                        if let Some(cap) = lib
+                            .pin_max_capacitance(pin)
+                            .map(|v| v * lib.cap_unit_pf)
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                        {
+                            let limit = outputs.entry(pin.name.clone()).or_insert(cap);
+                            *limit = limit.min(cap);
+                        }
+                    }
                 }
                 let inputs = out.inputs.entry(name.to_owned()).or_default();
                 for pin in cell.inputs() {
@@ -512,12 +542,7 @@ fn async_pin(cell: &Cell, name: &str) -> bool {
     }) || cell.outputs().flat_map(|p| &p.arcs).any(|a| {
         matches!(a.kind(), TimingType::Clear | TimingType::Preset)
             && a.related_pin.split_whitespace().any(|s| s == name)
-    }) || cell
-        .sequentials
-        .iter()
-        .flat_map(|s| [&s.clear, &s.preset])
-        .flatten()
-        .any(|func| func.vars().iter().any(|v| v == name))
+    })
 }
 
 /// Bound the routed load by the worst transition and delay slopes of
@@ -554,7 +579,7 @@ fn load_limit(cell: &Cell, lib: &Library, slew_ns: f64) -> f64 {
 }
 
 #[test]
-fn async_classification_uses_liberty_arcs_and_state_functions() {
+fn async_classification_requires_liberty_timing_arcs() {
     let source = r#"library (test) {
         time_unit : "1ns"; capacitive_load_unit (1,pf);
         cell (seq) {
@@ -576,9 +601,11 @@ fn async_classification_uses_liberty_arcs_and_state_functions() {
     }"#;
     let lib = rusteda_formats::liberty::read_text(source, "test").unwrap();
     let cell = lib.cell("seq").unwrap();
-    for pin in ["low", "hi", "kill", "force", "unusual"] {
+    for pin in ["low", "hi", "unusual"] {
         assert!(async_pin(cell, pin), "{pin}");
     }
+    assert!(!async_pin(cell, "kill"));
+    assert!(!async_pin(cell, "force"));
     assert!(!async_pin(cell, "RESET_B"));
     assert!(!async_pin(cell, "CK"));
 }

@@ -4443,7 +4443,9 @@ impl<'a> Router<'a> {
                 && a.start[1].min(a.end[1]).max(b.start[1].min(b.end[1]))
                     <= a.start[1].max(a.end[1]).min(b.start[1].max(b.end[1]))
         };
-        for t in terminals {
+        let mut added = Vec::new();
+        let mut anchors = Vec::new();
+        for &t in terminals {
             // A route may join a pin's escape anywhere; the escape beyond the
             // junction is then pruned from the stored result. The prior reaches
             // the terminal when its metal shares a point with the escape (same
@@ -4470,8 +4472,14 @@ impl<'a> Router<'a> {
                     .iter()
                     .any(|e| vias.iter().any(|v| v.kind == e.kind && v.at == e.at));
             if !reached {
-                self.reject_prior("terminal".into());
-                return Ok(None);
+                if prior.preserve_escape_pins.contains(&t.pin) && !t.driver {
+                    added.push(t);
+                } else {
+                    self.reject_prior("terminal".into());
+                    return Ok(None);
+                }
+            } else if !prior.preserve_escape_pins.contains(&t.pin) {
+                anchors.push(t);
             }
         }
         let mut rects = Vec::new();
@@ -4508,6 +4516,49 @@ impl<'a> Router<'a> {
                 rect,
                 net: Some(net),
             })?);
+        }
+        // Preserve the long portion of a routed net for a local ECO. Connect
+        // new sinks to the nearest retained escape with the ordinary hard
+        // router. A failed branch discards the entire import, including all
+        // earlier branches, before trying an ordinary whole-net reroute.
+        for terminal in added {
+            prior_escape::charge(self, anchors.len())?;
+            let at = self.graph.point(plans[&terminal.pin].top).1;
+            let Some(&anchor) = anchors.iter().min_by_key(|t| {
+                let p = self.graph.point(plans[&t.pin].top).1;
+                (
+                    p[0].abs_diff(at[0]).saturating_add(p[1].abs_diff(at[1])),
+                    t.pin,
+                )
+            }) else {
+                discard_route(self, route)?;
+                return Ok(None);
+            };
+            let to = self.graph.point(plans[&anchor.pin].top).1;
+            self.mark_region(
+                &[self.cells.of(to), self.cells.of(at)],
+                Some(self.plan.guide_margin),
+            );
+            let branch = self.route_net(
+                net,
+                &[anchor, terminal],
+                plans,
+                false,
+                false,
+                &BTreeMap::new(),
+                0,
+            )?;
+            let Outcome::Routed(branch, _) = branch else {
+                discard_route(self, route)?;
+                self.reject_prior("branch".into());
+                return Ok(None);
+            };
+            if branch.segments().saturating_add(route.segments()) > self.limits.max_segments {
+                return Err(budget("prior branch segment count"));
+            }
+            route.wires.extend(branch.wires);
+            route.vias.extend(branch.vias);
+            route.shapes.extend(branch.shapes);
         }
         Ok(Some(route))
     }
@@ -6747,6 +6798,25 @@ pub(crate) fn route_with_prior(
             ),
         );
     }
+    // When pin access and global routing have already spent half of
+    // the total search budget, reserve the remaining work for closure.
+    // Skip the optional lower heuristic weight for small nets on the
+    // initial pass. Freeze this choice before dispatching any workers.
+    // The full repair policy and every expansion counter stay in force.
+    let saved_weight = r.heuristic_weight_override;
+    if prior.is_none()
+        && saved_weight.is_none()
+        && r.expansions > limits.max_expansions / 2
+        && limits
+            .scouts
+            .as_ref()
+            .is_some_and(|s| s.first_pass_expansions.is_some())
+        && r.plan.qor.as_ref().is_some_and(|q| {
+            q.small_net_terminals > 0 && q.small_net_weight < r.plan.heuristic_weight
+        })
+    {
+        r.heuristic_weight_override = Some(r.plan.heuristic_weight);
+    }
     let first_pass_cap = r
         .limits
         .scouts
@@ -7022,6 +7092,7 @@ pub(crate) fn route_with_prior(
         }
         processed += 1;
     }
+    r.heuristic_weight_override = saved_weight;
     trace(
         "detailed",
         t0,

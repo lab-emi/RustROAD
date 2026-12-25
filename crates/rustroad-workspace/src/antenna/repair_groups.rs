@@ -361,7 +361,11 @@ impl Session {
                 route_bytes: 256 << 20,
                 route_records: 4_194_304,
                 routed_ids: 1_000_000,
-                memory_bytes: 2 << 30,
+                // Keep the 2 GiB floor for small designs. Account for the
+                // decoded model at 4 KiB per admitted cell, capped at 4 GiB.
+                memory_bytes: (limits.max_cells as u64)
+                    .saturating_mul(4096)
+                    .clamp(2 << 30, 4 << 30),
                 inventory_bytes: 64 << 20,
             }),
         )?;
@@ -641,9 +645,9 @@ impl Session {
 fn macro_touches(session: &Session) -> Result<BTreeSet<String>> {
     let model = session.model()?;
     if model.masters.len() > 4096
-        || model.instance_masters.len() > 100_000
-        || model.nets.len() > 100_000
-        || model.pins.len() > 1_000_000
+        || model.instance_masters.len() > 1_000_000
+        || model.nets.len() > 1_000_000
+        || model.pins.len() > 8_000_000
     {
         return Err(Error::Budget("ANTENNA_GROUP_REPAIR: model objects".into()));
     }

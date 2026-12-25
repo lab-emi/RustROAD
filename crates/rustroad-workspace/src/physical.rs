@@ -898,6 +898,19 @@ fn split_ties(
         return Ok(Vec::new());
     }
     let model = &bundle.connectivity;
+    // A branch along an obstructed block boundary may need two local
+    // receiver diodes. Reserve their fanout at distribution time only.
+    // The original electrical limit still applies to every final net.
+    let branch_fanout = if model.instance_masters.iter().any(|&id| {
+        model.masters[id as usize]
+            .class
+            .as_deref()
+            .is_some_and(|s| s.split_whitespace().next() == Some("BLOCK"))
+    }) {
+        cfg.max_tie_fanout.saturating_sub(2).max(1)
+    } else {
+        cfg.max_tie_fanout
+    };
     if model.pins.len() > limits.max_cells.saturating_mul(16) {
         return Err(Error::Budget("tie distribution pin scan".into()));
     }
@@ -969,7 +982,7 @@ fn split_ties(
     let existing_added = report.new_cells;
     let existing_cells = design.cells.len();
     let mut advance = |group: &mut Group| -> Result<()> {
-        if group.used < cfg.max_tie_fanout {
+        if group.used < branch_fanout {
             return Ok(());
         }
         {
@@ -1064,10 +1077,22 @@ fn split_ties(
             if cfg.port_buffer.is_some() {
                 // One physical source per external constant output. Any
                 // subsequent output or internal load starts a fresh source.
-                group.used = cfg.max_tie_fanout;
+                group.used = branch_fanout;
             }
         }
     }
+    // A block can span hundreds of microns. Group its loads and seed
+    // each new tie beside the actual oriented pins, not the block origin.
+    let anchor = |placed: &[Placed], i: u32, t: u32| -> Result<[i64; 2]> {
+        let p = &placed[i as usize];
+        let cell = &design.cells[i as usize];
+        if cell.fixed.is_some() {
+            let master = &model.masters[model.instance_masters[i as usize] as usize];
+            fixed_pin_centre(design, cell, p, &master.pins[t as usize])
+        } else {
+            Ok([p.x + p.width / 2, p.y + p.height / 2])
+        }
+    };
     let mut centroids = HashMap::<String, [i128; 3]>::new();
     let mut loads = model
         .pins
@@ -1082,11 +1107,8 @@ fn split_ties(
     if let Some(placed) = placed {
         let points: Vec<_> = loads
             .iter()
-            .map(|&(i, _, _)| {
-                let p = placed[i as usize];
-                [p.x + p.width / 2, p.y + p.height / 2]
-            })
-            .collect();
+            .map(|&(i, t, _)| anchor(placed, i, t))
+            .collect::<Result<_>>()?;
         let names: Vec<_> = loads
             .iter()
             .map(|&(i, t, _)| {
@@ -1110,7 +1132,7 @@ fn split_ties(
         }
         let group = &mut groups[group];
         let Some(placed) = placed else {
-            if group.used == cfg.max_tie_fanout {
+            if group.used == branch_fanout {
                 pending += 1;
                 group.used = 0;
             }
@@ -1119,10 +1141,10 @@ fn split_ties(
         };
         advance(group)?;
         if group.active != group.binding.net {
-            let p = placed[instance as usize];
+            let [x, y] = anchor(placed, instance, terminal)?;
             let sum = centroids.entry(group.active.clone()).or_default();
-            sum[0] += i128::from(p.x + p.width / 2);
-            sum[1] += i128::from(p.y + p.height / 2);
+            sum[0] += i128::from(x);
+            sum[1] += i128::from(y);
             sum[2] += 1;
             declarations.insert(group.active.clone(), None);
             crate::connections::replace_pin(

@@ -313,10 +313,9 @@ fn targets<'a>(
             let pin = &master.pins[pin as usize];
             if pin.direction != Some(Direction::Input)
                 || pin.use_ != PinUse::Signal
-                || !master
-                    .class
-                    .as_deref()
-                    .is_some_and(|class| class.split_whitespace().next() == Some("CORE"))
+                || !master.class.as_deref().is_some_and(|class| {
+                    matches!(class.split_whitespace().next(), Some("CORE" | "BLOCK"))
+                })
                 || master
                     .class
                     .as_deref()
@@ -747,6 +746,20 @@ pub(super) fn try_insert(
     let work_cap = resources.max_work.max(budget.max_comparisons);
     budget.max_expansions = budget.max_expansions.min(work_cap);
     budget.max_comparisons = budget.max_comparisons.min(work_cap);
+    if prior.is_some()
+        && old.connectivity.masters.iter().any(|m| {
+            m.class
+                .as_deref()
+                .is_some_and(|c| c.split_whitespace().next() == Some("BLOCK"))
+        })
+    {
+        // The ECO attaches local branches to preserved routes. Defer a
+        // costly detour around a hard block to a smaller trial or alternate
+        // site, without exhausting the entire design budget on each retry.
+        budget.max_expansions = budget
+            .max_expansions
+            .min(500_000usize.saturating_mul(plan.operations.len()));
+    }
     account(total_work, budget.max_expansions)?;
     let rejected = |error: &rustroad_core::Error| match error {
         rustroad_core::Error::PinAccess { .. }

@@ -23,9 +23,13 @@ mod diodes;
 mod headroom;
 
 const CHECK_GROUP: usize = 1024;
-const MAX_NETS: usize = 100_000;
+// Match the admitted routed-ID count in Session::open. Individual checks
+// still process at most CHECK_GROUP nets under the aggregate work limit.
+const MAX_NETS: usize = 1_000_000;
 const MAX_FINDINGS_BYTES: usize = 64 << 20;
-const MAX_TOTAL_WORK: usize = 20_000_000_000;
+// Admit the same aggregate work as grouped repair for the larger object
+// budget. Per-net checks, trial counts and round limits remain independent.
+const MAX_TOTAL_WORK: usize = 200_000_000_000;
 const MAX_DIODE_TRIALS_PER_ROUND: usize = 12;
 const MAX_DIODES_PER_ROUND: usize = 512;
 const MAX_JUMPERS_PER_ROUND: usize = 136;
@@ -565,6 +569,11 @@ fn model_path(pdk: Option<AntennaPdk>, request: &CloseAntennaRequest) -> PathBuf
         .unwrap_or_else(|| "builtin:lef".into())
 }
 
+enum Ranking {
+    Export,
+    InPlace { retry: bool },
+}
+
 fn ranked_plan(
     session: &Session,
     prep: &Prepared,
@@ -572,9 +581,15 @@ fn ranked_plan(
     pdk: Option<AntennaPdk>,
     cut_area_model: PathBuf,
     output: PathBuf,
-    retry: bool,
+    ranking: Ranking,
 ) -> Result<Option<GroupRepairPlan>> {
-    let macro_nets = macro_touches(session)?;
+    // Standalone plans retain their historic exclusion. Under the workspace
+    // lock we can check a fully modeled block connection before and after each
+    // edit. Partial and unobserved connections are still excluded.
+    let (retry, macro_nets) = match ranking {
+        Ranking::Export => (false, macro_touches(session)?),
+        Ranking::InPlace { retry } => (retry, BTreeSet::new()),
+    };
     let layers: BTreeMap<_, _> = prep
         .input
         .layers
@@ -685,7 +700,7 @@ pub fn plan_ranked_antenna_groups(
         pdk,
         model_path(pdk, request),
         output,
-        false,
+        Ranking::Export,
     )
 }
 
@@ -745,7 +760,7 @@ impl Closure<'_> {
         // Prune exact offending diode nets on rejection (avoiding redundant
         // binary-search re-routes) and bisect only on indirect/routing conflicts.
         let mut inserted = 0usize;
-        let mut size = MAX_DIODES_PER_ROUND;
+        let mut size = MAX_DIODES_PER_ROUND.min(self.findings.count.saturating_mul(2));
         let mut alternate_sites = false;
         let mut trials = 0usize;
         let trace = std::env::var_os("RUSTROAD_ROUTE_TRACE").is_some();
@@ -926,7 +941,7 @@ impl Closure<'_> {
             self.pdk,
             self.model_path.clone(),
             session.path.clone(),
-            retry,
+            Ranking::InPlace { retry },
         )?
         else {
             return Ok(0);
@@ -952,7 +967,7 @@ impl Closure<'_> {
         let checkpoint = RouteCheckpoint::new(session)?;
         let mut planner = None;
         let mut total = 0;
-        let macro_nets = macro_touches(session)?;
+        let excluded = &self.findings.protected;
         for group in &ranked.groups {
             let mut request = self.antenna.clone();
             request.selected_nets = Some(group.clone());
@@ -965,7 +980,7 @@ impl Closure<'_> {
                 Some(&session.index),
             )?;
             account(&mut self.work, check.stats.work)?;
-            let names = eligible_ranked(&check, &macro_nets, prep);
+            let names = eligible_ranked(&check, excluded, prep);
             if names.is_empty() {
                 continue;
             }

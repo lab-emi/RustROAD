@@ -644,6 +644,39 @@ fn base_history(pin: &lef::PinAntenna, base: Option<(usize, &str)>) -> Option<Ba
     (error.abs() <= i128::from(gate)).then_some(BaseHistory { rank, metal, car })
 }
 
+// A hard block can expose its first port above M1. Its cumulative
+// damage may include buried wiring in addition to the metal on the
+// exposed layer. Accept a single, fully qualified interface only when
+// the declared CAR covers that metal. Carry the entire CAR per gate.
+// Diffusion-only outputs contribute metal, never a gate denominator.
+fn block_history(pin: &lef::PinAntenna, rank: usize, layer: &str) -> Option<BaseHistory> {
+    use PinAntennaKind::{DiffArea, GateArea, MaxAreaCar, PartialMetalArea};
+    if pin
+        .values
+        .iter()
+        .any(|v| v.layer.as_deref() != Some(layer) || v.value <= 0)
+    {
+        return None;
+    }
+    let get = |kind| pin.values.iter().find(|v| v.kind == kind).map(|v| v.value);
+    let metal = get(PartialMetalArea)?;
+    let car = match pin.values.len() {
+        2 if get(DiffArea).is_some() => 0,
+        3 => {
+            let gate = get(GateArea)?;
+            let car = get(MaxAreaCar)?;
+            if i128::from(metal) * i128::from(RATIO_SCALE)
+                > i128::from(gate) * (i128::from(car) + 1)
+            {
+                return None;
+            }
+            car
+        }
+        _ => return None,
+    };
+    Some(BaseHistory { rank, metal, car })
+}
+
 impl PinArea {
     fn at(&self, kind: PinAntennaKind, rank: usize, carry: bool) -> i64 {
         self.values
@@ -789,6 +822,16 @@ fn prepare(
         })
         .map(|m| m.name.as_str())
         .collect();
+    let blocks: std::collections::HashSet<&str> = docs
+        .iter()
+        .flat_map(|d| &d.macros)
+        .filter(|m| {
+            m.class
+                .as_deref()
+                .is_some_and(|s| s.split_whitespace().next() == Some("BLOCK"))
+        })
+        .map(|m| m.name.as_str())
+        .collect();
     let base_layer = tech
         .layers
         .iter()
@@ -800,7 +843,19 @@ fn prepare(
         for p in &d.antenna.pins {
             let is_diode_cell = diode_macros.contains(p.macro_name.as_str()) && p.diff_area > 0;
             let mut unsupported_qualification = p.layer_qualified && p.values.is_empty();
-            let base_history = base_history(p, base_layer).filter(|_| !is_diode_cell);
+            let base_history = base_history(p, base_layer)
+                .or_else(|| {
+                    if !blocks.contains(p.macro_name.as_str()) {
+                        return None;
+                    }
+                    let layer = p.values.first()?.layer.as_deref()?;
+                    let rank = *stack.get(layer)?;
+                    if tech.layers[rank].kind.as_deref() != Some("ROUTING") {
+                        return None;
+                    }
+                    block_history(p, rank, layer)
+                })
+                .filter(|_| !is_diode_cell);
             unsupported_qualification |= base_history.is_none()
                 && p.values.iter().any(|value| {
                     !matches!(
@@ -1464,16 +1519,14 @@ fn evaluate_net(
                 .diffusion
                 .checked_add(d)
                 .ok_or_else(|| Error::Budget("ANTENNA: diffusion area overflow".into()))?;
-            if g > 0 {
-                if let Some(history) = pin_antenna(prep, model, t).and_then(|pin| pin.base_history)
-                {
-                    let rank = prep.positions[layer as usize];
-                    // No base-layer port geometry means the stage cannot be bound.
-                    *qualified |= prep.positions[shapes[first].layer as usize] != history.rank;
-                    if rank == history.rank {
-                        e.internal_metal += i128::from(history.metal);
-                    }
+            if let Some(history) = pin_antenna(prep, model, t).and_then(|pin| pin.base_history) {
+                // Refuse to certify a history detached from its physical port.
+                *qualified |= prep.positions[shapes[first].layer as usize] != history.rank;
+                if prep.positions[layer as usize] == history.rank {
+                    e.internal_metal += i128::from(history.metal);
                 }
+            }
+            if g > 0 {
                 e.gates.push((t, name.clone()));
             }
             if d > 0 {
@@ -1583,6 +1636,7 @@ fn evaluate_net(
                         && component.internal_metal > 0
                         && let Some(history) =
                             pin_antenna(prep, model, *terminal).and_then(|pin| pin.base_history)
+                        && history.rank == prep.positions[layer as usize]
                     {
                         // Never dilute a gate's own damage when gates merge.
                         increment = increment
@@ -2467,7 +2521,7 @@ fn check_prepared(
                 "union perimeter x LEF THICKNESS"
             },
             block_ports: "top-level ports carry no gate or diffusion area",
-            cell_internal_metal: "routing-layer pin port geometry counted; other cell-internal metal not modeled",
+            cell_internal_metal: "routing-layer pin port geometry and supported LEF pin histories counted; other internal metal not modeled",
             checked_layers: prep.checked_layers.clone(),
             rule_free_layers: prep.rule_free_layers.clone(),
             extra_shapes: extra_count,
@@ -3910,6 +3964,43 @@ fn repair_prepared<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn block_history_requires_a_consistent_single_layer_interface() {
+        use PinAntennaKind::{DiffArea, GateArea, MaxAreaCar, PartialMetalArea};
+        let value = |kind, value| lef::PinAntennaValue {
+            kind,
+            value,
+            layer: Some("M2".into()),
+        };
+        let mut pin = lef::PinAntenna {
+            macro_name: "array".into(),
+            pin: "A".into(),
+            gate_area: 2,
+            diff_area: 0,
+            layer_qualified: true,
+            values: vec![
+                value(GateArea, 2),
+                value(PartialMetalArea, 6),
+                value(MaxAreaCar, 4 * RATIO_SCALE),
+            ],
+        };
+        let history = block_history(&pin, 2, "M2").unwrap();
+        assert_eq!(
+            (history.rank, history.metal, history.car),
+            (2, 6, 4 * RATIO_SCALE)
+        );
+        assert!(base_history(&pin, Some((0, "M1"))).is_none());
+        pin.values[2].value = 2 * RATIO_SCALE;
+        assert!(block_history(&pin, 2, "M2").is_none());
+        pin.values = vec![value(DiffArea, 2), value(PartialMetalArea, 6)];
+        let history = block_history(&pin, 2, "M2").unwrap();
+        assert_eq!((history.metal, history.car), (6, 0));
+        pin.values[0].layer = Some("M1".into());
+        assert!(block_history(&pin, 2, "M2").is_none());
+        pin.values[0].layer = None;
+        assert!(block_history(&pin, 2, "M2").is_none());
+    }
+
     #[test]
     fn report_binding_preserves_multiple_gates_on_one_net_layer_and_kind() {
         let first = CheckRow {

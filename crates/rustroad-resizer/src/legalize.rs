@@ -5,7 +5,7 @@ use rusteda_core::names;
 use rustroad_core::connectivity::Master;
 use rustroad_core::{Design, Orientation, Placed, Rect, Row};
 use rustroad_workspace::pdk::PhysicalBundle;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 type Bin = [i64; 2];
 pub(crate) type Access<'a> = dyn Fn(&Master, Orientation, [i64; 2]) -> Result<bool> + 'a;
@@ -51,7 +51,9 @@ pub(crate) struct PlacementEdit {
 #[derive(Clone)]
 pub(crate) struct Legalizer {
     rows: BTreeMap<i64, LegalRow>,
-    positions: BTreeMap<String, CellPosition>,
+    // Site decisions use the ordered rows. Cell positions are queried
+    // by name on every dirty pin and collected in name order at export.
+    positions: rustc_hash::FxHashMap<String, CellPosition>,
     occupancy: BTreeMap<Bin, i128>,
     core: Rect,
     site: [i64; 2],
@@ -99,7 +101,7 @@ fn visit_positions(
     positions: impl Iterator<Item = Placed>,
     mut visit: impl FnMut(String, Placed, Orientation, bool),
 ) -> Result<()> {
-    let fillers: BTreeSet<_> = bundle
+    let fillers: rustc_hash::FxHashSet<_> = bundle
         .generated_fillers
         .iter()
         .map(String::as_str)
@@ -150,7 +152,7 @@ impl Legalizer {
             .collect();
         let mut this = Self {
             rows,
-            positions: BTreeMap::new(),
+            positions: Default::default(),
             occupancy: BTreeMap::new(),
             core: design.core_area,
             site,
@@ -597,7 +599,7 @@ pub(crate) mod tests {
                 (0, make_row(Orientation::N, segments)),
                 (2_000, make_row(Orientation::FS, vec![(-20_000, 20_000)])),
             ]),
-            positions: BTreeMap::new(),
+            positions: Default::default(),
             occupancy: BTreeMap::new(),
             core: Rect {
                 lx: -20_000,

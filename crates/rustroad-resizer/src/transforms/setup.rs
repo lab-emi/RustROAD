@@ -79,6 +79,17 @@ impl History {
     }
 }
 
+// Retry an initial veto with a smaller batch. After sustained progress,
+// if the mean failing endpoint misses by more than a critical window,
+// limit speculation to reduce overlapping timing cones.
+fn narrow_after_veto(checks: &Checks, streak: usize) -> bool {
+    streak >= 2
+        && checks.corners.iter().any(|c| {
+            c.setup_violations != 0
+                && -c.tns_ns > CRITICAL_WINDOW_NS * f64::from(c.setup_violations)
+        })
+}
+
 fn worst(checks: &Checks) -> Option<(usize, f64)> {
     checks
         .corners
@@ -300,7 +311,10 @@ pub(super) fn repair(
         .nets()
         .filter_map(|(_, net)| net.name.map(|n| nl.resolve(n).to_owned()))
         .collect();
-    let mut count = 16;
+    // Score disjoint edits together to amortize legalization and STA.
+    const MAX_BATCH: usize = 24;
+    let mut max_batch = MAX_BATCH;
+    let mut count = max_batch;
     let mut consecutive = 2_usize;
     // A rejected batch consumes a trial but no legalization iteration.
     let (mut sweep, mut start, mut attempts) = (0, 0, 0);
@@ -406,8 +420,11 @@ pub(super) fn repair(
             Ok(false) | Err(Error::Edit(_)) => {
                 legal.rollback_apply(undo);
                 transforms.rollbacks += 1;
+                if narrow_after_veto(checks, accepted.min(consecutive)) {
+                    max_batch = MAX_BATCH / 2;
+                }
                 consecutive = 0;
-                count = history.reject(&keys);
+                count = history.reject(&keys).min(max_batch);
                 continue;
             }
             Err(e) => {
@@ -416,7 +433,7 @@ pub(super) fn repair(
             }
         };
         transforms.setup.accepted += 1;
-        count = (2 * count).min(16);
+        count = (2 * count).min(max_batch);
         record_placements(legalization, &placed);
         for key in keys {
             let stats = &mut transforms.setup;
@@ -468,6 +485,16 @@ mod tests {
             hold: FxHashMap::from_iter([(key, hold)]),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn veto_narrows_only_after_progress_with_a_large_mean_deficit() {
+        let mut checks = sample(-0.6, 0.1);
+        assert!(!narrow_after_veto(&checks, 1));
+        assert!(narrow_after_veto(&checks, 2));
+        checks.corners[0].setup_violations = 2;
+        assert!(!narrow_after_veto(&checks, 2));
+        assert!(!narrow_after_veto(&sample(0.1, 0.1), 3));
     }
 
     #[test]

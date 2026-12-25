@@ -363,34 +363,13 @@ impl Detail<'_> {
                 })
             })
             .collect();
-        let mut cache = HashMap::new();
-        let mut allowed = |c: usize, at: [i64; 2], mirror: bool| {
-            let row = rows
-                .binary_search_by_key(&at[1], |r| r.y)
-                .map_err(|_| rustroad_core::Error::Invalid("candidate outside rows".into()))?;
-            let o = rows[row].orientation.with_mirrored_x(mirror);
-            let id = masters[c];
-            let pins = &self.access.classes[id][o.index()];
-            if pins.is_empty() {
-                return Ok(true);
-            }
-            let key = (id, o, at);
-            if let Some(&ok) = cache.get(&key) {
-                return Ok(ok);
-            }
-            let local = index
-                .as_ref()
-                .and_then(|i| i.window(at, bounds[id][o.index()]))
-                .map(|window| (id, o, window));
-            if local.as_ref().is_some_and(|k| certificates.contains(k)) {
-                return Ok(true);
-            }
+        let probe = |pins: &[CandidatePin], at| -> rustroad_core::Result<bool> {
             let mut ok = checker.pins_accessible_at(pins, at)?;
             // A greedy escape for one terminal can consume a neighbour's
             // only landing. Try bounded alternative orders, always requiring
             // a single simultaneous reservation for the full pin set.
             if !ok && pins.len() > 1 {
-                let mut perm = pins.clone();
+                let mut perm = pins.to_vec();
                 for _ in 0..pins.len().min(4) {
                     perm.rotate_left(1);
                     if checker.pins_accessible_at(&perm, at)? {
@@ -405,6 +384,36 @@ impl Detail<'_> {
                     perm.reverse();
                 }
             }
+            Ok(ok)
+        };
+        let locate = |c: usize, at: [i64; 2], mirror: bool| -> rustroad_core::Result<_> {
+            let row = rows
+                .binary_search_by_key(&at[1], |r| r.y)
+                .map_err(|_| rustroad_core::Error::Invalid("candidate outside rows".into()))?;
+            let o = rows[row].orientation.with_mirrored_x(mirror);
+            Ok((masters[c], o, at))
+        };
+        let window = |id: usize, o: rustroad_core::Orientation, at| {
+            index
+                .as_ref()
+                .and_then(|i| i.window(at, bounds[id][o.index()]))
+                .map(|w| (id, o, w))
+        };
+        let mut cache = HashMap::new();
+        let mut allowed = |c: usize, at: [i64; 2], mirror: bool| {
+            let key @ (id, o, _) = locate(c, at, mirror)?;
+            let pins = &self.access.classes[id][o.index()];
+            if pins.is_empty() {
+                return Ok(true);
+            }
+            if let Some(&ok) = cache.get(&key) {
+                return Ok(ok);
+            }
+            let local = window(id, o, at);
+            if local.as_ref().is_some_and(|k| certificates.contains(k)) {
+                return Ok(true);
+            }
+            let ok = probe(pins, at)?;
             if ok
                 && certificates.len() < 8192
                 && let Some(view) = local
@@ -417,12 +426,57 @@ impl Detail<'_> {
             Ok(ok)
         };
         let work = physical_detail(problem, &mut result.positions, opts, &mut allowed)?;
-        // Moves have been checked individually. Include cells left at
-        // their original legal sites in the final access audit as well.
+        // The placement is now immutable. Speculate only on independent
+        // pin escapes in bounded chunks. Consume answers in instance order,
+        // rechecking the caches before observing even a speculative error.
+        // Earlier positions may have established a translation certificate.
+        use rayon::prelude::*;
         let mut blocked = 0;
-        for (i, &at) in result.positions.iter().enumerate() {
-            if !allowed(i, at, mirrored[i])? {
-                blocked += 1;
+        for (start, chunk) in result.positions.chunks(1024).enumerate() {
+            let check = |(offset, &at): (usize, &[i64; 2])| -> rustroad_core::Result<_> {
+                let i = start * 1024 + offset;
+                let key @ (id, o, _) = locate(i, at, mirrored[i])?;
+                let pins = &self.access.classes[id][o.index()];
+                if pins.is_empty() {
+                    return Ok(None);
+                }
+                if let Some(&ok) = cache.get(&key) {
+                    return Ok(Some((key, None, Ok(ok))));
+                }
+                let local = window(id, o, at);
+                if local.as_ref().is_some_and(|k| certificates.contains(k)) {
+                    return Ok(None);
+                }
+                Ok(Some((key, local, probe(pins, at))))
+            };
+            let replies = chunk
+                .par_iter()
+                .enumerate()
+                .with_min_len(8)
+                .map(check)
+                .collect::<Vec<_>>();
+            for reply in replies {
+                let Some((key, local, answer)) = reply? else {
+                    continue;
+                };
+                if let Some(&ok) = cache.get(&key) {
+                    blocked += usize::from(!ok);
+                    continue;
+                }
+                if local.as_ref().is_some_and(|k| certificates.contains(k)) {
+                    continue;
+                }
+                let ok = answer?;
+                if ok
+                    && certificates.len() < 8192
+                    && let Some(view) = local
+                {
+                    certificates.insert(view);
+                }
+                if cache.len() < 131_072 {
+                    cache.insert(key, ok);
+                }
+                blocked += usize::from(!ok);
             }
         }
         result.work += work;

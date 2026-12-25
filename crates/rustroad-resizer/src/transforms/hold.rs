@@ -77,7 +77,7 @@ impl Planner<'_> {
                 continue;
             };
             let target = Target::Hold(key);
-            let variants = self.buffer_variants(target, self.limits.hold_margin_ns - slack);
+            let mut variants = self.buffer_variants(target, self.limits.hold_margin_ns - slack);
             if variants.is_empty() {
                 continue;
             }
@@ -98,15 +98,69 @@ impl Planner<'_> {
             } else {
                 (&self.generated, budget - out.len())
             };
-            for variant in variants.into_iter().take(count) {
-                out.push(self.named_buffer(
-                    n,
-                    vec![sink.clone()],
-                    cell_origin(at, &self.model.masters[&variant.name]),
-                    variant,
-                    target,
-                    generated,
-                ));
+            // Splitting one short path reduces loading on its siblings.
+            // Delay the shared branch if several endpoints on it need hold
+            // reserve. The trial still checks every sibling and corner.
+            let shared = if matches!(key, SessionNodeKey::Pin(_)) {
+                let mut loads = self.sinks(n);
+                loads.retain(|load| {
+                    (0..self.checks.corners.len()).any(|corner| {
+                        self.checks
+                            .hold
+                            .contains_key(&(corner, SessionNodeKey::Pin(load.pin)))
+                    })
+                });
+                if loads.len() > 1 && loads.len() <= self.default_max_fanout {
+                    let anchor = center(&loads);
+                    let cap = steiner::load_pf(
+                        anchor,
+                        &self.loads(&loads),
+                        self.wire_rate().max(self.stage_cap_per_dbu),
+                    );
+                    variants.sort_by_key(|v| {
+                        self.families.capacity(v) < cap
+                            || v.max_fanout.is_some_and(|f| f < loads.len() as f64)
+                    });
+                    Some((self.sink_pins(&loads), anchor))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            variants.truncate(8);
+            for variant in variants.into_iter() {
+                let mut emit = |pins: Vec<Sink>, anchor| {
+                    out.push(self.named_buffer(
+                        n,
+                        pins,
+                        cell_origin(anchor, &self.model.masters[&variant.name]),
+                        variant,
+                        target,
+                        generated,
+                    ))
+                };
+                if let Some((pins, anchor)) = &shared {
+                    emit(pins.clone(), *anchor);
+                } else {
+                    emit(vec![sink.clone()], at);
+                }
+                if count == 1 || out.len() >= budget {
+                    break;
+                }
+                if shared.is_some() {
+                    out.push(self.named_buffer(
+                        n,
+                        vec![sink.clone()],
+                        cell_origin(at, &self.model.masters[&variant.name]),
+                        variant,
+                        target,
+                        generated,
+                    ));
+                    if out.len() >= budget {
+                        break;
+                    }
+                }
             }
             if out.len() >= budget {
                 break;
