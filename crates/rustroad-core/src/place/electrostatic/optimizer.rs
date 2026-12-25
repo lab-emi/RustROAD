@@ -1,4 +1,5 @@
-//! Fixed-stage projected acceleration with bounded trials and an exact checkpoint.
+//! Projected acceleration with bounded trials and checkpointed termination.
+mod adaptive;
 use super::{
     ElectrostaticConfig, ElectrostaticReport, Failure, Meter, Model, StageReport, density,
     exact_objective, wire,
@@ -95,6 +96,9 @@ pub(super) fn run(
     report: &mut ElectrostaticReport,
     mut capture: Option<&mut super::diagnostics::Capture<'_>>,
 ) -> Result<Output, Failure> {
+    if cfg.overflow_target_milli.is_some() {
+        return adaptive::run(model, density, initial, cfg, meter, report, capture);
+    }
     let n = model.objects();
     let mut x = initial;
     let mut previous = x.clone();

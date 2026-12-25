@@ -2920,3 +2920,48 @@ fn only_resolved_and_analog_nets_accept_multiple_drivers_and_inout() {
     .unwrap();
     f.import().unwrap();
 }
+
+#[test]
+fn automatic_io_replays_as_one_fixed_pass_after_instance_shuffle() {
+    // Includes both literal sources and asymmetric LEF pin rectangles.
+    let mut cfg = config();
+    cfg.placer = Some(rustroad_core::place::PlaceConfig {
+        optimize_io: true,
+        electrostatic: Some(rustroad_core::place::ElectrostaticConfig {
+            overflow_target_milli: Some(70),
+            max_iterations: 6,
+            max_evaluations: 24,
+            max_fillers: 64,
+            workers: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let solve = |text: &str, cfg: &PhysicalConfig| {
+        let f = Fixture::new(text, cfg);
+        f.import().unwrap();
+        place(&f.workspace, "rev1", &limits()).unwrap();
+        let snapshot = read(&f.workspace, &limits()).unwrap();
+        let bundle = snapshot.metadata().physical.as_ref().unwrap();
+        let mut bytes = Vec::new();
+        snapshot.export_def(&mut bytes).unwrap();
+        (
+            bytes,
+            bundle.placement.clone().unwrap(),
+            bundle.config.clone().unwrap(),
+        )
+    };
+    let (definition, report, mut fixed) = solve(LOGIC, &cfg);
+    assert!(report.io_pass.is_some());
+    assert!(fixed.io_plan.is_some());
+    assert_eq!(cfg.placer, fixed.placer);
+    let shuffled = "module chip(input a, output y, output h, output l);\n\
+        BUF b2 (.A(1'b0), .Y(l)); BUF b0 (.A(a), .Y(y)); BUF b1 (.A(1'b1), .Y(h));\nendmodule\n";
+    assert_eq!(definition, solve(shuffled, &cfg).0);
+    fixed.placer.as_mut().unwrap().optimize_io = false;
+    let (replay, single, _) = solve(shuffled, &fixed);
+    assert!(single.io_pass.is_none());
+    assert_eq!(report.work, single.work + report.io_pass.unwrap().work);
+    assert_eq!(report.hpwl_dbu, single.hpwl_dbu);
+    assert_eq!(replay, definition);
+}

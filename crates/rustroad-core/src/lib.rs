@@ -441,7 +441,11 @@ pub fn place_cpu_ref(db: &DesignDb, limits: &Limits) -> Result<Placement> {
     let view = db.lower_cpu_ref();
     let mut cells = Vec::with_capacity(view.ids.len());
     let mut row_index = 0;
-    let mut x = view.rows[0].x_start;
+    let mut x = view
+        .rows
+        .first()
+        .ok_or_else(|| Error::Invalid("placement requires at least one row".into()))?
+        .x_start;
     let mut expansions = 0usize;
     for (id, width) in view.ids.iter().zip(&view.widths) {
         loop {

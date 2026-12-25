@@ -537,6 +537,14 @@ pub fn import_pdk_bounded(
     } else {
         (None, None)
     };
+    // Stabilize generated constant names, tie splits and DEF serialization
+    // before those passes consume the instance stream. Placement itself
+    // uses signal-graph distance, including the generated cells.
+    if config.as_ref().is_some_and(|c| c.placer.is_some()) {
+        netlist
+            .instances
+            .sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    }
     let mut tie_report = None;
     let mut tie_limits = crate::ties::TieLimits::default();
     if parser.max_input_bytes > 16 * 1024 * 1024 {

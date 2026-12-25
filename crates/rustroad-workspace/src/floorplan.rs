@@ -260,7 +260,12 @@ pub fn floorplan_with_limits(
             "input buffering requires an explicit fixed floorplan; derive the base floorplan before applying input_buffer during import",
         ));
     }
-    let (netlist, _) = crate::pdk::read_netlist(&req.netlist, &limits.verilog)?;
+    let (mut netlist, _) = crate::pdk::read_netlist(&req.netlist, &limits.verilog)?;
+    if cfg.placer.is_some() {
+        netlist
+            .instances
+            .sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    }
     trace("netlist parsed");
     let find = |name: &str| {
         tech.macros
@@ -592,6 +597,7 @@ pub fn floorplan_with_limits(
             .filter(|n| n.len() >= 2)
             .collect();
         let problem = PlaceProblem {
+            geometry: Default::default(),
             weights: Vec::new(),
             widths: widths.clone(),
             row_height: sh,

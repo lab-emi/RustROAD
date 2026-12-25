@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Bounded analytic placement (`cpu_ref`, deterministic, single worker).
+//! Bounded analytic placement with deterministic reductions.
 //!
 //! * **Global placement.** Bound-to-bound quadratic wirelength over cell
-//!   centres with the I/O pins as fixed anchors, solved per axis by
+//!   pins with the I/O pins as fixed anchors, solved per axis by
 //!   Jacobi-preconditioned conjugate gradient in f64. After each solve the
 //!   cells are spread by recursive area bisection over the free row intervals
 //!   (capacity-proportional cuts, alternating axes); the spread positions
 //!   become pseudo-net anchors of growing weight for the next solve.
+//!   Optional electrostatic refinement uses smooth wirelength and a
+//!   density field on a grid, retaining the legal baseline for rollback.
 //! * **Legalization.** Cells sorted by target x are packed greedily into the
 //!   free intervals between reserved taps (one frontier per interval), each at
 //!   the minimum-displacement legal site.
@@ -53,7 +55,33 @@ pub struct Interval {
     pub lx: i64,
     pub ux: i64,
 }
+/// Offsets from cell centres in the unflipped master, in net and pin order.
+/// An empty table is the explicit cell-centre model for geometry-free inputs.
+#[derive(Clone, Debug, Default)]
+pub struct PinGeometry {
+    pub offsets: Vec<Vec<[i64; 2]>>,
+    /// Actual row lower edges and orientations, including fully obstructed rows.
+    pub rows: Vec<(i64, crate::Orientation)>,
+}
+impl PinGeometry {
+    fn offset(&self, k: usize, j: usize) -> [i64; 2] {
+        self.offsets.get(k).map_or([0, 0], |net| net[j])
+    }
+
+    fn flipped(&self, y: i64) -> bool {
+        let r = self.rows.partition_point(|(at, _)| *at < y);
+        let row = match (
+            r.checked_sub(1).and_then(|i| self.rows.get(i)),
+            self.rows.get(r),
+        ) {
+            (Some(a), Some(b)) if a.0.abs_diff(y) <= b.0.abs_diff(y) => Some(a),
+            (prev, next) => next.or(prev),
+        };
+        row.is_some_and(|(_, orientation)| *orientation == crate::Orientation::FS)
+    }
+}
 pub struct PlaceProblem {
+    pub geometry: PinGeometry,
     /// Cell widths (DBU); every cell is one row high.
     pub widths: Vec<i64>,
     pub row_height: i64,
@@ -71,6 +99,46 @@ pub struct PlaceProblem {
 /// Largest net weight (milli-units): 16x the default.
 pub const MAX_NET_WEIGHT: u32 = 16_000;
 impl PlaceProblem {
+    fn offset_at(&self, k: usize, j: usize, y: i64) -> [i64; 2] {
+        let [dx, dy] = self.geometry.offset(k, j);
+        [
+            dx,
+            if dy != 0 && self.geometry.flipped(y) {
+                -dy
+            } else {
+                dy
+            },
+        ]
+    }
+    fn pin_at(&self, k: usize, j: usize, positions: &[[i64; 2]]) -> [i64; 2] {
+        match self.nets[k][j] {
+            PinRef::Fixed(p) => p,
+            PinRef::Cell(c) => {
+                let [x, y] = positions[c as usize];
+                let [dx, dy] = self.offset_at(k, j, y);
+                [
+                    x + self.widths[c as usize] / 2 + dx,
+                    y + self.row_height / 2 + dy,
+                ]
+            }
+        }
+    }
+
+    fn net_hpwl(&self, k: usize, positions: &[[i64; 2]]) -> u64 {
+        if self.nets[k].len() < 2 {
+            return 0;
+        }
+        let (mut lo, mut hi) = ([i64::MAX; 2], [i64::MIN; 2]);
+        for j in 0..self.nets[k].len() {
+            let at = self.pin_at(k, j, positions);
+            for d in 0..2 {
+                lo[d] = lo[d].min(at[d]);
+                hi[d] = hi[d].max(at[d]);
+            }
+        }
+        hi[0].abs_diff(lo[0]).saturating_add(hi[1].abs_diff(lo[1]))
+    }
+
     /// Weight of net `k` in milli-units (1000 when unweighted).
     fn weight(&self, k: usize) -> u32 {
         self.weights.get(k).copied().unwrap_or(1000)
@@ -88,7 +156,7 @@ pub struct PlaceConfig {
     /// Nets with more pins are ignored by the wirelength model.
     #[serde(default = "default_max_net_pins")]
     pub max_net_pins: usize,
-    /// Unseeded numerical target prototype; omission preserves the legacy path.
+    /// Unseeded numerical refinement; omission preserves the legacy path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub electrostatic: Option<ElectrostaticConfig>,
     /// Legalize every cell whose modelled nets join it only to fixed pins
@@ -178,7 +246,7 @@ impl Default for PlaceLimits {
 }
 #[derive(Clone, Debug)]
 pub struct PlaceResult {
-    /// Present only for the explicitly requested numerical prototype.
+    /// Present only for the explicitly requested numerical solver.
     pub electrostatic: Option<ElectrostaticReport>,
     /// Lower-left corner of every cell (DBU).
     pub positions: Vec<[i64; 2]>,
@@ -254,63 +322,22 @@ impl Work {
     }
 }
 
-/// Centre-to-centre half-perimeter wirelength of lower-left positions.
+/// Pin-to-pin half-perimeter wirelength of lower-left positions in DBU.
 pub fn hpwl(problem: &PlaceProblem, positions: &[[i64; 2]]) -> u64 {
-    let mut total = 0u64;
-    for net in &problem.nets {
-        if net.len() < 2 {
-            continue;
-        }
-        let (mut x0, mut x1, mut y0, mut y1) = (i64::MAX, i64::MIN, i64::MAX, i64::MIN);
-        for p in net {
-            let [x, y] = match *p {
-                PinRef::Cell(c) => {
-                    let c = c as usize;
-                    [
-                        positions[c][0] + problem.widths[c] / 2,
-                        positions[c][1] + problem.row_height / 2,
-                    ]
-                }
-                PinRef::Fixed(f) => f,
-            };
-            x0 = x0.min(x);
-            x1 = x1.max(x);
-            y0 = y0.min(y);
-            y1 = y1.max(y);
-        }
-        total = total.saturating_add((x1 - x0) as u64 + (y1 - y0) as u64);
-    }
-    total
+    (0..problem.nets.len())
+        .map(|k| problem.net_hpwl(k, positions))
+        .fold(0, u64::saturating_add)
 }
 
 /// `hpwl` with every net multiplied by its milli-unit weight.
 pub fn weighted_hpwl(problem: &PlaceProblem, positions: &[[i64; 2]]) -> u64 {
-    let mut total = 0u64;
-    for (k, net) in problem.nets.iter().enumerate() {
-        if net.len() < 2 {
-            continue;
-        }
-        let (mut x0, mut x1, mut y0, mut y1) = (i64::MAX, i64::MIN, i64::MAX, i64::MIN);
-        for p in net {
-            let [x, y] = match *p {
-                PinRef::Cell(c) => {
-                    let c = c as usize;
-                    [
-                        positions[c][0] + problem.widths[c] / 2,
-                        positions[c][1] + problem.row_height / 2,
-                    ]
-                }
-                PinRef::Fixed(f) => f,
-            };
-            x0 = x0.min(x);
-            x1 = x1.max(x);
-            y0 = y0.min(y);
-            y1 = y1.max(y);
-        }
-        let h = (x1 - x0) as u64 + (y1 - y0) as u64;
-        total = total.saturating_add(h.saturating_mul(u64::from(problem.weight(k))));
-    }
-    total
+    (0..problem.nets.len())
+        .map(|k| {
+            problem
+                .net_hpwl(k, positions)
+                .saturating_mul(u64::from(problem.weight(k)))
+        })
+        .fold(0, u64::saturating_add)
 }
 
 /// Symmetric sparse system A x = b over movable cells (one axis).
@@ -334,17 +361,19 @@ impl System {
             (Some(i), Some(j)) if i != j => {
                 self.diag[i] += w;
                 self.diag[j] += w;
+                self.b[i] += w * (fb - fa);
+                self.b[j] += w * (fa - fb);
                 self.off.push((i as u32, j as u32, -w));
                 self.off.push((j as u32, i as u32, -w));
             }
             (Some(_), Some(_)) => {}
             (Some(i), None) => {
                 self.diag[i] += w;
-                self.b[i] += w * fb;
+                self.b[i] += w * (fb - fa);
             }
             (None, Some(j)) => {
                 self.diag[j] += w;
-                self.b[j] += w * fa;
+                self.b[j] += w * (fa - fb);
             }
             (None, None) => {}
         }
@@ -472,13 +501,16 @@ fn quadratic(
             }
             work.add(p as u64)?;
             let net_weight = f64::from(problem.weight(k)) / 1000.0;
-            let coord = |r: &PinRef| -> (Option<usize>, f64) {
+            let coord = |(j, r): (usize, &PinRef)| -> (Option<usize>, f64, f64) {
                 match *r {
-                    PinRef::Cell(c) => (Some(c as usize), pos[c as usize][axis]),
-                    PinRef::Fixed(f) => (None, f[axis] as f64),
+                    PinRef::Cell(c) => {
+                        let offset = problem.geometry.offset(k, j)[axis] as f64;
+                        (Some(c as usize), pos[c as usize][axis] + offset, offset)
+                    }
+                    PinRef::Fixed(f) => (None, f[axis] as f64, f[axis] as f64),
                 }
             };
-            let pins: Vec<(Option<usize>, f64)> = net.iter().map(coord).collect();
+            let pins: Vec<_> = net.iter().enumerate().map(coord).collect();
             let (mut lo, mut hi) = (0usize, 0usize);
             for (i, q) in pins.iter().enumerate() {
                 if q.1 < pins[lo].1 || (q.1 == pins[lo].1 && i < lo) {
@@ -495,7 +527,7 @@ fn quadratic(
             let mut link = |i: usize, j: usize| {
                 let (a, b) = (pins[i], pins[j]);
                 let w = scale / (a.1 - b.1).abs().max(eps);
-                sys.spring(a.0, a.1, b.0, b.1, w);
+                sys.spring(a.0, a.2, b.0, b.2, w);
             };
             link(lo, hi);
             for k in 0..p {
@@ -893,23 +925,6 @@ fn detailed(
             }
         }
     }
-    let net_hpwl = |pos: &[[i64; 2]], k: u32| -> u64 {
-        let (mut x0, mut x1, mut y0, mut y1) = (i64::MAX, i64::MIN, i64::MAX, i64::MIN);
-        for p in &problem.nets[k as usize] {
-            let [x, y] = match *p {
-                PinRef::Cell(c) => [
-                    pos[c as usize][0] + problem.widths[c as usize] / 2,
-                    pos[c as usize][1] + problem.row_height / 2,
-                ],
-                PinRef::Fixed(f) => f,
-            };
-            x0 = x0.min(x);
-            x1 = x1.max(x);
-            y0 = y0.min(y);
-            y1 = y1.max(y);
-        }
-        (x1 - x0) as u64 + (y1 - y0) as u64
-    };
     // Weighted (milli-unit) HPWL; with no weights every net counts 1000x,
     // which orders moves exactly like the unweighted sum.
     let cost = |pos: &[[i64; 2]], cells: &[usize], work: &mut Work| -> Result<u64> {
@@ -923,7 +938,9 @@ fn detailed(
         for &k in &ks {
             work.add(problem.nets[k as usize].len() as u64)?;
             total = total.saturating_add(
-                net_hpwl(pos, k).saturating_mul(u64::from(problem.weight(k as usize))),
+                problem
+                    .net_hpwl(k as usize, pos)
+                    .saturating_mul(u64::from(problem.weight(k as usize))),
             );
         }
         Ok(total)
@@ -1037,23 +1054,26 @@ fn detailed(
             for &k in &nets_of[c] {
                 work.add(problem.nets[k as usize].len() as u64)?;
                 let (mut x0, mut x1, mut y0, mut y1) = (i64::MAX, i64::MIN, i64::MAX, i64::MIN);
-                for p in &problem.nets[k as usize] {
-                    let [x, y] = match *p {
-                        PinRef::Cell(o) if o as usize == c => continue,
-                        PinRef::Cell(o) => [
-                            pos[o as usize][0] + problem.widths[o as usize] / 2,
-                            pos[o as usize][1] + problem.row_height / 2,
-                        ],
-                        PinRef::Fixed(f) => f,
-                    };
+                let k = k as usize;
+                let (mut own_lo, mut own_hi) = ([i64::MAX; 2], [i64::MIN; 2]);
+                for (j, p) in problem.nets[k].iter().enumerate() {
+                    if *p == PinRef::Cell(c as u32) {
+                        let off = problem.offset_at(k, j, pos[c][1]);
+                        for d in 0..2 {
+                            own_lo[d] = own_lo[d].min(off[d]);
+                            own_hi[d] = own_hi[d].max(off[d]);
+                        }
+                        continue;
+                    }
+                    let [x, y] = problem.pin_at(k, j, pos);
                     x0 = x0.min(x);
                     x1 = x1.max(x);
                     y0 = y0.min(y);
                     y1 = y1.max(y);
                 }
                 if x0 <= x1 {
-                    xs.extend([x0, x1]);
-                    ys.extend([y0, y1]);
+                    xs.extend([x0.saturating_sub(own_lo[0]), x1.saturating_sub(own_hi[0])]);
+                    ys.extend([y0.saturating_sub(own_lo[1]), y1.saturating_sub(own_hi[1])]);
                 }
             }
             if xs.is_empty() {
@@ -1267,6 +1287,18 @@ fn validate(problem: &PlaceProblem, config: &PlaceConfig, limits: &PlaceLimits) 
         || problem.site <= 0
         || problem.gap < 0
         || problem.intervals.is_empty()
+        || !problem.geometry.rows.windows(2).all(|w| w[0].0 < w[1].0)
+        || (!problem.geometry.offsets.is_empty()
+            && (problem.geometry.offsets.len() != problem.nets.len()
+                || problem
+                    .geometry
+                    .offsets
+                    .iter()
+                    .zip(&problem.nets)
+                    .any(|(offsets, net)| {
+                        offsets.len() != net.len()
+                            || offsets.iter().flatten().any(|d| d.unsigned_abs() > 1 << 52)
+                    })))
         || problem
             .widths
             .iter()
@@ -1572,6 +1604,7 @@ fn place_anchored(
     let n = problem.widths.len();
     let (fixed, free): (Vec<usize>, Vec<usize>) = (0..n).partition(|&c| anchors[c].is_some());
     let sub = PlaceProblem {
+        geometry: Default::default(),
         widths: fixed.iter().map(|&c| problem.widths[c]).collect(),
         row_height: problem.row_height,
         site: problem.site,
@@ -1607,6 +1640,7 @@ fn place_anchored(
         }
         let mut nets = Vec::new();
         let mut weights = Vec::new();
+        let mut offsets = Vec::new();
         for (k, net) in problem.nets.iter().enumerate() {
             work.add(net.len() as u64 + 1)?;
             if net
@@ -1623,11 +1657,18 @@ fn place_anchored(
                     })
                     .collect(),
             );
+            if !problem.geometry.offsets.is_empty() {
+                offsets.push(problem.geometry.offsets[k].clone());
+            }
             if !problem.weights.is_empty() {
                 weights.push(problem.weights[k]);
             }
         }
         let reduced = PlaceProblem {
+            geometry: PinGeometry {
+                offsets,
+                rows: problem.geometry.rows.clone(),
+            },
             widths: free.iter().map(|&c| problem.widths[c]).collect(),
             row_height: problem.row_height,
             site: problem.site,
@@ -1716,11 +1757,6 @@ pub fn place_in_region_with_device(
 pub(crate) fn baseline_legacy_config(config: &PlaceConfig) -> PlaceConfig {
     let mut legacy = config.clone();
     legacy.electrostatic = None;
-    if config.optimize_io {
-        legacy.detailed_passes = 0;
-        legacy.global_iterations = legacy.global_iterations.min(6);
-        legacy.cg_iterations = legacy.cg_iterations.min(60);
-    }
     legacy
 }
 fn place_dispatch(
@@ -1739,6 +1775,30 @@ fn place_dispatch(
     let baseline = place_legacy(problem, &legacy, &limits)?;
     electrostatic::refine_with_device(problem, config, &limits, baseline, core, device)
 }
+fn initial_centres(problem: &PlaceProblem) -> Result<([f64; 4], Vec<[f64; 2]>)> {
+    let n = problem.widths.len();
+    let bounds = electrostatic::interval_region(problem)?;
+    let region = [
+        bounds.lx as f64,
+        bounds.ly as f64,
+        bounds.ux as f64,
+        bounds.uy as f64,
+    ];
+    let centre = [(region[0] + region[2]) / 2.0, (region[1] + region[3]) / 2.0];
+    // Deterministic small initial jitter by index breaks the all-coincident start.
+    let pos: Vec<[f64; 2]> = (0..n)
+        .map(|i| {
+            let k = (i as f64 * 0.618_033_988_75).fract() - 0.5;
+            let l = (i as f64 * 0.414_213_562_37).fract() - 0.5;
+            [
+                centre[0] + k * problem.site as f64,
+                centre[1] + l * problem.site as f64,
+            ]
+        })
+        .collect();
+    Ok((region, pos))
+}
+
 fn place_legacy(
     problem: &PlaceProblem,
     config: &PlaceConfig,
@@ -1781,24 +1841,7 @@ fn place_legacy(
     } else {
         Vec::new()
     };
-    let region = [
-        problem.intervals.iter().map(|v| v.lx).min().unwrap() as f64,
-        problem.intervals.iter().map(|v| v.y).min().unwrap() as f64,
-        problem.intervals.iter().map(|v| v.ux).max().unwrap() as f64,
-        (problem.intervals.iter().map(|v| v.y).max().unwrap() + problem.row_height) as f64,
-    ];
-    let centre = [(region[0] + region[2]) / 2.0, (region[1] + region[3]) / 2.0];
-    // Deterministic small initial jitter by index breaks the all-coincident start.
-    let mut pos: Vec<[f64; 2]> = (0..n)
-        .map(|i| {
-            let k = (i as f64 * 0.618_033_988_75).fract() - 0.5;
-            let l = (i as f64 * 0.414_213_562_37).fract() - 0.5;
-            [
-                centre[0] + k * problem.site as f64,
-                centre[1] + l * problem.site as f64,
-            ]
-        })
-        .collect();
+    let (region, mut pos) = initial_centres(problem)?;
     let mut rows: Vec<(i64, Vec<(i64, i64)>)> = Vec::new();
     for v in &problem.intervals {
         match rows.last_mut() {
@@ -1920,6 +1963,7 @@ mod tests {
         }
         nets.push(vec![PinRef::Cell(n as u32 - 1), PinRef::Fixed([width, 50])]);
         PlaceProblem {
+            geometry: Default::default(),
             weights: Vec::new(),
             widths: vec![20; n],
             row_height: 100,
@@ -1951,6 +1995,7 @@ mod tests {
             })
             .collect();
         let p = PlaceProblem {
+            geometry: Default::default(),
             weights: Vec::new(),
             widths: vec![20],
             row_height: 100,
@@ -1991,6 +2036,7 @@ mod tests {
             .collect();
         seeds.push(None);
         let p = PlaceProblem {
+            geometry: Default::default(),
             weights: Vec::new(),
             widths,
             row_height: 100,
@@ -2050,6 +2096,7 @@ mod tests {
         // seeded repeater next to the driver. `local_detail` keeps it inside
         // its move window: the short sink wire the repair round sized.
         let p = PlaceProblem {
+            geometry: Default::default(),
             weights: Vec::new(),
             widths: vec![20],
             row_height: 100,
@@ -2128,6 +2175,7 @@ mod tests {
         check_legal(&p, &heavy.positions).unwrap();
         let one = |pos: &[[i64; 2]]| {
             let only = PlaceProblem {
+                geometry: Default::default(),
                 weights: Vec::new(),
                 widths: p.widths.clone(),
                 row_height: p.row_height,
@@ -2227,6 +2275,7 @@ mod tests {
     fn spacing_applies_within_an_interval_not_across_a_narrower_tap() {
         // Intervals [0,100) and [130,230) around a 3-site tap; gap is 4 sites.
         let p = PlaceProblem {
+            geometry: Default::default(),
             weights: Vec::new(),
             widths: vec![20; 3],
             row_height: 100,
@@ -2257,6 +2306,7 @@ mod tests {
         // Rows 0-1 fit 15 cells of 50, so 5 cells (250) must go up into 210:
         // the 40 of whole-cell overflow used to be sent into the macro.
         let p = PlaceProblem {
+            geometry: Default::default(),
             weights: Vec::new(),
             widths: vec![40; 20],
             row_height: 100,
@@ -2324,6 +2374,7 @@ mod tests {
     fn long_row_gap_search_stays_local_and_keeps_an_optimal_placement() {
         let n = 5000usize;
         let problem = PlaceProblem {
+            geometry: Default::default(),
             widths: vec![10; n],
             row_height: 20,
             site: 10,
@@ -2399,6 +2450,7 @@ mod tests {
             }
         }
         let problem = PlaceProblem {
+            geometry: Default::default(),
             weights: Vec::new(),
             widths: vec![20; chain + ties],
             row_height: 100,
@@ -2480,6 +2532,7 @@ mod tests {
     #[test]
     fn carving_keeps_the_gap_and_the_site_grid() {
         let p = PlaceProblem {
+            geometry: Default::default(),
             weights: Vec::new(),
             widths: vec![20, 20],
             row_height: 100,

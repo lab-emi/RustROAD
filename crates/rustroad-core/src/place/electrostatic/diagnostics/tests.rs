@@ -114,6 +114,7 @@ fn problem() -> PlaceProblem {
     }
     nets.push(vec![PinRef::Cell(19), PinRef::Fixed([1000, 350])]);
     PlaceProblem {
+        geometry: Default::default(),
         widths: vec![20; 20],
         row_height: 100,
         site: 10,

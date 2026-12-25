@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct Diode {
     master: Master,
     pin: String,
+    contact: [i64; 2],
 }
 
 impl Diode {
@@ -63,8 +64,16 @@ impl Diode {
                 ),
             ));
         }
+        let contact = physical::pin_bounds(pin)
+            .map_or(master.size.map(|s| s / 2), |[lx, ly, ux, uy]| {
+                [lx.midpoint(ux), ly.midpoint(uy)]
+            });
         let pin = pin.name.clone();
-        Ok(Some(Self { master, pin }))
+        Ok(Some(Self {
+            master,
+            pin,
+            contact,
+        }))
     }
 }
 
@@ -141,11 +150,63 @@ fn free_slots(
     Ok(slots)
 }
 
+struct SiteSearch {
+    anchor: [i64; 2],
+    size: [i64; 2],
+    contact: [i64; 2],
+    can_flip: bool,
+    pitch: i64,
+    radius: u64,
+}
+
+impl SiteSearch {
+    /// Preserve the original nearest-site preference on the first attempt.
+    /// On a failed batch, exclude its first choice and measure the distance
+    /// from the actual diode contact to the receiving pin on either row.
+    fn nearest(&self, slots: &[Slot], exclude: Option<[i64; 2]>) -> Option<(i64, i64, usize)> {
+        let [width, height] = self.size;
+        let mut best = None;
+        for (index, slot) in slots.iter().enumerate() {
+            let flipped = slot.orientation == Orientation::FS;
+            if slot.hi - slot.lo < width || (flipped && !self.can_flip) {
+                continue;
+            }
+            let [dx, dy] = if exclude.is_some() {
+                let [x, y] = self.contact;
+                [x, if flipped { height - y } else { y }]
+            } else {
+                [width / 2, 0]
+            };
+            let left = self.anchor[0]
+                .saturating_sub(dx)
+                .clamp(slot.lo, slot.hi - width);
+            let floor = slot.lo + (left - slot.lo).div_euclid(self.pitch) * self.pitch;
+            let ceil = (floor + self.pitch).min(slot.hi - width);
+            for x in [floor, ceil] {
+                let y = slot.y;
+                // Keep the original geometric admission radius on retries.
+                let distance =
+                    (x + width / 2).abs_diff(self.anchor[0]) + y.abs_diff(self.anchor[1]);
+                if distance > self.radius || exclude == Some([x, y]) {
+                    continue;
+                }
+                let cost = (x + dx).abs_diff(self.anchor[0]) + (y + dy).abs_diff(self.anchor[1]);
+                let key = (cost, y, x, index);
+                if best.is_none_or(|old| key < old) {
+                    best = Some(key);
+                }
+            }
+        }
+        best.map(|(_, y, x, index)| (x, y, index))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn place_at(
     slots: &mut Vec<Slot>,
     anchor: [i64; 2],
     diode: &Diode,
+    alternate: bool,
     site_width: i64,
     gap: i64,
     dbu: u32,
@@ -154,36 +215,24 @@ fn place_at(
 ) -> Result<Option<[i64; 2]>> {
     charge_work(work, slots.len(), limits.max_work)?;
     let width = diode.master.size[0];
-    let can_flip = diode.master.symmetry.iter().any(|symmetry| symmetry == "X");
-    let mut best = None;
-    let mut fallback = None;
-    let primary_radius = 16 * u64::from(dbu);
-    let fallback_radius = 40 * u64::from(dbu);
-    for (index, slot) in slots.iter().enumerate() {
-        if slot.hi - slot.lo < width || (slot.orientation == Orientation::FS && !can_flip) {
-            continue;
-        }
-        let left = anchor[0]
-            .saturating_sub(width / 2)
-            .clamp(slot.lo, slot.hi - width);
-        let floor = slot.lo + (left - slot.lo).div_euclid(site_width) * site_width;
-        let ceil = (floor + site_width).min(slot.hi - width);
-        for x in [floor, ceil] {
-            let distance = (x + width / 2).abs_diff(anchor[0]) + slot.y.abs_diff(anchor[1]);
-            // Prefer a nearby receiver's fabrication component.
-            let key = (distance, slot.y, x, index);
-            if distance <= primary_radius && best.is_none_or(|old| key < old) {
-                best = Some(key);
-            } else if best.is_none()
-                && distance <= fallback_radius
-                && fallback.is_none_or(|old| key < old)
-            {
-                fallback = Some(key);
-            }
-        }
-    }
-    let Some((_, y, x, index)) = best.or(fallback) else {
+    let search = SiteSearch {
+        anchor,
+        size: diode.master.size,
+        contact: diode.contact,
+        can_flip: diode.master.symmetry.iter().any(|symmetry| symmetry == "X"),
+        pitch: site_width,
+        radius: 40 * u64::from(dbu),
+    };
+    let Some(first) = search.nearest(slots, None) else {
         return Ok(None);
+    };
+    let (x, y, index) = if alternate {
+        charge_work(work, slots.len(), limits.max_work)?;
+        search
+            .nearest(slots, Some([first.0, first.1]))
+            .unwrap_or(first)
+    } else {
+        first
     };
     let mut slot = slots.swap_remove(index);
     if slot.lo < x - gap {
@@ -480,6 +529,7 @@ pub(super) fn try_insert(
     limits: &Limits,
     resources: &ResourceLimits,
     count_limit: usize,
+    alternate_sites: bool,
     headroom: &headroom::Headroom,
     denied: &mut BTreeSet<String>,
     total_work: &mut usize,
@@ -531,6 +581,7 @@ pub(super) fn try_insert(
             &mut slots,
             target.anchor,
             diode,
+            alternate_sites,
             d.site.width,
             gap,
             d.units_per_micron,
@@ -737,6 +788,48 @@ pub(super) fn try_insert(
 mod tests {
     use super::*;
     use rustroad_core::connectivity::Connection;
+
+    #[test]
+    fn alternate_site_uses_oriented_pin_and_preserves_bounds() {
+        let slots = [
+            Slot {
+                lo: 0,
+                hi: 60,
+                y: 0,
+                orientation: Orientation::N,
+            },
+            Slot {
+                lo: 0,
+                hi: 60,
+                y: 20,
+                orientation: Orientation::FS,
+            },
+            Slot {
+                lo: 0,
+                hi: 10,
+                y: 40,
+                orientation: Orientation::N,
+            },
+        ];
+        let mut search = SiteSearch {
+            anchor: [22, 37],
+            size: [20, 20],
+            contact: [2, 3],
+            can_flip: true,
+            pitch: 10,
+            radius: 40,
+        };
+        assert_eq!(search.nearest(&slots, None), Some((10, 20, 1)));
+        assert_eq!(search.nearest(&slots, Some([10, 20])), Some((20, 20, 1)));
+        search.can_flip = false;
+        assert_eq!(search.nearest(&slots, None), Some((10, 0, 0)));
+        search.radius = 30;
+        assert_eq!(search.nearest(&slots, Some([10, 0])), None);
+        search.can_flip = true;
+        search.anchor = [22, 15];
+        // The flipped row's contact is at 37. The unflipped one is at 3.
+        assert_eq!(search.nearest(&slots, Some([10, 20])), Some((20, 0, 0)));
+    }
 
     #[test]
     fn inserted_diode_preserves_only_its_escape_with_rail_tie_drivers() {

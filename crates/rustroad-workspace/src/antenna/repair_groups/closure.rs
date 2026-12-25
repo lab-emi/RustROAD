@@ -746,6 +746,7 @@ impl Closure<'_> {
         // binary-search re-routes) and bisect only on indirect/routing conflicts.
         let mut inserted = 0usize;
         let mut size = MAX_DIODES_PER_ROUND;
+        let mut alternate_sites = false;
         let mut trials = 0usize;
         let trace = std::env::var_os("RUSTROAD_ROUTE_TRACE").is_some();
         while trials < MAX_DIODE_TRIALS_PER_ROUND
@@ -764,6 +765,7 @@ impl Closure<'_> {
                 self.limits,
                 &self.request.resources,
                 try_size,
+                alternate_sites,
                 &self.headroom,
                 &mut denied,
                 &mut self.work,
@@ -776,9 +778,16 @@ impl Closure<'_> {
                     }
                 } else {
                     size = (try_size / 2).max(1);
+                    // Each finding generates at most two targets. While the
+                    // smaller batch still fits all of them, bisecting alone
+                    // would repeat an identical rejected placement. Spend
+                    // one of the existing trials on alternate legal sites.
+                    alternate_sites =
+                        !alternate_sites && size >= self.findings.count.saturating_mul(2);
                 }
                 continue;
             };
+            alternate_sites = false;
             let trial_count = trial.count;
             let trial_bundle = bundle(&trial.metadata)?;
             let state = route_state(&trial.metadata)?;

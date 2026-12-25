@@ -95,15 +95,16 @@ impl GpuWaPlan {
             if net.len() < 2 || net.len() > model.max_net_pins {
                 continue;
             }
-            for pin in net {
+            for (j, pin) in net.iter().enumerate() {
                 match *pin {
                     super::super::PinRef::Cell(c) => {
                         if (c as usize) >= model.real {
                             return Err(Failure::Numerical("pin_index"));
                         }
                         pin_cell.push(c);
-                        pin_ox.push(0.0);
-                        pin_oy.push(0.0);
+                        let [dx, dy] = model.problem.geometry.offset(k, j);
+                        pin_ox.push(dx as f64 / scale);
+                        pin_oy.push(dy as f64 / scale);
                     }
                     super::super::PinRef::Fixed(p) => {
                         let rel = model.domain.relative(p)?;
@@ -189,8 +190,8 @@ fn chunk(model: &Model<'_>, positions: &[[f64; 2]], gamma: f64, out: &mut Chunk)
         for dimension in [0, 1] {
             let (values, deriv, scratch) = (&mut out.values, &mut out.deriv, &mut out.scratch);
             let mut evaluate = || {
-                for (value, pin) in values.iter_mut().zip(net) {
-                    *value = model.pin(*pin, positions)?[dimension];
+                for (j, value) in values[..net.len()].iter_mut().enumerate() {
+                    *value = model.pin(k, j, positions)?[dimension];
                 }
                 axis_with(
                     &values[..net.len()],

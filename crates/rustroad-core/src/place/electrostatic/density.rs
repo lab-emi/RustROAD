@@ -142,7 +142,7 @@ struct Weights {
     x: Vec<AxisWeight>,
     y: Vec<AxisWeight>,
     /// Per object: x length, y length.
-    lengths: Vec<[u8; 2]>,
+    lengths: Vec<[u16; 2]>,
     failure: Option<(usize, Failure)>,
     /// First object of the range whose adjoint force is not finite.
     adjoint: Option<usize>,
@@ -158,10 +158,10 @@ fn weights(bodies: &[Body], positions: &[[f64; 2]], grid: &Grid, out: &mut Weigh
         let axes = axis(position[0], body.width, grid.nx, grid.hx, &mut out.x)
             .and_then(|_| axis(position[1], body.height, grid.ny, grid.hy, &mut out.y));
         match axes {
-            // Axis lengths are at most 64 (the grid side) by construction.
+            // Axis lengths are at most 256 (the grid side) by construction.
             Ok(_) => out
                 .lengths
-                .push([(out.x.len() - x0) as u8, (out.y.len() - y0) as u8]),
+                .push([(out.x.len() - x0) as u16, (out.y.len() - y0) as u16]),
             Err(failure) => {
                 out.failure = Some((i, failure));
                 break;
@@ -173,10 +173,25 @@ fn weights(bodies: &[Body], positions: &[[f64; 2]], grid: &Grid, out: &mut Weigh
 fn axis_bound(extent: f64, step: f64, bins: usize) -> usize {
     ((extent / step).ceil() as usize + 3).min(bins)
 }
+pub(super) fn weight_bytes(width: f64, height: f64, grid: &Grid) -> u64 {
+    let count = axis_bound(width, grid.hx, grid.nx) + axis_bound(height, grid.hy, grid.ny) + 2;
+    (count * std::mem::size_of::<AxisWeight>() + std::mem::size_of::<[u16; 2]>()) as u64
+}
 pub(super) fn interaction_bound(width: f64, height: f64, grid: &Grid) -> usize {
     axis_bound(width, grid.hx, grid.nx) * axis_bound(height, grid.hy, grid.ny)
 }
+pub(super) fn grid_side(cells: usize) -> usize {
+    match cells {
+        0..512 => 64,
+        512..4096 => 128,
+        _ => 256,
+    }
+}
+
 pub(super) struct Density {
+    real: usize,
+    /// Fraction of movable charge above target, before depositing fillers.
+    pub overflow: f64,
     pub grid: Grid,
     pub capacity: Vec<f64>,
     mass: Vec<f64>,
@@ -193,7 +208,8 @@ pub(super) struct Value {
 }
 impl Density {
     pub fn new(model: &Model<'_>, meter: &mut Meter<'_>) -> Result<Self, Failure> {
-        let grid = Grid::new(64, 64, model.domain.extent)?;
+        let side = grid_side(model.real);
+        let grid = Grid::new(side, side, model.domain.extent)?;
         let mut exact = vec![0i128; grid.bins()];
         let [width, height] = model.domain.size;
         let [ox, oy] = model.domain.origin;
@@ -253,6 +269,8 @@ impl Density {
         let bins = grid.bins();
         Ok(Self {
             grid,
+            real: model.real,
+            overflow: 0.0,
             capacity,
             mass: vec![0.0; bins],
             rho: vec![0.0; bins],
@@ -279,7 +297,7 @@ impl Density {
         {
             return Err(Failure::Numerical("density_buffer_extent"));
         }
-        meter.work((8 * self.grid.bins()) as u64)?;
+        meter.work((9 * self.grid.bins()) as u64)?;
         self.mass.fill(0.0);
         gradient.fill([0.0; 2]);
         // Deposition weights depend only on each object's own position:
@@ -329,6 +347,15 @@ impl Density {
         }
         let chunks = &self.jobs;
         let mut mass = 0.0;
+        // Object order always places all movable cells before all fillers.
+        // Measure the exact same kernel without copying or redepositing bins.
+        let overflow = |bins: &[f64], total: f64| {
+            bins.iter()
+                .zip(&self.capacity)
+                .map(|(&m, &cap)| (m - target_density * cap).max(0.0))
+                .sum::<f64>()
+                / total.max(1e-20)
+        };
         for c in chunks {
             let (mut xo, mut yo) = (0usize, 0usize);
             for (j, i) in c.objects.clone().enumerate() {
@@ -339,6 +366,9 @@ impl Density {
                 }
                 let [xl, yl] = c.lengths[j].map(usize::from);
                 meter.interactions(xl * yl)?;
+                if i == self.real {
+                    self.overflow = overflow(&self.mass, mass);
+                }
                 let area = bodies[i].area;
                 mass += area;
                 for a in &c.x[xo..xo + xl] {
@@ -348,6 +378,12 @@ impl Density {
                 }
                 (xo, yo) = (xo + xl, yo + yl);
             }
+        }
+        if self.real >= objects {
+            self.overflow = overflow(&self.mass, mass);
+        }
+        if !self.overflow.is_finite() {
+            return Err(Failure::Numerical("nonfinite_overflow"));
         }
         let deposited = self.mass.iter().sum::<f64>();
         let mass_residual = (deposited - mass).abs() / mass.max(1e-20);
@@ -451,6 +487,8 @@ impl Density {
         }
         Ok(Self {
             grid,
+            real: usize::MAX,
+            overflow: 0.0,
             capacity,
             mass: vec![0.0; bins],
             rho: vec![0.0; bins],

@@ -24,15 +24,15 @@ fn refinement_work_limit(caller: u64, baseline: u64, additional: u64) -> u64 {
         .min(baseline.saturating_add(additional))
 }
 
-/// Budgets and integer-scaled parameters for the unseeded CPU prototype.
+/// Budgets and integer-scaled parameters for unseeded electrostatic placement.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ElectrostaticConfig {
-    /// Total accepted-step horizon, not a convergence guarantee (1..=200).
+    /// Total accepted-step horizon (1..=1000).
     pub max_iterations: usize,
-    /// Every full wire/deposition/Poisson trial consumes one evaluation (1..=512).
+    /// Every full wire/deposition/Poisson trial consumes one evaluation (1..=2000).
     pub max_evaluations: usize,
-    /// Step halvings after the first trial (0..=4).
+    /// Retry limit after the first trial (0..=4).
     pub max_backtracks: usize,
     /// Requested numerical workers, also bounded by the calling Rayon pool.
     pub workers: usize,
@@ -48,8 +48,12 @@ pub struct ElectrostaticConfig {
     pub max_intervals: usize,
     /// Numerical-only filler budget; zero with positive slack explicitly falls back.
     pub max_fillers: usize,
-    /// Physical-area target in milli-units, at most700.
+    /// Physical-area target in milli-units, at most 900.
     pub target_density_milli: u32,
+    /// Enable adaptive density growth and stop at this real-cell overflow
+    /// (1..=250 milli-units). Omission retains fixed-stage replay semantics.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overflow_target_milli: Option<u32>,
     /// Three strictly decreasing smoothing lengths, in milli-bin units.
     pub smoothing_bins_milli: [u32; 3],
     /// Multiplier of the guarded gradient-norm density weight, in milli-units.
@@ -62,7 +66,7 @@ pub struct ElectrostaticConfig {
     pub max_step_milli: u32,
     /// Maximum coordinate change per trial, in milli-bin units.
     pub max_move_bins_milli: u32,
-    /// Maximum support Cartesian product for any one object (at most256).
+    /// Maximum support Cartesian product for any one object (at most 65536).
     pub max_bins_per_object: usize,
     /// Counts both forward deposition and adjoint visits (at most2000000).
     pub max_interactions_per_evaluation: usize,
@@ -89,9 +93,7 @@ pub struct ElectrostaticConfig {
     /// End at an exhausted evaluation cap with the best exact-target
     /// checkpoint, reporting `evaluation_horizon_after_checkpoint`; the common
     /// legalizer and the no-worse integer gate still decide acceptance.
-    /// Default `true`: the hard cap of 512 evaluations is otherwise reached
-    /// before the iteration horizon on real designs and discards every
-    /// improvement. `false` restores the strict baseline fallback.
+    /// Set to false to require strict baseline fallback instead.
     #[serde(skip_serializing_if = "is_true")]
     pub stop_at_evaluation_cap: bool,
 }
@@ -115,17 +117,18 @@ impl Default for ElectrostaticConfig {
             max_intervals: 250_000,
             max_fillers: 4096,
             target_density_milli: 600,
+            overflow_target_milli: None,
             smoothing_bins_milli: [2000, 1000, 500],
             density_weight_milli: 1000,
             initial_step_milli: 1000,
             min_step_micros: 1,
             max_step_milli: 4000,
             max_move_bins_milli: 2000,
-            max_bins_per_object: 256,
+            max_bins_per_object: 65_536,
             max_interactions_per_evaluation: 2_000_000,
-            max_density_interactions: 1_000_000_000,
+            max_density_interactions: 6_000_000_000,
             max_net_pin_evaluations: 1_000_000_000,
-            max_transform_terms: 1_000_000_000,
+            max_transform_terms: 10_000_000_000,
             max_capacity_interactions: 64_000_000,
             max_work: 20_000_000_000,
             spacing_aware_density: false,
@@ -151,16 +154,17 @@ impl ElectrostaticConfig {
         Ok(())
     }
 
-    pub(super) fn validate(&self) -> Result<()> {
+    /// Validate numerical parameters and resource ceilings before placement.
+    pub fn validate(&self) -> Result<()> {
         for (v, cap) in [
-            (self.max_iterations, 200),
-            (self.max_evaluations, 512),
+            (self.max_iterations, 1000),
+            (self.max_evaluations, 2000),
             (self.workers, 16),
             (self.max_cells, 100_000),
             (self.max_pins, 1_000_000),
             (self.max_nets, 100_000),
             (self.max_intervals, 250_000),
-            (self.max_bins_per_object, 256),
+            (self.max_bins_per_object, 65_536),
             (self.max_interactions_per_evaluation, 2_000_000),
         ] {
             if v == 0 || v > cap {
@@ -171,7 +175,10 @@ impl ElectrostaticConfig {
             || self.max_fillers > 4096
             || self.max_state_mib == 0
             || self.max_state_mib > 256
-            || !(1..=700).contains(&self.target_density_milli)
+            || !(1..=900).contains(&self.target_density_milli)
+            || self
+                .overflow_target_milli
+                .is_some_and(|v| !(1..=250).contains(&v))
             || !(1..=16_000).contains(&self.density_weight_milli)
             || self
                 .smoothing_bins_milli
@@ -189,9 +196,9 @@ impl ElectrostaticConfig {
             return Err(super::invalid("electrostatic numerical parameter"));
         }
         for (v, cap) in [
-            (self.max_density_interactions, 1_000_000_000),
+            (self.max_density_interactions, 6_000_000_000),
             (self.max_net_pin_evaluations, 1_000_000_000),
-            (self.max_transform_terms, 1_000_000_000),
+            (self.max_transform_terms, 10_000_000_000),
             (self.max_capacity_interactions, 64_000_000),
             (self.max_work, 20_000_000_000),
         ] {
@@ -233,6 +240,11 @@ pub struct ElectrostaticReport {
     pub workers: usize,
     pub numerical_fillers: usize,
     pub grid: [usize; 2],
+    /// Overflow and iteration refer to the returned numerical checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_iteration: Option<usize>,
     pub state_estimate_bytes: Option<u64>,
     pub state_limit_bytes: u64,
     pub baseline_work: u64,
@@ -434,12 +446,23 @@ impl Model<'_> {
         }
         Ok([p[0].clamp(lo[0], hi[0]), p[1].clamp(lo[1], hi[1])])
     }
-    fn pin(&self, pin: PinRef, positions: &[[f64; 2]]) -> std::result::Result<[f64; 2], Failure> {
-        match pin {
-            PinRef::Cell(c) => positions
-                .get(c as usize)
-                .copied()
-                .ok_or(Failure::Numerical("pin_index")),
+    fn pin(
+        &self,
+        k: usize,
+        j: usize,
+        positions: &[[f64; 2]],
+    ) -> std::result::Result<[f64; 2], Failure> {
+        match self.problem.nets[k][j] {
+            PinRef::Cell(c) => {
+                // Global variables have no legal row yet. Keep the N-frame
+                // offset continuous until legalization chooses a row.
+                let at = positions
+                    .get(c as usize)
+                    .ok_or(Failure::Numerical("pin_index"))?;
+                let [dx, dy] = self.problem.geometry.offset(k, j);
+                let scale = self.domain.scale as f64;
+                Ok([at[0] + dx as f64 / scale, at[1] + dy as f64 / scale])
+            }
             PinRef::Fixed(p) => {
                 let p = self.domain.relative(p)?;
                 let scale = self.domain.scale as f64;
@@ -498,6 +521,15 @@ fn translated(
         })
         .collect::<std::result::Result<Vec<_>, Failure>>()?;
     Ok(PlaceProblem {
+        geometry: super::PinGeometry {
+            offsets: problem.geometry.offsets.clone(),
+            rows: problem
+                .geometry
+                .rows
+                .iter()
+                .map(|&(y, o)| Ok((domain.relative([domain.origin[0], y])?[1], o)))
+                .collect::<std::result::Result<_, Failure>>()?,
+        },
         widths: problem.widths.clone(),
         row_height: problem.row_height,
         site: problem.site,
@@ -517,17 +549,8 @@ fn exact_objective(
             continue;
         }
         let (mut lo, mut hi) = ([i128::MAX; 2], [i128::MIN; 2]);
-        for pin in net {
-            let p = match *pin {
-                PinRef::Cell(c) => {
-                    let c = c as usize;
-                    [
-                        i128::from(positions[c][0]) + i128::from(problem.widths[c] / 2),
-                        i128::from(positions[c][1]) + i128::from(problem.row_height / 2),
-                    ]
-                }
-                PinRef::Fixed(p) => [i128::from(p[0]), i128::from(p[1])],
-            };
+        for j in 0..net.len() {
+            let p = problem.pin_at(k, j, positions).map(i128::from);
             for d in 0..2 {
                 lo[d] = lo[d].min(p[d]);
                 hi[d] = hi[d].max(p[d]);
@@ -561,8 +584,11 @@ fn estimate(
     }
     // Includes the retained baseline, translated integer view, checkpoint and
     // all coordinate/gradient histories. No allocation scales as cells*bins.
-    let bytes = 256 * (n + cfg.max_fillers) as u64
-        + 64 * pins as u64
+    let bins = density::grid_side(n).pow(2) as u64;
+    let bytes = 288 * (n + cfg.max_fillers) as u64
+        + 80 * bins
+        + 16 * problem.geometry.rows.len() as u64
+        + 96 * pins as u64
         + 96 * problem.nets.len() as u64
         + 112 * problem.intervals.len() as u64
         + (1 << 20);
@@ -752,8 +778,10 @@ fn admit_evaluations(
     density: &density::Density,
     cfg: &ElectrostaticConfig,
     meter: &mut Meter<'_>,
-) -> std::result::Result<u64, Failure> {
+    base_bytes: u64,
+) -> std::result::Result<(u64, u64), Failure> {
     let mut interactions = 0u64;
+    let mut weight_bytes = 0u64;
     meter.work(model.objects() as u64)?;
     for i in 0..model.objects() {
         let density::Body {
@@ -762,6 +790,7 @@ fn admit_evaluations(
             ..
         } = model.shape(i);
         let n = density::interaction_bound(w, h, &density.grid);
+        weight_bytes += density::weight_bytes(w, h, &density.grid);
         if n > cfg.max_bins_per_object {
             return Err(Failure::Budget("max_bins_per_object"));
         }
@@ -769,13 +798,17 @@ fn admit_evaluations(
             .checked_add(n as u64 * 2)
             .ok_or(Failure::Budget("interaction_bound"))?;
     }
+    let bytes = base_bytes.saturating_add(weight_bytes);
+    if bytes > cfg.max_state_mib * (1 << 20) {
+        return Err(Failure::Budget("max_state_mib"));
+    }
     if interactions > cfg.max_interactions_per_evaluation as u64 {
         return Err(Failure::Budget("max_interactions_per_evaluation"));
     }
     let evals = cfg.max_evaluations as u64;
     let pin_bound = (model.modeled_pins as u64)
         .saturating_mul(evals)
-        .saturating_add((model.total_pins as u64).saturating_mul(cfg.max_iterations as u64 + 2));
+        .saturating_add((model.total_pins as u64).saturating_mul(cfg.max_iterations as u64 + 3));
     let density_bound = interactions.saturating_mul(evals);
     let transform_bound = density.grid.terms().saturating_mul(evals);
     if pin_bound
@@ -802,7 +835,9 @@ fn admit_evaluations(
     let work = pin_bound
         .saturating_add(density_bound)
         .saturating_add(transform_bound)
-        .saturating_add(evals.saturating_mul(density.grid.bins() as u64 * 10))
+        .saturating_add(
+            evals.saturating_mul(density.grid.bins() as u64 * 11 + 1 + model.objects() as u64 * 6),
+        )
         .saturating_add((cfg.max_iterations as u64).saturating_mul(model.objects() as u64 * 20));
     if work
         > cfg
@@ -812,7 +847,7 @@ fn admit_evaluations(
     {
         return Err(Failure::Budget("requested_evaluation_work"));
     }
-    Ok(work)
+    Ok((work, bytes))
 }
 fn legal_error(error: Error) -> Failure {
     match error {
@@ -854,7 +889,9 @@ fn refine_observed(
         termination: String::new(),
         workers: 0,
         numerical_fillers: 0,
-        grid: [64, 64],
+        grid: [density::grid_side(problem.widths.len()); 2],
+        overflow: None,
+        checkpoint_iteration: None,
         state_estimate_bytes: None,
         state_limit_bytes: cfg.max_state_mib * (1 << 20),
         baseline_work,
@@ -967,14 +1004,28 @@ fn refine_observed(
             )?;
         }
         let mut density = density::Density::new(&model, &mut meter)?;
-        meter.work((problem.widths.len() + cfg.max_fillers + 4096) as u64)?;
-        let initial = initial_positions(&mut model, &local_baseline, &density, cfg)?;
+        meter.work((problem.widths.len() + cfg.max_fillers + density.grid.bins()) as u64)?;
+        let mut initial = initial_positions(&mut model, &local_baseline, &density, cfg)?;
         if model.lower_left(&initial)? != local_baseline {
             return Err(Failure::Numerical("normalization_roundtrip"));
         }
         drop(local_baseline);
+        if cfg.overflow_target_milli.is_some() {
+            // The legal baseline remains available for rollback. Start the
+            // accelerated solve at the overlapping wire-only equilibrium.
+            let (region, mut centres) = super::initial_centres(&shifted).map_err(legal_error)?;
+            for _ in 0..8 {
+                super::quadratic(&shifted, config, &mut centres, None, region, meter.work)
+                    .map_err(legal_error)?;
+            }
+            let scale = model.domain.scale as f64;
+            for (i, p) in centres.into_iter().enumerate() {
+                initial[i] = model.project(i, p.map(|x| x / scale))?;
+            }
+        }
         report.numerical_fillers = model.fillers;
-        let admitted_work = admit_evaluations(&model, &density, cfg, &mut meter)?;
+        let (admitted_work, bytes) = admit_evaluations(&model, &density, cfg, &mut meter, bytes)?;
+        report.state_estimate_bytes = Some(bytes);
         if let Some(capture) = capture.as_deref_mut() {
             let hold = diagnostics::Capture::hold_units(model.objects())?;
             let required = admitted_work
@@ -1158,7 +1209,9 @@ pub(super) fn skipped_seeded(
         termination: "seeded_path_unchanged".into(),
         workers: 0,
         numerical_fillers: 0,
-        grid: [64, 64],
+        grid: [density::grid_side(baseline.positions.len()); 2],
+        overflow: None,
+        checkpoint_iteration: None,
         state_estimate_bytes: None,
         state_limit_bytes: cfg.max_state_mib * (1 << 20),
         baseline_work: baseline.work,
