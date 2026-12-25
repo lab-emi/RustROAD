@@ -3,14 +3,18 @@
 use crate::legalize::{Legalizer, PlacementEdit};
 use crate::model::{Model, pin_info};
 use crate::{Error, Phase, Result};
+use rayon::prelude::*;
 use rusteda_core::names;
 use rusteda_core::netlist::{GateNetlist, NetId, PinDir, PortDir};
 use rusteda_formats::spef::{Connection, Net, Nodes, Resistor, Spef};
+use rustroad_core::connectivity::Geometry;
 use rustroad_core::routing::{Via, Wire};
 use rustroad_formats::lef::{LefGeometry, LefLayerRc};
 use rustroad_workspace::extract::RcProfile;
 use rustroad_workspace::pdk::PhysicalBundle;
+use rustroad_workspace::routing::RoutingConfig;
 use rustroad_workspace::routing::RoutingState;
+use ruststa::engine::incr::{SessionNodeKey, physical::NetPatch};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -37,6 +41,7 @@ pub(crate) struct WireModel {
     layers: BTreeMap<String, WireRates>,
     cuts: BTreeMap<String, f64>,
     axis: [WireRates; 2],
+    stack: Stack,
     explicit: Option<WireRates>,
 }
 
@@ -46,6 +51,7 @@ impl WireModel {
         path: Option<&Path>,
         explicit: Option<WireRates>,
         nominal_layers: &BTreeMap<String, LefLayerRc>,
+        routing: Option<&RoutingConfig>,
     ) -> Result<Self> {
         let units = f64::from(bundle.technology.dbu_per_micron);
         let mut layers = BTreeMap::new();
@@ -112,13 +118,31 @@ impl WireModel {
                 axis[i] = Some((width, rates));
             }
         }
+        let mut links = Vec::new();
+        let mut coupled = BTreeMap::new();
         if let Some(p) = profile {
             let calibration = p.calibration();
+            for l in &p.layers {
+                if let Some(context) = l.contexts.iter().find(|c| c.over == 0 && c.under.is_none())
+                    && let Some(&[_, coupling, ground]) = context.rows.first()
+                {
+                    // A long shared trunk can parallel two occupied tracks.
+                    // Guard one opposite transition and one quiet neighbor.
+                    // A calibration that folds coupling into ground at one
+                    // spare track cannot predict the aggressor swing there.
+                    // On electrically crowded nets bound it by the measured
+                    // two-sided capacitance at minimum spacing.
+                    let folded = spare_track(&context.rows).is_some_and(|r| r[1] == 0.);
+                    let adjacent = if folded { 2. * (coupling + ground) } else { 0. };
+                    coupled.insert(l.name.clone(), (3. * coupling + 2. * ground, adjacent));
+                }
+            }
             for c in p.cuts {
                 // The via-geometry loop below sums one conductance per cut.
                 let ohm = calibration
                     .via_ohm(c.resistance_ohm_per_cut, c.lef_resistance_ohm_nominal, 1)
                     .ok_or_else(|| Error::Invalid("invalid cut resistance in RC profile".into()))?;
+                links.push((c.lower, c.upper, ohm / 1000.));
                 cuts.insert(c.name, ohm / 1000.0);
             }
         }
@@ -161,9 +185,35 @@ impl WireModel {
                 }
             })
             .collect();
-        let axis = [axis[0].or(axis[1]), axis[1].or(axis[0])]
+        let mut stack = Stack::new(
+            bundle,
+            routing,
+            &layers,
+            &via_rates,
+            &links,
+            explicit.is_some(),
+        );
+        let mut axis = [axis[0].or(axis[1]), axis[1].or(axis[0])]
             .map(|r| r.map(|(_, rates)| rates).or(explicit).unwrap_or(nominal));
+        for (i, rate) in axis.iter_mut().enumerate() {
+            if let Some(r) = stack.rates[i] {
+                *rate = r;
+                if let Some(name) = stack
+                    .ids
+                    .iter()
+                    .find_map(|(name, &id)| (id == stack.axes[i]).then_some(name))
+                    && let Some(&(ceiling, adjacent)) = coupled.get(name)
+                {
+                    // Average track occupancy from routed C / estimated tree
+                    // length. Leave extracted and user-specified rates intact.
+                    rate.pf_per_um *= 0.91;
+                    stack.trunk[i] = ceiling;
+                    stack.adjacent[i] = adjacent.max(rate.pf_per_um);
+                }
+            }
+        }
         Ok(Self {
+            stack,
             units,
             layers,
             cuts: via_rates,
@@ -185,22 +235,189 @@ impl WireModel {
         self.units
     }
 
-    fn estimate(&self, a: [i64; 2], b: [i64; 2]) -> [f64; 2] {
-        let [rx, cx] = self.axis[0].edge(a[0].abs_diff(b[0]) as f64 / self.units);
-        let [ry, cy] = self.axis[1].edge(a[1].abs_diff(b[1]) as f64 / self.units);
-        [rx + ry, cx + cy]
+    fn estimate(&self, a: [i64; 2], b: [i64; 2], from: usize, to: usize, detour: f64) -> [f64; 2] {
+        let [rx, cx] = self.axis[0].edge(a[0].abs_diff(b[0]) as f64 / self.units * detour);
+        let [ry, cy] = self.axis[1].edge(a[1].abs_diff(b[1]) as f64 / self.units * detour);
+        let [h, v] = self.stack.axes;
+        let r = |a, b| self.stack.between(a, b);
+        let via = match (a[0] != b[0], a[1] != b[1]) {
+            (true, true) => r(h, v) + (r(from, h) + r(v, to)).min(r(from, v) + r(h, to)),
+            (true, false) => r(from, h) + r(h, to),
+            (false, true) => r(from, v) + r(v, to),
+            _ => r(from, to),
+        };
+        [rx + ry + via, cx + cy]
+    }
+}
+
+/// Access resistance is a shortest path through the cut graph, in kOhm.
+/// Profile links describe a single cut. Without those, use the actual LEF
+/// via geometry (parallel cuts) rather than guessing from the layer name.
+#[derive(Default)]
+struct Stack {
+    ids: BTreeMap<String, usize>,
+    path: Vec<Vec<f64>>,
+    axes: [usize; 2],
+    trunk: [f64; 2],
+    adjacent: [f64; 2],
+    rates: [Option<WireRates>; 2],
+    access: usize,
+    io: usize,
+}
+impl Stack {
+    fn new(
+        bundle: &PhysicalBundle,
+        routing: Option<&RoutingConfig>,
+        rates: &BTreeMap<String, WireRates>,
+        vias: &BTreeMap<String, f64>,
+        links: &[(String, String, f64)],
+        explicit: bool,
+    ) -> Self {
+        if explicit || rates.is_empty() {
+            return Self::default();
+        }
+        let layers: Vec<_> = bundle
+            .technology
+            .layers
+            .iter()
+            .filter(|l| rates.contains_key(&l.name))
+            .collect();
+        let ids: BTreeMap<_, _> = layers
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (l.name.clone(), i))
+            .collect();
+        let mut path = vec![vec![f64::INFINITY; layers.len()]; layers.len()];
+        for (i, row) in path.iter_mut().enumerate() {
+            row[i] = 0.;
+        }
+        let mut connect = |a: usize, b: usize, r: f64| {
+            if r.is_finite() && r >= 0. {
+                path[a][b] = path[a][b].min(r);
+                path[b][a] = path[a][b];
+            }
+        };
+        for (lo, hi, r) in links {
+            if let (Some(&a), Some(&b)) = (ids.get(lo), ids.get(hi)) {
+                connect(a, b, *r);
+            }
+        }
+        for via in &bundle.technology.vias {
+            let Some(&r) = vias.get(&via.name) else {
+                continue;
+            };
+            let mut lands = via.geometries.iter().filter_map(|s| match s {
+                LefGeometry::Rect { layer, .. } | LefGeometry::Polygon { layer, .. } => {
+                    ids.get(layer).copied()
+                }
+            });
+            if let Some(a) = lands.next()
+                && let Some(b) = lands.find(|&i| i != a)
+                && !links.iter().any(|(x, y, _)| {
+                    (x == &layers[a].name && y == &layers[b].name)
+                        || (x == &layers[b].name && y == &layers[a].name)
+                })
+            {
+                connect(a, b, r);
+            }
+        }
+        for k in 0..path.len() {
+            for i in 0..path.len() {
+                for j in 0..path.len() {
+                    path[i][j] = path[i][j].min(path[i][k] + path[k][j]);
+                }
+            }
+        }
+        let access = routing
+            .and_then(|cfg| ids.get(&cfg.access_layer))
+            .copied()
+            .unwrap_or(0);
+        let io = bundle
+            .config
+            .as_ref()
+            .and_then(|cfg| ids.get(&cfg.io_layer))
+            .copied()
+            .unwrap_or(access);
+        let mut axes = [access; 2];
+        let mut axis_rates = [None; 2];
+        // Prefer the first legal horizontal and vertical signal layers at
+        // or above the configured access layer. LEF routing layers are not
+        // necessarily stored in vertical order. Router policies are.
+        let mut set = |i: usize| {
+            let layer = &layers[i];
+            let j = usize::from(layer.direction.as_deref() == Some("VERTICAL"));
+            if axis_rates[j].is_none() {
+                axes[j] = i;
+                axis_rates[j] = Some(rates[&layer.name]);
+            }
+        };
+        if let Some(cfg) = routing {
+            for policy in cfg.layers.iter().skip_while(|l| l.name != cfg.access_layer) {
+                if let Some(&i) = ids.get(&policy.name) {
+                    set(i);
+                }
+            }
+        } else {
+            for i in 0..layers.len() {
+                set(i);
+            }
+        }
+        Self {
+            ids,
+            path,
+            axes,
+            trunk: [0.; 2],
+            adjacent: [0.; 2],
+            access,
+            io,
+            rates: axis_rates,
+        }
+    }
+
+    fn between(&self, a: usize, b: usize) -> f64 {
+        if a == b || self.path.is_empty() {
+            return 0.;
+        }
+        let r = self.path[a][b];
+        if r.is_finite() { r } else { 0. }
+    }
+    fn pin(&self, model: &Model<'_>, master: &str, name: &str) -> usize {
+        if self.ids.is_empty() {
+            return self.access;
+        }
+        model
+            .masters
+            .get(master)
+            .and_then(|m| m.pins.iter().find(|p| p.name == name))
+            .into_iter()
+            .flat_map(|p| p.ports.iter().flatten())
+            .filter_map(|s| match s {
+                Geometry::Rect { layer, .. } | Geometry::Polygon { layer, .. } => {
+                    self.ids.get(layer).copied()
+                }
+            })
+            .min_by(|&a, &b| {
+                self.between(a, self.access)
+                    .total_cmp(&self.between(b, self.access))
+            })
+            .unwrap_or(self.access)
     }
 }
 
 /// Each row is [spacing, coupling per side, ground per side] in um and pF/um.
 /// Use a fixed mixture of adjacent and one-spare-track neighbors. Some
 /// calibrations already fold weak coupling into ground (zero in column 1).
-fn signal_cap(rows: &[[f64; 3]]) -> Option<f64> {
+fn spare_track(rows: &[[f64; 3]]) -> Option<&[f64; 3]> {
     let first = rows.first()?;
-    let typical = rows.iter().min_by(|a, b| {
+    rows.iter().min_by(|a, b| {
         let delta = |r: &[f64; 3]| (r[0] - 2.0 * first[0]).abs();
         delta(a).total_cmp(&delta(b))
-    })?;
+    })
+}
+
+fn signal_cap(rows: &[[f64; 3]]) -> Option<f64> {
+    let first = rows.first()?;
+    let typical = spare_track(rows)?;
     let both_sides = |r: &[f64; 3]| 2.0 * (r[1] + r[2]);
     Some(0.2 * both_sides(first) + 0.8 * both_sides(typical))
 }
@@ -239,6 +456,8 @@ fn profile_rates(p: &RcProfile) -> Result<BTreeMap<String, WireRates>> {
 
 #[derive(Clone)]
 struct Terminal {
+    layer: usize,
+    key: SessionNodeKey,
     name: String,
     port: bool,
     dir: char,
@@ -260,6 +479,7 @@ fn spef_segment(s: &str) -> String {
 struct Terminals {
     net: String,
     pins: Vec<Terminal>,
+    crowded: bool,
 }
 
 impl Terminals {
@@ -267,8 +487,9 @@ impl Terminals {
         model: &Model<'_>,
         nl: &GateNetlist,
         net: NetId,
-        legal: &Legalizer,
+        legal: &impl crate::legalize::Coordinates,
         change: Option<(&str, PlacementEdit)>,
+        rates: &WireModel,
     ) -> Result<Option<Self>> {
         let n = nl.net(net)?;
         let name = spef_segment(&names::unescape(&nl.net_label(net)));
@@ -280,6 +501,8 @@ impl Terminals {
             outputs += usize::from(p.direction != PortDir::Output);
             inouts += usize::from(p.direction == PortDir::Inout);
             pins.push(Terminal {
+                layer: rates.stack.io,
+                key: SessionNodeKey::PortBit(p.bit),
                 name: spef_segment(&p.name),
                 port: true,
                 dir: if p.direction == PortDir::Input {
@@ -291,13 +514,29 @@ impl Terminals {
                 physical_pin: Some(p.physical_pin),
             });
         }
+        let mut crowded = false;
         for &pin in &n.pins {
             let info = pin_info(nl, pin);
             outputs += usize::from(info.direction != PinDir::Input);
             inouts += usize::from(info.direction == PinDir::Inout);
+            // The fanout-of-four rule assumes an inverter driver. For a
+            // multi-input stack driving more than four loads, guard against
+            // two adjacent occupied tracks instead of assuming mean spacing.
+            if info.direction == PinDir::Output && n.pins.len() > 5 {
+                crowded = nl
+                    .instance(nl.pin(pin)?.inst)?
+                    .connected
+                    .iter()
+                    .filter(|&&p| pin_info(nl, p).direction == PinDir::Input)
+                    .take(3)
+                    .count()
+                    == 3;
+            }
             let first = spef_segment(&names::unescape(info.instance));
             let last = spef_segment(info.pin);
             pins.push(Terminal {
+                layer: rates.stack.pin(model, info.cell, info.pin),
+                key: SessionNodeKey::Pin(pin),
                 name: format!("{first}:{last}"),
                 port: false,
                 dir: if info.direction == PinDir::Input {
@@ -319,28 +558,83 @@ impl Terminals {
         }
         // Terminal indices are name ranks for both MST builders and tie breaks.
         pins.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.port.cmp(&b.port)));
-        Ok(Some(Self { net: name, pins }))
+        Ok(Some(Self {
+            net: name,
+            pins,
+            crowded,
+        }))
     }
 
     fn estimated(self, rates: &WireModel) -> Net {
         let fallback = self.pins.iter().find_map(|p| p.at).unwrap_or([0, 0]);
         let mut at: Vec<_> = self.pins.iter().map(|p| p.at.unwrap_or(fallback)).collect();
+        let mut layers: Vec<_> = self.pins.iter().map(|p| p.layer).collect();
+        let crowded = self.crowded
+            && rates
+                .stack
+                .adjacent
+                .iter()
+                .zip(rates.axis)
+                .any(|(&guard, rate)| guard > rate.pf_per_um);
         let mut net = Network::new(self);
         let median = [
             median(at.iter().map(|p| p[0])),
             median(at.iter().map(|p| p[1])),
         ];
-        let (total, mut edges) = mst(&at);
+        let (mut total, mut edges) = mst(&at);
         if at.len() > 2 && !at.contains(&median) {
             at.push(median);
             let (alternative, tree) = mst(&at);
             if alternative < total {
                 net.node();
+                layers.push(rates.stack.access);
                 edges = tree;
+                total = alternative;
+            }
+        }
+        // The measured ratio of routed to rectilinear tree length is
+        // 1.030..1.038 for branched nets. Two-pin routes are near unity.
+        let detour = if rates.explicit.is_none() && layers.len() > 2 {
+            1.03
+        } else {
+            1.
+        };
+        let mut degree = vec![0; layers.len()];
+        for &(a, b) in &edges {
+            degree[a] += 1;
+            degree[b] += 1;
+        }
+        let mut nodes: Vec<_> = (0..layers.len()).collect();
+        for (i, layer) in layers.iter_mut().enumerate() {
+            // A branch shares one via to the physical terminal. Keep the
+            // access stub explicit so its R loads the right capacitance.
+            let r = rates.stack.between(*layer, rates.stack.access);
+            if degree[i] > 1 && r > 0. {
+                nodes[i] = net.node();
+                net.edge(i, nodes[i], [r, 0.]);
+                *layer = rates.stack.access;
             }
         }
         for (a, b) in edges {
-            net.edge(a, b, rates.estimate(at[a], at[b]));
+            let mut rc = rates.estimate(at[a], at[b], layers[a], layers[b], detour);
+            // On a dominant shared edge guard the switching neighbor as
+            // well. Other branches normally retain the mean capacitance.
+            let dominant = degree[a] > 1 && degree[b] > 1 && distance(at[a], at[b]) > total / 2;
+            if dominant || crowded {
+                let bound = if dominant {
+                    rates.stack.trunk
+                } else {
+                    rates.stack.adjacent
+                };
+                let cap = [0, 1]
+                    .into_iter()
+                    .map(|j| bound[j] * at[a][j].abs_diff(at[b][j]) as f64)
+                    .sum::<f64>()
+                    * detour
+                    / rates.units;
+                rc[1] = rc[1].max(cap);
+            }
+            net.edge(nodes[a], nodes[b], rc);
         }
         net.finish()
     }
@@ -571,6 +865,7 @@ impl Routed<'_> {
         let mut network = Network::new(Terminals {
             net: terminals.net.clone(),
             pins: terminals.pins.clone(),
+            crowded: terminals.crowded,
         });
         let mut vertices = BTreeMap::new();
         let mut vertex = |v, net: &mut Network| *vertices.entry(v).or_insert_with(|| net.node());
@@ -625,7 +920,7 @@ impl RcTable {
     pub fn new(
         model: &Model<'_>,
         nl: &GateNetlist,
-        legal: &Legalizer,
+        legal: &impl crate::legalize::Coordinates,
         phase: Phase,
         rates: &WireModel,
     ) -> Result<Self> {
@@ -673,18 +968,35 @@ impl RcTable {
                 }
             }
         }
-        for (id, _) in nl.nets() {
-            if let Some(terms) = Terminals::new(model, nl, id, legal, None)? {
-                let routed = paths
-                    .get(&id)
-                    .zip(route)
-                    .and_then(|(p, r)| p.network(&terms, r, rates));
-                routed_nets += usize::from(routed.is_some());
-                let rc = routed.unwrap_or_else(|| terms.estimated(rates));
-                lookup.insert(id, source.nets.len());
-                source.node_count += rc.nodes.len();
-                source.element_count += rc.resistors.len();
-                source.nets.push(rc);
+        // Independent reductions, published in netlist order. Bound the
+        // working set and preserve the first failing net in that order.
+        let ids: Vec<_> = nl.nets().map(|(id, _)| id).collect();
+        for chunk in ids.chunks(8192) {
+            let nets: Vec<_> = chunk
+                .par_iter()
+                .with_min_len(32)
+                .map(|&id| {
+                    let Some(terms) = Terminals::new(model, nl, id, legal, None, rates)? else {
+                        return Ok::<_, Error>(None);
+                    };
+                    let routed = paths
+                        .get(&id)
+                        .zip(route)
+                        .and_then(|(p, r)| p.network(&terms, r, rates));
+                    Ok(Some((
+                        routed.is_some(),
+                        routed.unwrap_or_else(|| terms.estimated(rates)),
+                    )))
+                })
+                .collect();
+            for (&id, net) in chunk.iter().zip(nets) {
+                if let Some((routed, rc)) = net? {
+                    routed_nets += usize::from(routed);
+                    lookup.insert(id, source.nets.len());
+                    source.node_count += rc.nodes.len();
+                    source.element_count += rc.resistors.len();
+                    source.nets.push(rc);
+                }
             }
         }
         Ok(Self {
@@ -731,29 +1043,97 @@ impl RcTable {
         }
     }
 
-    pub fn estimate_edits(
+    pub fn replace<'a>(
+        &'a mut self,
         model: &Model<'_>,
         nl: &GateNetlist,
         legal: &Legalizer,
         change: Option<(&str, PlacementEdit)>,
         rates: &WireModel,
         touched: &BTreeSet<NetId>,
-    ) -> Result<Vec<(NetId, Net)>> {
+    ) -> Result<(crate::session::RcUndo, Vec<NetPatch<'a>>)> {
         let mut nets = Vec::new();
+        let mut keys = Vec::new();
         if !rates.zero() {
-            for &id in touched {
-                if let Some(terminals) = Terminals::new(model, nl, id, legal, change)? {
-                    nets.push((id, terminals.estimated(rates)));
+            let estimate = |&id: &NetId| -> Result<_> {
+                Ok(
+                    Terminals::new(model, nl, id, legal, change, rates)?.map(|terms| {
+                        let terminals = terms.pins.iter().map(|p| p.key).collect();
+                        ((id, terminals), (id, terms.estimated(rates)))
+                    }),
+                )
+            };
+            let mut add = |pair: Option<(_, _)>| {
+                if let Some((key, net)) = pair {
+                    keys.push(key);
+                    nets.push(net);
+                }
+            };
+            if touched.len() >= 64 && rayon::current_num_threads() > 1 {
+                let ordered: Vec<_> = touched.iter().copied().collect();
+                for item in ordered
+                    .par_iter()
+                    .with_min_len(8)
+                    .map(estimate)
+                    .collect::<Vec<_>>()
+                {
+                    add(item?);
+                }
+            } else {
+                for id in touched {
+                    add(estimate(id)?);
                 }
             }
         }
-        Ok(nets)
+        let undo = self.patch(nets);
+        let bindings = keys
+            .into_iter()
+            .map(|(id, terminals)| NetPatch {
+                id,
+                terminals,
+                net: &self.source.nets[self.lookup[&id]],
+            })
+            .collect();
+        Ok((undo, bindings))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn estimated_access_and_turns_pay_each_cut_once() {
+        let rate = WireRates {
+            ohm_per_um: 1.,
+            pf_per_um: 0.0002,
+        };
+        let model = WireModel {
+            units: 1000.,
+            axis: [rate; 2],
+            explicit: None,
+            layers: BTreeMap::new(),
+            cuts: BTreeMap::new(),
+            stack: Stack {
+                path: vec![
+                    vec![0., 0.009, 0.013],
+                    vec![0.009, 0., 0.004],
+                    vec![0.013, 0.004, 0.],
+                ],
+                access: 1,
+                axes: [1, 2],
+                ..Stack::default()
+            },
+        };
+        let [r, c] = model.estimate([0, 0], [1000, 2000], 0, 0, 1.03);
+        assert!((r - (0.00309 + 2. * (0.009 + 0.004))).abs() < 1e-14);
+        assert!((c - 0.000618).abs() < 1e-14);
+        let horizontal = model.estimate([0, 0], [1000, 0], 1, 1, 1.);
+        assert_eq!(horizontal, [0.001, 0.0002]);
+        let vertical = model.estimate([0, 0], [0, 2000], 0, 1, 1.);
+        assert!((vertical[0] - 0.019).abs() < 1e-14);
+        assert_eq!(model.estimate([0, 0], [0, 0], 0, 1, 1.), [0.009, 0.]);
+    }
+
     #[test]
     fn signal_cap_includes_neighbors_and_folded_coupling() {
         let ihp = [

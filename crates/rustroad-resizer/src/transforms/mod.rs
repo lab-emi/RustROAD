@@ -32,7 +32,7 @@ const EPSILON: f64 = 1e-9;
 
 pub(crate) struct Problem<'a> {
     pub model: Model<'a>,
-    pub access: &'a crate::legalize::Access<'a>,
+    pub access: &'a crate::legalize::SnapshotAccess<'a>,
     pub netlist: GateNetlist,
     pub legal: Legalizer,
     pub rc: RcTable,
@@ -48,7 +48,7 @@ pub(crate) struct Problem<'a> {
 
 pub(crate) struct Outcome {
     pub before: Vec<CornerMetrics>,
-    pub inputs: (Vec<(String, Vec<Library>)>, Sdc),
+    pub timing: Timing,
     pub rates: WireModel,
     pub after: Vec<CornerMetrics>,
     pub changes: Option<Changes>,
@@ -79,12 +79,14 @@ enum Kind {
     Hold,
 }
 
+#[derive(Clone)]
 struct PlaceAt {
     instance: String,
     master: String,
     anchor: [i64; 2],
 }
 
+#[derive(Clone)]
 struct Proposal {
     edit: Edit,
     place: Option<PlaceAt>,
@@ -206,6 +208,9 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
         }
         // The first DRV sweep splits fanout. The preventive sweep then
         // sizes every coupled wire before iterating remaining demand.
+        let mut chains = (pass == Pass::Hold).then(|| {
+            setup::chains::Chains::new(timing.view().nl, &model, &families, limits.max_depth)
+        });
         let once = pass == Pass::LongWire || (pass == Pass::Drv && !long_wire_checked);
         if pass == Pass::LongWire {
             if long_wire_checked {
@@ -297,36 +302,76 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                     let repairs_slew = batch.proposals.iter().any(|p| p.target.is_slew());
                     let edit_list: Vec<Edit> =
                         batch.proposals.iter().map(|p| p.edit.clone()).collect();
-                    let placed_names: Vec<&str> =
-                        placed_edits.iter().map(|(n, _, _)| n.as_str()).collect();
                     let estimate = Estimate {
                         model: &model,
                         legal: &legal,
                         rates: &rates,
                     };
-                    let (mut candidate, undo) = match timing.try_edits(
+                    let mut depth_ok = true;
+                    let mut retry = None;
+                    let screen = hold::primary(batch.target, &checks);
+                    let next = timing.try_batch(
                         &estimate,
                         &mut rc,
                         &edit_list,
-                        &legal,
-                        &placed_names,
-                    ) {
-                        Ok(result) => result,
-                        Err(Error::Edit(_)) => {
-                            legal.rollback_apply(batch_undo);
-                            transforms.rollbacks += 1;
-                            transforms.slew_rollbacks += usize::from(repairs_slew);
-                            continue;
-                        }
-                        Err(e) => {
-                            legal.rollback_apply(batch_undo);
-                            return Err(e);
-                        }
-                    };
-                    forward_nodes = forward_nodes.saturating_add(candidate.forward_nodes());
-                    if !depth::allowed(&candidate.netlist, &model, &families, limits.max_depth) {
+                        None,
+                        &mut checks,
+                        |nl| {
+                            depth_ok = match &mut chains {
+                                Some(c) => c.trial(
+                                    nl,
+                                    &model,
+                                    &families,
+                                    &edit_list,
+                                    &[],
+                                    limits.max_depth,
+                                ),
+                                None => depth::allowed(nl, &model, &families, limits.max_depth),
+                            };
+                            depth_ok
+                        },
+                        screen,
+                        |nl, before, trial, only| {
+                            if let Some(ok) = hold::screen(
+                                before,
+                                &trial,
+                                only,
+                                batch.target,
+                                &batch.proposals,
+                                limits.hold_margin_ns,
+                            ) {
+                                return ok;
+                            }
+                            let electrical =
+                                matches!(batch.target, Target::Drv(_) | Target::LongWire);
+                            trial.inspect(
+                                before,
+                                limits.slew_derate,
+                                electrical,
+                                |before, after, fixed_endpoints| {
+                                    let ok = accept_candidate(
+                                        before,
+                                        after,
+                                        batch.target,
+                                        &batch.proposals,
+                                        limits,
+                                        operations.repair_hold,
+                                        setup_pending,
+                                        fixed_endpoints,
+                                    );
+                                    if !ok && pass == Pass::LongWire && batch_idx < 3 {
+                                        retry = drv::retry_guard(batch.clone(), nl, after, before);
+                                    }
+                                    ok
+                                },
+                            )
+                        },
+                    );
+                    if let Some(c) = &mut chains {
+                        c.finish(matches!(next, Ok(true)));
+                    }
+                    if !depth_ok {
                         legal.rollback_apply(batch_undo);
-                        rc.rollback(undo);
                         // Preserve independent driver upgrades if extending an
                         // existing path would exceed the insertion budget.
                         if pass == Pass::LongWire
@@ -346,63 +391,60 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                         }
                         continue;
                     }
-                    if !accept_candidate(
-                        &checks,
-                        &candidate.checks,
-                        batch.target,
-                        &batch.proposals,
-                        limits,
-                        operations.repair_hold,
-                        setup_pending,
-                    ) {
-                        legal.rollback_apply(batch_undo);
-                        transforms.rollbacks += 1;
-                        rc.rollback(undo);
-                        transforms.slew_rollbacks += usize::from(repairs_slew);
-                        if ((pass == Pass::Area && batch_idx == 1) || pass == Pass::Hold)
-                            && batch.proposals.len() > 1
-                        {
-                            // Keep the most urgent half. If none pass, the
-                            // single-edit path can try alternate delay cells.
-                            let mut proposals = batch.proposals;
-                            proposals.truncate(proposals.len() / 2);
-                            batches.push(ProposalBatch {
-                                proposals,
-                                target: batch.target,
-                            });
-                        } else if pass == Pass::LongWire && batch_idx < 3 {
-                            // Exclude the complete tree of a newly overloaded
-                            // driver, including an upsized load on a bad net.
-                            if let Some(retry) = drv::retry_guard(
-                                batch,
-                                &candidate.netlist,
-                                &candidate.checks,
-                                &checks,
-                            ) {
+                    match next {
+                        Ok(true) => {}
+                        Err(Error::Edit(_)) => {
+                            legal.rollback_apply(batch_undo);
+                            transforms.rollbacks += 1;
+                            transforms.slew_rollbacks += usize::from(repairs_slew);
+                            continue;
+                        }
+                        Err(e) => {
+                            legal.rollback_apply(batch_undo);
+                            return Err(e);
+                        }
+                        Ok(false) => {
+                            legal.rollback_apply(batch_undo);
+                            transforms.rollbacks += 1;
+                            transforms.slew_rollbacks += usize::from(repairs_slew);
+                            if ((pass == Pass::Area && batch_idx == 1) || pass == Pass::Hold)
+                                && batch.proposals.len() > 1
+                            {
+                                // Keep the most urgent half. If none pass, the
+                                // single-edit path can try alternate delay cells.
+                                let mut proposals = batch.proposals;
+                                proposals.truncate(proposals.len() / 2);
+                                batches.push(ProposalBatch {
+                                    proposals,
+                                    target: batch.target,
+                                });
+                            } else if let Some(retry) = retry {
                                 batches.push(retry);
                             }
+                            if !tried_drv_fallback && batch_idx >= batches.len() {
+                                tried_drv_fallback = true;
+                                let view = timing.view();
+                                let plan = Planner::new(
+                                    view,
+                                    &checks,
+                                    &model,
+                                    &legal,
+                                    &families,
+                                    limits,
+                                    long_wire_dbu,
+                                    (String::new(), String::new()),
+                                    remaining_cells > 0,
+                                    default_max_fanout,
+                                    rates.stage_cap_per_dbu(),
+                                );
+                                batches.extend(
+                                    plan.drv_fallback_batches(&mut sequence, remaining_cells),
+                                );
+                            }
+                            continue;
                         }
-                        if !tried_drv_fallback && batch_idx >= batches.len() {
-                            tried_drv_fallback = true;
-                            let view = timing.view();
-                            let plan = Planner::new(
-                                view,
-                                &checks,
-                                &model,
-                                &legal,
-                                &families,
-                                limits,
-                                long_wire_dbu,
-                                (String::new(), String::new()),
-                                remaining_cells > 0,
-                                default_max_fanout,
-                                rates.stage_cap_per_dbu(),
-                            );
-                            batches
-                                .extend(plan.drv_fallback_batches(&mut sequence, remaining_cells));
-                        }
-                        continue;
-                    }
+                    };
+                    forward_nodes = forward_nodes.saturating_add(timing.forward_nodes());
                     record_placements(&mut legalization, &placed_edits);
                     cleanup |= pass == Pass::Hold;
                     for p in &batch.proposals {
@@ -414,8 +456,6 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                             &mut leaf_masters,
                         );
                     }
-                    checks = std::mem::take(&mut candidate.checks);
-                    timing.accept(candidate);
                     batch_accepted = true;
                     accepted = true;
                     changed = true;
@@ -473,33 +513,65 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                     legal: &legal,
                     rates: &rates,
                 };
-                let (mut candidate, undo) =
-                    match timing.try_edit(&estimate, &mut rc, &proposal.edit, allowed) {
-                        Ok(result) => result,
-                        Err(Error::Edit(_)) => {
-                            transforms.rollbacks += 1;
-                            transforms.slew_rollbacks += usize::from(proposal.target.is_slew());
-                            consecutive_fail += 1;
-                            continue;
+                // Single edits have no batch to prune. Evaluate their corners
+                // together rather than imposing a second scheduling barrier.
+                let screen = None;
+                let edits = std::slice::from_ref(&proposal.edit);
+                let result = timing.try_batch(
+                    &estimate,
+                    &mut rc,
+                    edits,
+                    allowed,
+                    &mut checks,
+                    |nl| match &mut chains {
+                        Some(c) => c.trial(nl, &model, &families, edits, &[], limits.max_depth),
+                        None => depth::allowed(nl, &model, &families, limits.max_depth),
+                    },
+                    screen,
+                    |_, before, trial, only| {
+                        if let Some(ok) = hold::screen(
+                            before,
+                            &trial,
+                            only,
+                            proposal.target,
+                            &[],
+                            limits.hold_margin_ns,
+                        ) {
+                            return ok;
                         }
-                        Err(e) => return Err(e),
-                    };
-                forward_nodes = forward_nodes.saturating_add(candidate.forward_nodes());
-                if !depth::allowed(&candidate.netlist, &model, &families, limits.max_depth)
-                    || !accept(
-                        &checks,
-                        &candidate.checks,
-                        proposal.target,
-                        limits,
-                        operations.repair_hold,
-                    )
-                {
-                    transforms.rollbacks += 1;
-                    transforms.slew_rollbacks += usize::from(proposal.target.is_slew());
-                    rc.rollback(undo);
-                    consecutive_fail += 1;
-                    continue;
+                        trial.inspect(
+                            before,
+                            limits.slew_derate,
+                            matches!(proposal.target, Target::Drv(_) | Target::LongWire),
+                            |before, after, fixed_endpoints| {
+                                accept_candidate(
+                                    before,
+                                    after,
+                                    proposal.target,
+                                    &[],
+                                    limits,
+                                    operations.repair_hold,
+                                    false,
+                                    fixed_endpoints,
+                                )
+                            },
+                        )
+                    },
+                );
+                if let Some(c) = &mut chains {
+                    c.finish(matches!(result, Ok(true)));
                 }
+                match result {
+                    Ok(true) => {}
+                    Ok(false) | Err(Error::Edit(_)) => {
+                        transforms.rollbacks += 1;
+                        transforms.slew_rollbacks += usize::from(proposal.target.is_slew());
+                        consecutive_fail += 1;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                forward_nodes = forward_nodes.saturating_add(timing.forward_nodes());
                 if let Some((name, placement)) = allowed {
                     legalization.placements += 1;
                     legalization.moved_existing +=
@@ -521,8 +593,6 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                     &model,
                     &mut leaf_masters,
                 );
-                checks = std::mem::take(&mut candidate.checks);
-                timing.accept(candidate);
                 cleanup |= pass == Pass::Hold;
                 accepted = true;
                 changed = true;
@@ -541,8 +611,9 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
     let changes = changed
         .then(|| model.finish(timing.view().nl, &legal, leaf_masters))
         .transpose()?;
+    transforms.session = std::mem::take(&mut timing.profile);
     Ok(Outcome {
-        inputs: timing.into_inputs(),
+        timing,
         rates,
         before,
         after: checks.corners,
@@ -592,24 +663,44 @@ fn legalize_batch(
     masters: &BTreeMap<String, rustroad_core::connectivity::Master>,
     proposals: Vec<Proposal>,
     stats: &mut LegalizationStats,
-    access: &crate::legalize::Access<'_>,
+    access: &crate::legalize::SnapshotAccess<'_>,
     families: &Families,
     max_detour: Option<u64>,
 ) -> Result<BatchPlacement> {
     let mut batch = BatchPlacement::default();
-    let mut iter = proposals.into_iter().peekable();
-    while let Some(first) = iter.next() {
+    let mut iter = proposals.into_iter();
+    let mut probes = Vec::new();
+    let mut offset = 0;
+    while let Some(first) = iter.as_slice().first() {
+        // Only the immutable pin checks are parallel. A bounded lookahead
+        // is indexed by the original proposal, including any dropped trees.
+        if offset >= probes.len() && iter.len() >= 24 && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            probes = iter.as_slice()[..iter.len().min(128)]
+                .par_iter()
+                .with_min_len(2)
+                .map(|p| {
+                    p.place
+                        .as_ref()
+                        .map(|at| {
+                            legal.probe(&at.instance, &masters[&at.master], at.anchor, access)
+                        })
+                        .unwrap_or_default()
+                })
+                .collect();
+            offset = 0;
+        }
+        let count = 1 + iter.as_slice()[1..]
+            .iter()
+            .take_while(|p| same_tree(first, p))
+            .count();
         let start = batch.kept.len();
         let checkpoint = batch.undo.len();
-        batch.kept.push(first);
-        while iter
-            .peek()
-            .is_some_and(|p| same_tree(&batch.kept[start], p))
-        {
-            batch.kept.push(iter.next().unwrap());
-        }
+        batch.kept.extend(iter.by_ref().take(count));
+        let cached = probes.get(offset..).unwrap_or_default();
+        offset += count;
         let mut complete = true;
-        for proposal in &mut batch.kept[start..] {
+        for (i, proposal) in batch.kept[start..].iter_mut().enumerate() {
             let Some(at) = &mut proposal.place else {
                 continue;
             };
@@ -619,7 +710,10 @@ fn legalize_batch(
                 &at.instance,
                 &masters[&at.master],
                 at.anchor,
-                access,
+                &|m, o, xy| match cached.get(i).and_then(|hint| hint.check(o, xy)) {
+                    Some(ok) => Ok(ok),
+                    None => access(m, o, xy),
+                },
                 expand,
             )?;
             // A legal row need not provide an escape for every master.
@@ -727,11 +821,13 @@ fn record_kind(
     }
 }
 
+#[derive(Clone)]
 struct ProposalBatch {
     proposals: Vec<Proposal>,
     target: Target,
 }
 
+#[cfg(test)]
 fn accept(
     before: &Checks,
     after: &Checks,
@@ -739,9 +835,19 @@ fn accept(
     limits: &ResizerLimits,
     repair_hold: bool,
 ) -> bool {
-    accept_candidate(before, after, target, &[], limits, repair_hold, false)
+    accept_candidate(
+        before,
+        after,
+        target,
+        &[],
+        limits,
+        repair_hold,
+        false,
+        false,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn accept_candidate(
     before: &Checks,
     after: &Checks,
@@ -750,6 +856,7 @@ fn accept_candidate(
     limits: &ResizerLimits,
     repair_hold: bool,
     setup_pending: bool,
+    fixed_endpoints: bool,
 ) -> bool {
     if matches!(target, Target::Drv(_) | Target::LongWire) {
         // Electrical repair precedes timing optimization. Preserve coverage,
@@ -767,8 +874,9 @@ fn accept_candidate(
                 || drv_severity(&after.slew_goals).0 + EPSILON
                     < drv_severity(&before.slew_goals).0);
         return before.corners.len() == after.corners.len()
-            && before.setup.keys().all(|k| after.setup.contains_key(k))
-            && before.hold.keys().all(|k| after.hold.contains_key(k))
+            && (fixed_endpoints
+                || before.setup.keys().all(|k| after.setup.contains_key(k))
+                    && before.hold.keys().all(|k| after.hold.contains_key(k)))
             && before.corners.iter().zip(&after.corners).all(|(a, b)| {
                 let safe = |old: Option<f64>, new: Option<f64>| match (old, new) {
                     (Some(x), Some(y)) => y + EPSILON >= x.min(0.0),
@@ -857,9 +965,9 @@ struct Planner<'a> {
     allow_new_cell: bool,
     default_max_fanout: usize,
     stage_cap_per_dbu: f64,
-    nodes: FxHashMap<SessionNodeKey, NodeId>,
+    nodes: &'a FxHashMap<SessionNodeKey, NodeId>,
     port_nets: BTreeMap<u32, NetId>,
-    clocks: BTreeSet<NetId>,
+    clocks: &'a BTreeSet<NetId>,
 }
 
 #[derive(Clone, Copy)]
@@ -883,18 +991,14 @@ impl<'a> Planner<'a> {
         default_max_fanout: usize,
         stage_cap_per_dbu: f64,
     ) -> Self {
-        let nodes = view
-            .keys
-            .iter()
-            .enumerate()
-            .map(|(i, &key)| (key, NodeId(i as u32)))
-            .collect();
+        let nodes = view.ids;
         let port_nets = model
             .ports
             .iter()
             .flat_map(|(&n, ps)| ps.iter().map(move |p| (p.bit, n)))
             .collect();
-        let mut this = Self {
+        Self {
+            clocks: view.clocks,
             view,
             checks,
             model,
@@ -908,19 +1012,7 @@ impl<'a> Planner<'a> {
             stage_cap_per_dbu,
             nodes,
             port_nets,
-            clocks: BTreeSet::new(),
-        };
-        for (i, &key) in this.view.keys.iter().enumerate() {
-            if this.view.corners.iter().any(|c| {
-                let n = NodeId(i as u32);
-                !c.clock_model.node_clocks(n).is_empty()
-                    || !c.clock_model.logic_network_clocks(n).is_empty()
-            }) && let Some(n) = this.net_of(key)
-            {
-                this.clocks.insert(n);
-            }
         }
-        this
     }
 
     fn proposals(&self, pass: Pass) -> Vec<Proposal> {
@@ -1703,6 +1795,71 @@ mod tests {
             }
             assert!(allowed_cell(name, kind, Target::Hold(key)));
         }
+    }
+
+    #[test]
+    fn cached_pin_escapes_follow_serial_occupancy_and_tree_rollbacks() {
+        let run = |threads| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| {
+                    let (mut legal, master) = crate::legalize::tests::fixture();
+                    let mut wide = master.clone();
+                    wide.size[0] = 100_000;
+                    let masters = BTreeMap::from([("small".into(), master), ("wide".into(), wide)]);
+                    // Overlapping guesses force cache misses; an impossible
+                    // second stage rolls the first placement back.
+                    let proposals = (0..144)
+                        .map(|i| {
+                            let cell = if i == 1 { "wide" } else { "small" };
+                            let instance = format!("leaf{i}");
+                            Proposal {
+                                kind: Kind::Buffer,
+                                edit: Edit::InsertBuffer {
+                                    net: format!("n{}", i.max(1)),
+                                    cell: cell.into(),
+                                    instance: instance.clone(),
+                                    net_out: format!("o{i}"),
+                                    sinks: vec![],
+                                },
+                                place: Some(PlaceAt {
+                                    instance,
+                                    master: cell.into(),
+                                    anchor: [2_000, 0],
+                                }),
+                                target: Target::LongWire,
+                            }
+                        })
+                        .collect();
+                    let mut stats = LegalizationStats::default();
+                    let batch = legalize_batch(
+                        &mut legal,
+                        &masters,
+                        proposals,
+                        &mut stats,
+                        &|_, _, [x, y]| Ok((x + y).rem_euclid(3_000) != 0),
+                        &Families::default(),
+                        None,
+                    )
+                    .unwrap();
+                    assert!(stats.rejected >= 2);
+                    assert!(batch.placed.len() >= 2);
+                    assert!(legal.position("leaf0").is_none());
+                    let result = batch
+                        .placed
+                        .iter()
+                        .map(|(name, p, _)| (name.clone(), p.placed.x, p.placed.y, p.orientation))
+                        .collect::<Vec<_>>();
+                    legal.rollback_apply(batch.undo);
+                    assert_eq!(legal.positions().count(), 1);
+                    (result, stats.rejected)
+                })
+        };
+        let serial = run(1);
+        assert_eq!(serial, run(4));
+        assert_eq!(serial, run(12));
     }
 
     #[test]

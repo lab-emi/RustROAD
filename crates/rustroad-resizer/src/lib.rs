@@ -80,7 +80,10 @@ impl Default for Operations {
 
 #[derive(Clone, Debug)]
 pub struct ResizerLimits {
+    /// Accepted iterations per repair sweep. Setup can refine a remaining
+    /// violation for one sweep, or two with multiple violating corners.
     pub max_iterations: usize,
+    /// Attempt limit per sweep, including candidates rejected by timing.
     pub max_candidates_per_pass: usize,
     pub max_critical_paths: usize,
     pub max_path_depth: usize,
@@ -219,6 +222,21 @@ pub struct TransformCounts {
     pub slew_rollbacks: usize,
     /// Setup-only counts, including the work of rejected trials.
     pub setup: SetupStats,
+    pub session: SessionStats,
+}
+
+/// Counters for all repair passes, including rejected ECOs. A full
+/// checkpoint is reported separately from sparse propagation.
+#[derive(Debug, Default, Serialize)]
+pub struct SessionStats {
+    pub sparse_trials: u64,
+    pub full_trials: u64,
+    pub refreshes: u64,
+    pub rc_nets: u64,
+    pub waveform_nodes: u64,
+    pub forward_nodes: u64,
+    pub backward_nodes: u64,
+    pub corner_nodes: u64,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -301,10 +319,14 @@ pub fn resize_with_device(
             "select an RC profile or explicit wire rates".into(),
         ));
     }
-    let snapshot = rustroad_workspace::resize::read_base(path, &request.base_rev, placement)?;
+    let (snapshot, libs) = rayon::join(
+        || rustroad_workspace::resize::read_base(path, &request.base_rev, placement),
+        || read_libraries(&request.liberty),
+    );
+    let snapshot = snapshot?;
     let metadata = snapshot.metadata();
     let bundle = metadata.physical.as_ref().unwrap();
-    let libs = read_libraries(&request.liberty)?;
+    let libs = libs?;
     let sdc = read_sdc(&request.sdc)?;
     let names = libs
         .iter()
@@ -344,6 +366,7 @@ pub fn resize_with_device(
         request.rc_profile.as_deref(),
         request.wire_rates,
         &catalog.layer_rc,
+        request.limits.routing_config.as_ref(),
     )?;
     let access_model = request
         .limits
@@ -425,26 +448,22 @@ pub fn resize_with_device(
         limits.post_resize_detail_passes,
         |design, bundle, records| {
             let update = || -> Result<_> {
-                let legal =
-                    legalize::Legalizer::new(design, bundle, records.iter().copied(), &limits)?;
-                let masters = bundle
-                    .connectivity
-                    .masters
-                    .iter()
-                    .map(|m| (m.name.clone(), m.clone()))
-                    .collect();
-                let (model, nl) = model::Model::from_bundle(bundle, masters)?;
+                let (legal, imported) = rayon::join(
+                    || legalize::FinalPlacement::new(design, bundle, records),
+                    || {
+                        let masters = bundle
+                            .connectivity
+                            .masters
+                            .iter()
+                            .map(|m| (m.name.clone(), m.clone()))
+                            .collect();
+                        model::Model::from_bundle(bundle, masters)
+                    },
+                );
+                let legal = legal?;
+                let (model, nl) = imported?;
                 let mut rc = rc::RcTable::new(&model, &nl, &legal, Phase::PostPlace, &out.rates)?;
-                let (libs, sdc) = out.inputs;
-                let timing = session::Timing::new_with_device(
-                    nl, libs, sdc, &mut rc, &limits, device, false,
-                )?;
-                let view = timing.view();
-                Ok((
-                    session::Checks::new(view.keys, view.corners, request.limits.slew_derate)?
-                        .corners,
-                    timing.forward_nodes(),
-                ))
+                out.timing.after_detail(nl, &mut rc)
             };
             let (after, nodes) = update().map_err(|e| {
                 rustroad_workspace::Error::Invalid(format!("post-detail timing: {e}"))

@@ -8,7 +8,8 @@ use rusteda_workspace::edits::Sink;
 
 pub(crate) struct SetupTrial<'a> {
     pub primary: usize,
-    pub accept: &'a dyn Fn(&Checks, Option<usize>) -> bool,
+    pub concurrent: bool,
+    pub accept: &'a dyn Fn(&Checks, TrialChecks<'_>, Option<usize>) -> bool,
     pub stats: &'a mut crate::SetupStats,
 }
 
@@ -31,7 +32,7 @@ impl SetupTrial<'_> {
 enum Undo {
     Cell(InstId, CellId),
     Move(PinId, Conn),
-    Buffer(InstId),
+    Buffer(String),
     Clone(InstId, NetId),
 }
 
@@ -42,8 +43,10 @@ fn rollback(nl: &mut GateNetlist, journal: Vec<Undo>) -> Result<()> {
             Undo::Move(pin, from) => {
                 nl.move_pin(pin, from)?;
             }
-            Undo::Buffer(inst) => {
-                nl.remove_buffer(inst)?;
+            Undo::Buffer(instance) => {
+                // Inserting on an output port creates a new *input*
+                // net. Preserve the immutable port bit on removal.
+                edits::apply(nl, &Edit::RemoveBuffer { instance }, &|_| None)?;
             }
             Undo::Clone(inst, net) => {
                 nl.remove_instance(inst)?;
@@ -115,9 +118,7 @@ fn apply(
         }
         let applied = edits::apply(nl, edit, pins)?;
         match edit {
-            Edit::InsertBuffer { instance, .. } => journal.push(Undo::Buffer(
-                nl.find_instance(instance).expect("applied buffer"),
-            )),
+            Edit::InsertBuffer { instance, .. } => journal.push(Undo::Buffer(instance.clone())),
             Edit::Clone {
                 new_instance,
                 new_net,
@@ -144,15 +145,77 @@ fn apply(
 }
 
 impl Timing {
+    /// Apply a legalized single edit or a disjoint batch (DRV, hold, area).
+    /// The caller owns legalization. A false validity or acceptance predicate
+    /// leaves connectivity, parasitics and the timing checkpoint unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_batch(
+        &mut self,
+        estimate: &Estimate<'_>,
+        rc: &mut RcTable,
+        edits: &[Edit],
+        placement: Option<(&str, PlacementEdit)>,
+        before: &mut Checks,
+        valid: impl FnOnce(&GateNetlist) -> bool,
+        primary: Option<usize>,
+        accept: impl FnMut(&GateNetlist, &Checks, TrialChecks<'_>, Option<usize>) -> bool,
+    ) -> Result<bool> {
+        self.transact(
+            estimate,
+            rc,
+            edits,
+            &[],
+            placement,
+            before,
+            valid,
+            primary,
+            accept,
+            None,
+        )
+    }
+
+    /// The setup variant adds reversible load transfers before the edits, and
+    /// allows the primary corner to reject a batch before the other corners.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_setup(
         &mut self,
         estimate: &Estimate<'_>,
         rc: &mut RcTable,
         edits: &[Edit],
         moves: &[(PinId, NetId)],
+        before: &mut Checks,
         trial: &mut SetupTrial<'_>,
         valid: impl FnOnce(&GateNetlist) -> bool,
-    ) -> Result<Option<Checks>> {
+    ) -> Result<bool> {
+        self.transact(
+            estimate,
+            rc,
+            edits,
+            moves,
+            None,
+            before,
+            valid,
+            Some(trial.primary),
+            |_, _, _, _| true,
+            Some(trial),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transact(
+        &mut self,
+        estimate: &Estimate<'_>,
+        rc: &mut RcTable,
+        edits: &[Edit],
+        moves: &[(PinId, NetId)],
+        placement: Option<(&str, PlacementEdit)>,
+        before: &mut Checks,
+        valid: impl FnOnce(&GateNetlist) -> bool,
+        primary: Option<usize>,
+        mut accept: impl FnMut(&GateNetlist, &Checks, TrialChecks<'_>, Option<usize>) -> bool,
+        mut trial: Option<&mut SetupTrial<'_>>,
+    ) -> Result<bool> {
+        self.prepare_patch();
         let mut journal = Vec::new();
         let mut patch = None;
         let result = (|| {
@@ -165,28 +228,65 @@ impl Timing {
             )?;
             let nl = &self.current.netlist;
             if !valid(nl) {
-                return Ok(None);
+                return Ok(false);
             }
-            let dirty = dirty_keys(nl, &touched, estimate.model)?;
-            patch = Some(rc.patch(RcTable::estimate_edits(
+            let (undo, bindings) = rc.replace(
                 estimate.model,
                 nl,
                 estimate.legal,
-                None,
+                placement,
                 estimate.rates,
                 &touched,
-            )?));
-            self.analyze_state(nl, rc, Some(dirty), Some(trial))
-        })();
-        if let Ok(Some((state, checks))) = result {
+            )?;
+            patch = Some(undo);
+            if bindings.len() == touched.len() {
+                let mut veto = false;
+                let screening = match trial.as_ref() {
+                    Some(t) if t.concurrent => Screening::Concurrent(t.primary),
+                    _ => Screening::Sequential(primary),
+                };
+                let decision =
+                    self.patch(&bindings, before, screening, |nl, before, checks, only| {
+                        let ok = match &trial {
+                            Some(t) => (t.accept)(before, checks, only),
+                            None => accept(nl, before, checks, only),
+                        };
+                        veto = only.is_some() && !ok;
+                        ok
+                    })?;
+                if let Decision::Accepted(work) | Decision::Rejected(work) = decision {
+                    if let Some(t) = trial.as_mut() {
+                        t.charge((work.wave, work.forward, work.nodes));
+                        t.stats.primary_rejected += usize::from(veto);
+                    }
+                    return Ok(matches!(decision, Decision::Accepted(_)));
+                }
+            }
+            self.profile.full_trials += 1;
+            let nl = &self.current.netlist;
+            let dirty = dirty_keys(nl, &touched, estimate.model)?;
+            let screened = trial.is_some();
+            let Some((state, checks)) =
+                self.analyze_state(nl, rc, Some(dirty), trial.map(|t| (&*before, t)), true)?
+            else {
+                return Ok(false);
+            };
+            if !screened && !accept(nl, before, TrialChecks::Full(&checks), None) {
+                return Ok(false);
+            }
             self.current.state = state;
-            return Ok(Some(checks));
+            *before = checks;
+            Ok(true)
+        })();
+        if let Ok(true) = result {
+            self.checkpoint(rc, before)?;
+            return Ok(true);
         }
         if let Some(undo) = patch {
             rc.rollback(undo);
         }
         rollback(&mut self.current.netlist, journal)?;
-        result.map(|_| None)
+        result
     }
 }
 
@@ -227,4 +327,36 @@ fn rollback_returns_cloned_sink_and_topology_to_original_driver() {
             .into_iter()
             .all(|p| nl.pin(p).unwrap().conn == Some(Conn::Net(branch)))
     );
+}
+
+#[test]
+fn rejected_output_isolation_restores_the_original_port_net() {
+    use rusteda_core::netlist::{PinDir, PortDir};
+    let pins = vec![("A".into(), PinDir::Input), ("Y".into(), PinDir::Output)];
+    let mut nl = GateNetlist::new("boundary").unwrap();
+    let cell = nl.add_cell_type("buf", &pins).unwrap();
+    nl.add_port("out", PortDir::Output, None).unwrap();
+    let out = nl.find_net("out", None).unwrap();
+    let driver = nl.add_instance("src", cell).unwrap();
+    let sink = nl.add_instance("load", cell).unwrap();
+    let p = nl.connect(driver, "Y", Conn::Net(out)).unwrap();
+    let q = nl.connect(sink, "A", Conn::Net(out)).unwrap();
+    let edit = Edit::InsertBuffer {
+        net: "out".into(),
+        cell: "buf".into(),
+        instance: "iso".into(),
+        net_out: "internal".into(),
+        sinks: vec![Sink::Port { port: "out".into() }],
+    };
+    let mut journal = Vec::new();
+    apply(&mut nl, &|_| Some(pins.clone()), &[edit], &[], &mut journal).unwrap();
+    let internal = nl.find_net("internal", None).unwrap();
+    assert_eq!(nl.pin(p).unwrap().conn, Some(Conn::Net(internal)));
+    rollback(&mut nl, journal).unwrap();
+    assert!(nl.find_net("internal", None).is_none());
+    assert!(nl.find_instance("iso").is_none());
+    assert_eq!(nl.find_net("out", None), Some(out));
+    for pin in [p, q] {
+        assert_eq!(nl.pin(pin).unwrap().conn, Some(Conn::Net(out)));
+    }
 }

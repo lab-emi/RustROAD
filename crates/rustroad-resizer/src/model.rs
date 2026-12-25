@@ -309,7 +309,7 @@ impl<'a> Model<'a> {
         &self,
         nl: &GateNetlist,
         pin: PinId,
-        legal: &Legalizer,
+        legal: &impl crate::legalize::Coordinates,
         change: Option<(&str, PlacementEdit)>,
     ) -> Option<[i64; 2]> {
         let info = pin_info(nl, pin);

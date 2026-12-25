@@ -10,6 +10,23 @@ use std::collections::{BTreeMap, BTreeSet};
 type Bin = [i64; 2];
 pub(crate) type Access<'a> = dyn Fn(&Master, Orientation, [i64; 2]) -> Result<bool> + 'a;
 
+/// Access is a function of master geometry and the immutable physical
+/// snapshot. Row occupancy and density are checked separately at commit.
+pub(crate) type SnapshotAccess<'a> =
+    dyn Fn(&Master, Orientation, [i64; 2]) -> Result<bool> + Sync + 'a;
+
+#[derive(Default)]
+pub(crate) struct Probes(Vec<(Orientation, [i64; 2], bool)>);
+
+impl Probes {
+    pub(crate) fn check(&self, orientation: Orientation, point: [i64; 2]) -> Option<bool> {
+        self.0
+            .iter()
+            .find(|&&(o, p, _)| o == orientation && p == point)
+            .map(|&(_, _, ok)| ok)
+    }
+}
+
 #[derive(Clone)]
 struct LegalRow {
     orientation: Orientation,
@@ -43,6 +60,59 @@ pub(crate) struct Legalizer {
     x_radius: i64,
     y_radius: i64,
     max_density_pct: f64,
+}
+
+/// RC estimation only needs pin coordinates. Final detail placement has
+/// already been legalized, so it needs no occupancy or blockage index.
+pub(crate) trait Coordinates: Sync {
+    fn position(&self, name: &str) -> Option<(Placed, Orientation)>;
+}
+
+impl Coordinates for Legalizer {
+    fn position(&self, name: &str) -> Option<(Placed, Orientation)> {
+        self.position(name)
+    }
+}
+
+pub(crate) struct FinalPlacement(rustc_hash::FxHashMap<String, (Placed, Orientation)>);
+
+impl FinalPlacement {
+    pub fn new(design: &Design, bundle: &PhysicalBundle, records: &[Placed]) -> Result<Self> {
+        let mut positions = rustc_hash::FxHashMap::default();
+        positions.reserve(records.len());
+        visit_positions(design, bundle, records.iter().copied(), |name, p, o, _| {
+            positions.insert(name, (p, o));
+        })?;
+        Ok(Self(positions))
+    }
+}
+
+impl Coordinates for FinalPlacement {
+    fn position(&self, name: &str) -> Option<(Placed, Orientation)> {
+        self.0.get(name).copied()
+    }
+}
+
+fn visit_positions(
+    design: &Design,
+    bundle: &PhysicalBundle,
+    positions: impl Iterator<Item = Placed>,
+    mut visit: impl FnMut(String, Placed, Orientation, bool),
+) -> Result<()> {
+    let fillers: BTreeSet<_> = bundle
+        .generated_fillers
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for (c, placed) in design.cells.iter().zip(positions) {
+        if fillers.contains(c.name.as_str()) {
+            continue;
+        }
+        let orientation = rustroad_core::placed_orientation_for(design, c, &placed)?;
+        let name = names::escape_segment(&c.name);
+        visit(name, placed, orientation, c.fixed.is_some());
+    }
+    Ok(())
 }
 
 impl Legalizer {
@@ -96,37 +166,32 @@ impl Legalizer {
             let open = subtract_blockages(r, site, &blockages);
             this.rows.get_mut(&r.y).unwrap().segments.extend(open);
         }
-        let fillers: BTreeSet<_> = bundle
-            .generated_fillers
-            .iter()
-            .map(String::as_str)
-            .collect();
-        for (c, placed) in design.cells.iter().zip(positions) {
-            if fillers.contains(c.name.as_str()) {
-                continue;
-            }
-            let orientation = rustroad_core::placed_orientation_for(design, c, &placed)?;
-            let name = names::escape_segment(&c.name);
-            if c.fixed.is_some() {
-                this.positions.insert(
-                    name,
-                    CellPosition {
-                        placed,
-                        orientation,
-                        fixed: true,
-                    },
-                );
-            } else {
-                this.apply(
-                    &name,
-                    PlacementEdit {
-                        placed,
-                        orientation,
-                        displacement: 0,
-                    },
-                );
-            }
-        }
+        visit_positions(
+            design,
+            bundle,
+            positions,
+            |name, placed, orientation, fixed| {
+                if fixed {
+                    this.positions.insert(
+                        name,
+                        CellPosition {
+                            placed,
+                            orientation,
+                            fixed: true,
+                        },
+                    );
+                } else {
+                    this.apply(
+                        &name,
+                        PlacementEdit {
+                            placed,
+                            orientation,
+                            displacement: 0,
+                        },
+                    );
+                }
+            },
+        )?;
         Ok(this)
     }
 
@@ -146,6 +211,25 @@ impl Legalizer {
         self.positions
             .iter()
             .map(|(n, p)| (n.as_str(), [p.placed.x, p.placed.y]))
+    }
+
+    /// Guess sites using this row snapshot. Retain only successful
+    /// observations of the access predicate, never a placement decision.
+    /// A speculative error is retried in order if the site is needed.
+    pub(crate) fn probe(
+        &self,
+        name: &str,
+        master: &Master,
+        anchor: [i64; 2],
+        access: &SnapshotAccess<'_>,
+    ) -> Probes {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let _ = self.plan(name, master, anchor, &|master, orientation, point| {
+            let ok = access(master, orientation, point)?;
+            seen.borrow_mut().push((orientation, point, ok));
+            Ok(ok)
+        });
+        Probes(seen.into_inner())
     }
 
     pub fn plan(
@@ -208,77 +292,99 @@ impl Legalizer {
         }
         let flex = master.symmetry.iter().any(|s| s == "X");
         let removed = old.map(|p| self.covered_bins(p.placed));
-        for (&y, row) in self
-            .rows
-            .range(ay.saturating_sub(y_radius)..=ay.saturating_add(y_radius))
-        {
-            let dy = ay.abs_diff(y);
-            if (row.orientation.is_flipped_y() && !flex) || best.is_some_and(|b| dy > b.0) {
-                continue;
-            }
-            for &(start, end) in &row.segments {
-                let Some(last) = end.checked_sub(width) else {
-                    continue;
-                };
-                let lo = x_min.max(start);
-                let hi = x_max.min(last);
-                if lo > hi {
+        // A Manhattan shell is a complete prefix of the placement order,
+        // including every tie on its outer boundary. Grow it geometrically
+        // only if all closer sites failed. Keep one escape budget across
+        // shells and never ask about the same site twice.
+        let limit = x_radius as u64 + y_radius as u64;
+        let mut radius = (self.site[0] as u64)
+            .saturating_mul(8)
+            .max(self.site[1] as u64)
+            .min(limit);
+        let mut first = 0;
+        let mut remaining = 64;
+        loop {
+            let dy_max = radius.min(y_radius as u64) as i64;
+            for (&y, row) in self
+                .rows
+                .range(ay.saturating_sub(dy_max)..=ay.saturating_add(dy_max))
+            {
+                let dy = ay.abs_diff(y);
+                if (row.orientation.is_flipped_y() && !flex) || best.is_some_and(|b| dy > b.0) {
                     continue;
                 }
-                let step = i128::from(self.site[0]);
-                let origin = i128::from(start);
-                let mut x = origin + (i128::from(lo) - origin + step - 1).div_euclid(step) * step;
-                while x <= i128::from(hi) {
-                    let x1 = x as i64;
-                    let score = ax.abs_diff(x1).saturating_add(dy);
-                    if best.is_none_or(|b| (score, y, x1) < (b.0, b.1, b.2)) {
-                        let p = Placed {
-                            mirrored_x,
-                            id: 0,
-                            x: x1,
-                            y,
-                            width,
-                            height,
-                        };
-                        if let Some(after) = collision(row, p, name, self.spacing) {
-                            // All sites up to the right clearance of this interval collide.
-                            x = (x + step).max(
-                                origin
-                                    + (i128::from(after) - origin + step - 1).div_euclid(step)
-                                        * step,
-                            );
-                            continue;
-                        }
-                        if self.density_fits(p, removed.as_ref()) {
-                            if old.is_some() {
-                                best = Some((
-                                    score,
-                                    y,
-                                    x1,
-                                    row.orientation.with_mirrored_x(mirrored_x),
-                                ));
-                            } else {
-                                sites.push((
-                                    score,
-                                    y,
-                                    x1,
-                                    row.orientation.with_mirrored_x(mirrored_x),
-                                ));
+                for &(start, end) in &row.segments {
+                    let Some(last) = end.checked_sub(width) else {
+                        continue;
+                    };
+                    let dx_max = (radius - dy).min(i64::MAX as u64) as i64;
+                    let lo = x_min.max(start).max(ax.saturating_sub(dx_max));
+                    let hi = x_max.min(last).min(ax.saturating_add(dx_max));
+                    if lo > hi {
+                        continue;
+                    }
+                    let step = i128::from(self.site[0]);
+                    let origin = i128::from(start);
+                    let mut x =
+                        origin + (i128::from(lo) - origin + step - 1).div_euclid(step) * step;
+                    while x <= i128::from(hi) {
+                        let x1 = x as i64;
+                        let score = ax.abs_diff(x1).saturating_add(dy);
+                        if score >= first && best.is_none_or(|b| (score, y, x1) < (b.0, b.1, b.2)) {
+                            let p = Placed {
+                                mirrored_x,
+                                id: 0,
+                                x: x1,
+                                y,
+                                width,
+                                height,
+                            };
+                            if let Some(after) = collision(row, p, name, self.spacing) {
+                                // All sites up to the right clearance of this interval collide.
+                                x = (x + step).max(
+                                    origin
+                                        + (i128::from(after) - origin + step - 1).div_euclid(step)
+                                            * step,
+                                );
+                                continue;
+                            }
+                            if self.density_fits(p, removed.as_ref()) {
+                                if old.is_some() {
+                                    best = Some((
+                                        score,
+                                        y,
+                                        x1,
+                                        row.orientation.with_mirrored_x(mirrored_x),
+                                    ));
+                                } else {
+                                    sites.push((
+                                        score,
+                                        y,
+                                        x1,
+                                        row.orientation.with_mirrored_x(mirrored_x),
+                                    ));
+                                }
                             }
                         }
+                        x += step;
                     }
-                    x += step;
                 }
             }
-        }
-        // Escape queries are considerably more expensive than row checks.
-        // Query in exact cost order, never accept an unchecked fallback.
-        sites.sort_unstable_by_key(|s| (s.0, s.1, s.2));
-        for site in sites.into_iter().take(64) {
-            if access(master, site.3, [site.2, site.1])? {
-                best = Some(site);
+            // Escape queries are considerably more expensive than row checks.
+            // Query in exact cost order, never accept an unchecked fallback.
+            sites.sort_unstable_by_key(|s| (s.0, s.1, s.2));
+            for site in sites.drain(..).take(remaining) {
+                remaining -= 1;
+                if access(master, site.3, [site.2, site.1])? {
+                    best = Some(site);
+                    break;
+                }
+            }
+            if best.is_some() || remaining == 0 || radius == limit {
                 break;
             }
+            first = radius + 1;
+            radius = radius.saturating_mul(3).min(limit);
         }
         Ok(best.map(|(displacement, y, x, orientation)| PlacementEdit {
             placed: Placed {
@@ -375,25 +481,26 @@ impl Legalizer {
     }
 
     fn covered_bins(&self, p: Placed) -> Vec<(Bin, i128)> {
+        self.bin_areas(p).collect()
+    }
+
+    fn bin_areas(&self, p: Placed) -> impl Iterator<Item = (Bin, i128)> {
         let horizontal =
             |x: i64| ((i128::from(x) - i128::from(self.core.lx)) / i128::from(self.bin[0])) as i64;
         let vertical =
             ((i128::from(p.y) - i128::from(self.core.ly)) / i128::from(self.bin[1])) as i64;
         let last = p.x + p.width;
-        (horizontal(p.x)..=horizontal(last - 1))
-            .map(|bx| {
-                let bin = [bx, vertical];
-                let [x, _] = self.bin_origin(bin);
-                let area = (i128::from(last).min(x + i128::from(self.bin[0]))
-                    - i128::from(p.x).max(x))
-                    * i128::from(p.height);
-                (bin, area)
-            })
-            .collect()
+        (horizontal(p.x)..=horizontal(last - 1)).map(move |bx| {
+            let bin = [bx, vertical];
+            let [x, _] = self.bin_origin(bin);
+            let area = (i128::from(last).min(x + i128::from(self.bin[0])) - i128::from(p.x).max(x))
+                * i128::from(p.height);
+            (bin, area)
+        })
     }
 
     fn density_fits(&self, p: Placed, removed: Option<&Vec<(Bin, i128)>>) -> bool {
-        self.covered_bins(p).into_iter().all(|(bin, area)| {
+        self.bin_areas(p).all(|(bin, area)| {
             let removed = removed
                 .and_then(|bins| bins.iter().find(|(b, _)| *b == bin))
                 .map_or(0, |(_, area)| *area);
@@ -617,6 +724,57 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn expanding_shells_visit_the_same_64_sites_as_exhaustive_search() {
+        let (mut legal, master) = fixture();
+        legal.core.uy = 12_000;
+        legal.y_radius = 20_000;
+        for i in 2..6 {
+            legal.rows.insert(i * 2_000, legal.rows[&2_000].clone());
+        }
+        // Include anchors outside the core, off-grid points and exact
+        // ties between rows, with holes, occupancy and spacing constraints.
+        for anchor in [[0, 0], [1_500, 3_000], [-23_105, 10_760], [21_300, -625]] {
+            let mut reference = Vec::new();
+            for (&y, row) in &legal.rows {
+                for &(start, end) in &row.segments {
+                    for x in (start..=end - master.size[0]).step_by(legal.site[0] as usize) {
+                        let p = Placed {
+                            id: 0,
+                            mirrored_x: false,
+                            x,
+                            y,
+                            width: master.size[0],
+                            height: master.size[1],
+                        };
+                        if collision(row, p, "new", legal.spacing).is_none()
+                            && legal.density_fits(p, None)
+                        {
+                            reference.push((x.abs_diff(anchor[0]) + y.abs_diff(anchor[1]), y, x));
+                        }
+                    }
+                }
+            }
+            reference.sort_unstable();
+            assert!(reference.len() > 64);
+            for success in [1, 21, 64, 65] {
+                let visited = std::cell::RefCell::new(Vec::new());
+                let edit = legal
+                    .plan("new", &master, anchor, &|_, _, [x, y]| {
+                        let mut seen = visited.borrow_mut();
+                        seen.push((x.abs_diff(anchor[0]) + y.abs_diff(anchor[1]), y, x));
+                        Ok(seen.len() == success)
+                    })
+                    .unwrap();
+                assert_eq!(visited.into_inner(), reference[..success.min(64)]);
+                assert_eq!(
+                    edit.map(|site| (site.displacement, site.placed.y, site.placed.x)),
+                    (success <= 64).then(|| reference[success - 1])
+                );
+            }
+        }
     }
 
     #[test]

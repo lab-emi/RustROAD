@@ -1,10 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Multi-corner timing transactions. Liberty/SDC are read once and the
 //! previous lowered RustSTA state seeds each dirty cone.
+//!
+//! The physical repair interface consists of `Timing::view`, `try_batch`
+//! (DRV, hold, area, clock edits), `try_setup` (data edits with transfers
+//! and a primary-corner veto) and `after_detail`. Only a true result
+//! publishes the trial. Legalization is owned by the caller. A batch that
+//! changes clocks or requires unsupported timing semantics goes through
+//! the general engine. Every eight accepted batches an independent full
+//! solve compares live node values, required times, checks and endpoints.
+//! The graph in a view is a clock/launch checkpoint. Use the live pin
+//! map, node-ordered values, backward tables and driver_load for data.
 use crate::legalize::{Legalizer, PlacementEdit};
 use crate::model::{Model, cell_pins};
 use crate::rc::{RcTable, WireModel};
 use crate::{CornerMetrics, DrvCounts, Error, ResizerLimits, Result};
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use rusteda_core::job::{Ctx, Diag};
 use rusteda_core::liberty::Library;
@@ -17,6 +28,9 @@ use ruststa::engine::analysis::{
 };
 use ruststa::engine::delay::spef::{ParasiticInput, ReductionCache};
 use ruststa::engine::graph::TimingGraph;
+use ruststa::engine::incr::physical::{
+    Decision, EcoView, Journal, NetPatch, PhysicalSession, Screening,
+};
 use ruststa::engine::incr::{
     CornerBackwardState, NodeMapping, PriorAnalysis, PriorCorner, SessionNodeKey,
     propagate_backward_all, propagate_backward_cone, session_node_keys,
@@ -27,11 +41,15 @@ use ruststa::engine::prop::lower::LoweredCorner;
 use ruststa::engine::types::NodeId;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+mod refresh;
+mod sparse;
 
 pub(crate) struct Timing {
     slew_derate: f64,
     corner_libs: Vec<(String, Vec<Library>)>,
     current: Candidate,
+    committed: usize,
+    pub profile: crate::SessionStats,
     sdc: Sdc,
     options: AnalysisOptions,
     compute_backward: bool,
@@ -41,6 +59,7 @@ pub(crate) struct Timing {
 pub(crate) struct Candidate {
     pub netlist: GateNetlist,
     state: CandidateState,
+    #[cfg(test)]
     pub checks: Checks,
 }
 
@@ -50,19 +69,27 @@ struct CandidateState {
     lowered: Vec<LoweredCorner<'static>>,
     backward: Vec<CornerBackwardState>,
     keys: Vec<SessionNodeKey>,
+    ids: FxHashMap<SessionNodeKey, NodeId>,
+    constraints: CompiledConstraints,
+    live: Option<PhysicalSession>,
+    edited: bool,
+    clocks: BTreeSet<NetId>,
     pub forward_nodes: u64,
 }
 
 pub(crate) struct TimingView<'a> {
     pub nl: &'a GateNetlist,
+    pub clocks: &'a BTreeSet<NetId>,
+    live: Option<&'a PhysicalSession>,
     pub graph: &'a TimingGraph,
     pub corners: &'a [CornerAnalysis],
     lowered: &'a [LoweredCorner<'static>],
     pub backward: &'a [CornerBackwardState],
     pub keys: &'a [SessionNodeKey],
+    pub ids: &'a FxHashMap<SessionNodeKey, NodeId>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Checks {
     pub corners: Vec<CornerMetrics>,
     // Soft transition goals drive sizing only. Preserve unmodified hard
@@ -74,12 +101,6 @@ pub(crate) struct Checks {
 }
 
 pub(crate) type RcUndo = Vec<(NetId, Option<spef::Net>)>;
-
-impl Candidate {
-    pub fn forward_nodes(&self) -> u64 {
-        self.state.forward_nodes
-    }
-}
 
 impl Timing {
     #[cfg_attr(
@@ -159,7 +180,7 @@ impl Timing {
         let backward = if compute_backward {
             analysis
                 .corners
-                .iter()
+                .par_iter()
                 .enumerate()
                 .map(|(i, c)| {
                     propagate_backward_all(
@@ -174,20 +195,29 @@ impl Timing {
         } else {
             Vec::new()
         };
+        #[cfg(test)]
         let checks = Checks::new(&keys, &analysis.corners, limits.slew_derate)?;
         let current = Candidate {
-            netlist,
             state: CandidateState {
+                clocks: clock_nets(&netlist, &keys, &analysis.corners),
+                edited: false,
                 graph: analysis.graph,
                 corners: analysis.corners,
                 lowered: record.lowered,
                 backward,
+                ids: index_keys(&keys),
+                constraints: analysis.constraints,
+                live: None,
                 keys,
                 forward_nodes: record.evaluated.iter().sum(),
             },
+            netlist,
+            #[cfg(test)]
             checks,
         };
         Ok(Self {
+            committed: 0,
+            profile: Default::default(),
             reductions,
             corner_libs: libs,
             slew_derate: limits.slew_derate,
@@ -198,197 +228,14 @@ impl Timing {
         })
     }
 
-    pub fn into_inputs(self) -> (Vec<(String, Vec<Library>)>, Sdc) {
-        (self.corner_libs, self.sdc)
-    }
-
-    pub fn view(&self) -> TimingView<'_> {
-        let c = &self.current;
-        TimingView {
-            nl: &c.netlist,
-            graph: &c.state.graph,
-            corners: &c.state.corners,
-            lowered: &c.state.lowered,
-            backward: &c.state.backward,
-            keys: &c.state.keys,
-        }
-    }
-
-    pub fn try_edit(
-        &self,
-        estimate: &Estimate<'_>,
-        rc: &mut RcTable,
-        edit: &Edit,
-        placement: Option<(&str, PlacementEdit)>,
-    ) -> Result<(Candidate, RcUndo)> {
-        let prior_view = self.view();
-        let mut nl = prior_view.nl.clone();
-        let applied = edits::apply(&mut nl, edit, &|name| {
-            estimate.model.masters.get(name).map(cell_pins)
-        })?;
-        let mut touched: BTreeSet<_> = applied.nets.into_iter().collect();
-        if let Some((inst, _)) = placement {
-            for design in [prior_view.nl, &nl] {
-                if let Some(id) = design.find_instance(inst) {
-                    for &p in &design.instance(id)?.connected {
-                        if let Some(Conn::Net(n)) = design.pin(p)?.conn {
-                            touched.insert(n);
-                        }
-                    }
-                }
-            }
-        }
-        let dirty = dirty_keys(&nl, &touched, estimate.model)?;
-        let patch = RcTable::estimate_edits(
-            estimate.model,
-            &nl,
-            estimate.legal,
-            placement,
-            estimate.rates,
-            &touched,
-        )?;
-        let undo = rc.patch(patch);
-        match self.analyze(nl, rc, Some(dirty)) {
-            Ok(candidate) => Ok((candidate, undo)),
-            Err(e) => {
-                rc.rollback(undo);
-                Err(e)
-            }
-        }
-    }
-
-    /// Apply a batch of edits with pre-legalized placements in a single
-    /// incremental STA transaction.
-    pub fn try_edits(
-        &self,
-        estimate: &Estimate<'_>,
-        rc: &mut RcTable,
-        edits: &[Edit],
-        legal_after: &Legalizer,
-        placed_instances: &[&str],
-    ) -> Result<(Candidate, RcUndo)> {
-        self.try_edits_with_moves(estimate, rc, edits, &[], legal_after, placed_instances)
-    }
-
-    /// The uncommitted candidate includes both structural edits and load
-    /// transfers. Re-estimate both ends of each transfer.
-    pub fn try_edits_with_moves(
-        &self,
-        estimate: &Estimate<'_>,
-        rc: &mut RcTable,
-        edits: &[Edit],
-        moves: &[(PinId, NetId)],
-        legal_after: &Legalizer,
-        placed_instances: &[&str],
-    ) -> Result<(Candidate, RcUndo)> {
-        let prior_view = self.view();
-        let mut nl = prior_view.nl.clone();
-        let mut touched = BTreeSet::new();
-        for &(pin, to) in moves {
-            if let Conn::Net(from) = nl.move_pin(pin, Conn::Net(to))? {
-                touched.insert(from);
-            }
-            touched.insert(to);
-        }
-        for edit in edits {
-            let applied = edits::apply(&mut nl, edit, &|name| {
-                estimate.model.masters.get(name).map(cell_pins)
-            })?;
-            touched.extend(applied.nets);
-        }
-        for &inst in placed_instances {
-            for design in [prior_view.nl, &nl] {
-                if let Some(id) = design.find_instance(inst) {
-                    for &p in &design.instance(id)?.connected {
-                        if let Some(Conn::Net(n)) = design.pin(p)?.conn {
-                            touched.insert(n);
-                        }
-                    }
-                }
-            }
-        }
-        let dirty = dirty_keys(&nl, &touched, estimate.model)?;
-        let patch = RcTable::estimate_edits(
-            estimate.model,
-            &nl,
-            legal_after,
-            None,
-            estimate.rates,
-            &touched,
-        )?;
-        let undo = rc.patch(patch);
-        match self.analyze(nl, rc, Some(dirty)) {
-            Ok(candidate) => Ok((candidate, undo)),
-            Err(e) => {
-                rc.rollback(undo);
-                Err(e)
-            }
-        }
-    }
-
-    pub fn accept(&mut self, candidate: Candidate) {
-        self.current = candidate;
-    }
-
-    pub fn forward_nodes(&self) -> u64 {
-        self.current.state.forward_nodes
-    }
-
-    // TimingSession's public edit API cannot replace its RC input. Use the
-    // same public RustSTA cone engine with newly bound physical parasitics.
-    // `corner_libs` owns the parsed libraries, so no candidate clones or reloads them.
-    fn analyze(
-        &self,
+    /// Re-import assigns new pin handles and detail placement can move
+    /// every cell. Retime from the final coordinates, sharing only compiled
+    /// libraries and exact RC reductions. Never reuse a recycled pin ID.
+    pub fn after_detail(
+        self,
         nl: GateNetlist,
         rc: &mut RcTable,
-        dirty: Option<FxHashSet<SessionNodeKey>>,
-    ) -> Result<Candidate> {
-        let (state, checks) = self
-            .analyze_state(&nl, rc, dirty, None)?
-            .expect("unscreened transaction");
-        Ok(Candidate {
-            netlist: nl,
-            state,
-            checks,
-        })
-    }
-
-    fn analyze_state(
-        &self,
-        nl: &GateNetlist,
-        rc: &mut RcTable,
-        dirty: Option<FxHashSet<SessionNodeKey>>,
-        mut trial: Option<&mut SetupTrial<'_>>,
-    ) -> Result<Option<(CandidateState, Checks)>> {
-        let old = self.view();
-        let keys = session_node_keys(nl);
-        let mapping = dirty.as_ref().map(|dirty| {
-            let index = old
-                .keys
-                .iter()
-                .enumerate()
-                .map(|(i, &k)| (k, NodeId(i as u32)))
-                .collect();
-            NodeMapping::from_key_index(&index, old.keys.len(), &keys, dirty)
-        });
-        let prior = PriorAnalysis {
-            graph: old.graph,
-            corners: old
-                .corners
-                .iter()
-                .zip(old.lowered)
-                .map(|(c, lowered)| PriorCorner {
-                    lowered,
-                    node_values: &c.node_values,
-                })
-                .collect(),
-        };
-        let propagation = mapping
-            .as_ref()
-            .map_or(Propagation::Full, |mapping| Propagation::Cone {
-                prior: &prior,
-                mapping,
-            });
+    ) -> Result<(Vec<CornerMetrics>, u64)> {
         let corners: Vec<_> = self
             .corner_libs
             .iter()
@@ -399,20 +246,128 @@ impl Timing {
             .iter()
             .map(|(name, _)| name.clone())
             .collect();
-        let compiled_libs = dirty
+        let compiled = self
+            .current
+            .state
+            .corners
+            .iter()
+            .map(|c| Arc::clone(&c.lib))
+            .collect();
+        let frozen = nl.freeze();
+        let (_, analysis) = rayon::join(
+            || self.current.state.release(),
+            || -> Result<_> {
+                let constraints = CompiledConstraints::compile(&self.sdc, &frozen, &corners)
+                    .map_err(|e| timing_diags(e.diags))?;
+                with_rc(rc, self.options, &names, &self.reductions, |options| {
+                    EngineAnalysis::analyze_with_shared_libs(
+                        &frozen,
+                        &corners,
+                        Some(compiled),
+                        constraints,
+                        &options,
+                        Ctx::NONE,
+                        Propagation::Full,
+                        false,
+                    )
+                    .map_err(timing_diags)
+                })
+            },
+        );
+        let (analysis, record) = analysis?;
+        let mut summaries = Vec::with_capacity(corners.len());
+        for c in &analysis.corners {
+            check_budget(c)?;
+            summaries.push(sparse::metrics(c));
+        }
+        Ok((summaries, record.evaluated.iter().sum()))
+    }
+
+    pub fn view(&self) -> TimingView<'_> {
+        let c = &self.current;
+        TimingView {
+            nl: &c.netlist,
+            clocks: &c.state.clocks,
+            live: c.state.live.as_ref(),
+            graph: &c.state.graph,
+            corners: &c.state.corners,
+            lowered: &c.state.lowered,
+            backward: &c.state.backward,
+            keys: &c.state.keys,
+            ids: &c.state.ids,
+        }
+    }
+
+    pub fn forward_nodes(&self) -> u64 {
+        self.current.state.forward_nodes
+    }
+
+    // TimingSession's public edit API cannot replace its RC input. Use the
+    // same public RustSTA cone engine with newly bound physical parasitics.
+    // `corner_libs` owns the parsed libraries, so no candidate clones or reloads them.
+    fn analyze_state(
+        &self,
+        nl: &GateNetlist,
+        rc: &mut RcTable,
+        dirty: Option<FxHashSet<SessionNodeKey>>,
+        mut trial: Option<(&Checks, &mut SetupTrial<'_>)>,
+        reuse_waveforms: bool,
+    ) -> Result<Option<(CandidateState, Checks)>> {
+        let old = self.view();
+        let keys = session_node_keys(nl);
+        let mapping = dirty
             .as_ref()
-            .map(|_| old.corners.iter().map(|c| Arc::clone(&c.lib)).collect());
+            .filter(|_| !self.current.state.edited)
+            .map(|dirty| NodeMapping::from_key_index(old.ids, old.keys.len(), &keys, dirty));
+        let prior = old.prior();
+        // The overlay never mutates the immutable lowering. Revalidate each
+        // waveform against its actual freshly bound inputs at a checkpoint.
+        // Every appended pin is absent from the last checkpoint graph.
+        let refresh;
+        let propagation = if let Some(mapping) = &mapping {
+            Propagation::Cone {
+                prior: &prior,
+                mapping,
+            }
+        } else if reuse_waveforms {
+            refresh =
+                NodeMapping::from_key_index(old.ids, old.keys.len(), &keys, &FxHashSet::default());
+            if dirty.is_some() {
+                old.rebind(&prior, &refresh)
+            } else {
+                // Checkpoints never read the live physical row overlay.
+                Propagation::Refresh {
+                    prior: &prior,
+                    mapping: &refresh,
+                }
+            }
+        } else {
+            Propagation::Full
+        };
+        let corners: Vec<_> = self
+            .corner_libs
+            .iter()
+            .map(|(name, libs)| CornerLibs::new(name, libs))
+            .collect();
+        let names: Vec<_> = self
+            .corner_libs
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        // The Liberty model is immutable. A full reference analysis may
+        // share these tables but never a graph, load, launch or reduction.
+        let compiled_libs = Some(old.corners.iter().map(|c| Arc::clone(&c.lib)).collect());
         let frozen = nl.freeze();
         let constraints = CompiledConstraints::compile(&self.sdc, &frozen, &corners)
             .map_err(|e| timing_diags(e.diags))?;
-        let primary = trial.as_ref().map(|t| t.primary);
+        let primary = trial.as_ref().map(|(_, t)| t.primary);
         let mut failure = None;
         let mut first_work = (0, 0, 0);
         let mut accept = |corner: &CornerAnalysis, record: &PropagationRecord| {
-            let t = trial.as_ref().expect("selected setup corner");
+            let (before, t) = trial.as_ref().expect("selected setup corner");
             first_work = work(record);
             match Checks::new(&keys, std::slice::from_ref(corner), self.slew_derate) {
-                Ok(checks) => (t.accept)(&checks, Some(t.primary)),
+                Ok(checks) => (t.accept)(before, TrialChecks::Full(&checks), Some(t.primary)),
                 Err(e) => {
                     failure = Some(e);
                     false
@@ -429,7 +384,7 @@ impl Timing {
             &names,
             // An independent full reanalysis must not read or replace
             // the live session's per-net reductions.
-            if mapping.is_some() {
+            if dirty.is_some() {
                 &self.reductions
             } else {
                 &[]
@@ -453,16 +408,16 @@ impl Timing {
             return Err(error);
         }
         let Some((analysis, record)) = outcome else {
-            if let Some(t) = trial {
+            if let Some((_, t)) = trial {
                 t.charge(first_work);
                 t.stats.primary_rejected += 1;
             }
             return Ok(None);
         };
         let checks = Checks::new(&keys, &analysis.corners, self.slew_derate)?;
-        if let Some(t) = trial.as_mut() {
+        if let Some((before, t)) = trial.as_mut() {
             t.charge(work(&record));
-            if !(t.accept)(&checks, None) {
+            if !(t.accept)(before, TrialChecks::Full(&checks), None) {
                 return Ok(None);
             }
         }
@@ -472,10 +427,15 @@ impl Timing {
             Vec::new()
         };
         let state = CandidateState {
+            clocks: clock_nets(nl, &keys, &analysis.corners),
+            edited: false,
             graph: analysis.graph,
             corners: analysis.corners,
             lowered: record.lowered,
             backward,
+            ids: index_keys(&keys),
+            constraints: analysis.constraints,
+            live: None,
             keys,
             forward_nodes: record.evaluated.iter().sum(),
         };
@@ -483,7 +443,103 @@ impl Timing {
     }
 }
 
+impl TimingView<'_> {
+    fn rebind<'p>(
+        &'p self,
+        prior: &'p PriorAnalysis<'p>,
+        mapping: &'p NodeMapping,
+    ) -> Propagation<'p> {
+        match self.live {
+            Some(session) => Propagation::Rebind {
+                prior,
+                mapping,
+                session,
+                corners: self.corners,
+            },
+            None => Propagation::Refresh { prior, mapping },
+        }
+    }
+
+    fn prior(&self) -> PriorAnalysis<'_> {
+        PriorAnalysis {
+            graph: self.graph,
+            corners: self
+                .corners
+                .iter()
+                .zip(self.lowered)
+                .map(|(c, lowered)| PriorCorner {
+                    lowered,
+                    node_values: &c.node_values,
+                })
+                .collect(),
+        }
+    }
+
+    /// Actual late pi load for the requested output. The immutable graph
+    /// suffices only when no physical overlay is active.
+    pub fn driver_load(
+        &self,
+        corner: usize,
+        node: NodeId,
+        tr: ruststa::engine::types::Tr,
+    ) -> Option<ruststa::engine::delay::wire::DriverLoad> {
+        let row = if let Some(live) = self.live {
+            live.net_row(node)?
+        } else {
+            self.graph.outgoing(node).iter().find_map(|&i| {
+                match self.graph.arcs()[i as usize].kind {
+                    ruststa::engine::graph::ArcKind::Net { net } => Some(net),
+                    _ => None,
+                }
+            })?
+        };
+        let loads = &self.corners[corner].net_loads;
+        Some(loads.physical[row.index()].map_or_else(
+            || loads.driver_loads[row.index()][tr.index()][1],
+            |l| l[tr.index() * 2 + 1],
+        ))
+    }
+}
+
+fn clock_nets(
+    nl: &GateNetlist,
+    keys: &[SessionNodeKey],
+    corners: &[CornerAnalysis],
+) -> BTreeSet<NetId> {
+    let ports: Vec<_> = nl
+        .ports()
+        .iter()
+        .flat_map(|p| p.bits.iter().copied())
+        .collect();
+    keys.iter()
+        .enumerate()
+        .filter_map(|(i, k)| {
+            let node = NodeId(i as u32);
+            if !corners.iter().any(|c| {
+                !c.clock_model.node_clocks(node).is_empty()
+                    || !c.clock_model.logic_network_clocks(node).is_empty()
+            }) {
+                return None;
+            }
+            match *k {
+                SessionNodeKey::Pin(pin) => match nl.pin(pin).ok()?.conn? {
+                    Conn::Net(n) => Some(n),
+                    Conn::Const(_) => None,
+                },
+                SessionNodeKey::PortBit(bit) => Some(ports[bit as usize]),
+            }
+        })
+        .collect()
+}
+
+fn index_keys(keys: &[SessionNodeKey]) -> FxHashMap<SessionNodeKey, NodeId> {
+    keys.iter()
+        .enumerate()
+        .map(|(v, &k)| (k, NodeId(v as u32)))
+        .collect()
+}
 mod transaction;
+pub(crate) use sparse::TrialChecks;
 pub(crate) use transaction::SetupTrial;
 use transaction::work;
 
@@ -563,7 +619,7 @@ fn backward_states(
 ) -> Vec<CornerBackwardState> {
     analysis
         .corners
-        .iter()
+        .par_iter()
         .enumerate()
         .map(|(i, c)| {
             if let Some(mapping) = mapping
@@ -602,72 +658,79 @@ const DRV_KINDS: [LimitKind; 3] = [
     LimitKind::MaxFanout,
 ];
 
+fn check_budget(c: &CornerAnalysis) -> Result<()> {
+    for k in DRV_KINDS {
+        let counts = c.limits.kind(k);
+        // Rows are ordered worst-first for each kind.
+        if counts.violating > counts.stored {
+            return Err(Error::Invalid(format!(
+                "DRV row budget truncated violations at corner {}",
+                c.corner_name
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Checks {
     pub fn new(
         keys: &[SessionNodeKey],
         corners: &[CornerAnalysis],
         slew_derate: f64,
     ) -> Result<Self> {
-        let mut out = Self::default();
-        for (i, c) in corners.iter().enumerate() {
-            let s = c.summary();
-            let counts = DRV_KINDS.map(|k| c.limits.kind(k).violating);
-            let mut retained = 0u64;
-            for row in &c.limits.rows {
-                if row.kind == LimitKind::MaxTransition && slew_derate < 1.0 && row.limit > 0.0 {
-                    let slack = row.limit * slew_derate - row.value;
-                    if slack < 0.0 {
-                        out.slew_goals
-                            .insert((i, keys[row.node.index()], row.kind), slack);
+        let parts: Vec<_> = corners
+            .par_iter()
+            .enumerate()
+            .map(|(i, c)| {
+                check_budget(c)?;
+                let mut out = Self::default();
+                for row in &c.limits.rows {
+                    if row.kind == LimitKind::MaxTransition && slew_derate < 1.0 && row.limit > 0.0
+                    {
+                        let slack = row.limit * slew_derate - row.value;
+                        if slack < 0.0 {
+                            out.slew_goals
+                                .insert((i, keys[row.node.index()], row.kind), slack);
+                        }
+                    }
+                    if row.kind.is_drv() && row.slack < 0.0 {
+                        out.drvs
+                            .insert((i, keys[row.node.index()], row.kind), row.slack);
                     }
                 }
-                if row.kind.is_drv() && row.slack < 0.0 {
-                    out.drvs
-                        .insert((i, keys[row.node.index()], row.kind), row.slack);
-                    retained += 1;
+                for endpoint in c.endpoints.endpoints.values() {
+                    // Async controls have distinct recovery/removal records.
+                    // Keep the tightest applicable check at each pin and corner.
+                    if let Some(rec) = endpoint
+                        .hold
+                        .iter()
+                        .chain(&endpoint.removal)
+                        .min_by(|a, b| a.slack.total_cmp(&b.slack))
+                    {
+                        out.hold.insert((i, keys[endpoint.node.index()]), rec.slack);
+                    }
+                    if let Some(rec) = endpoint
+                        .setup
+                        .iter()
+                        .chain(&endpoint.recovery)
+                        .min_by(|a, b| a.slack.total_cmp(&b.slack))
+                    {
+                        out.setup
+                            .insert((i, keys[endpoint.node.index()]), rec.slack);
+                    }
                 }
-            }
-            if retained != counts.iter().sum::<u64>() {
-                return Err(Error::Invalid(format!(
-                    "DRV row budget truncated violations at corner {}",
-                    c.corner_name
-                )));
-            }
-            for endpoint in c.endpoints.endpoints.values() {
-                // Async controls have distinct recovery/removal records.
-                // Keep the tightest applicable check at each pin and corner.
-                if let Some(rec) = endpoint
-                    .hold
-                    .iter()
-                    .chain(&endpoint.removal)
-                    .min_by(|a, b| a.slack.total_cmp(&b.slack))
-                {
-                    out.hold.insert((i, keys[endpoint.node.index()]), rec.slack);
-                }
-                if let Some(rec) = endpoint
-                    .setup
-                    .iter()
-                    .chain(&endpoint.recovery)
-                    .min_by(|a, b| a.slack.total_cmp(&b.slack))
-                {
-                    out.setup
-                        .insert((i, keys[endpoint.node.index()]), rec.slack);
-                }
-            }
-            out.corners.push(CornerMetrics {
-                corner: c.corner_name.clone(),
-                wns_ns: s.wns_setup_ns.map(|v| v.min(0.0)),
-                tns_ns: s.tns_setup_ns,
-                worst_setup_slack_ns: s.wns_setup_ns,
-                worst_hold_slack_ns: s.wns_hold_ns,
-                setup_violations: s.violating_setup,
-                hold_violations: s.violating_hold,
-                drvs: DrvCounts {
-                    slew: counts[0],
-                    cap: counts[1],
-                    fanout: counts[2],
-                },
-            });
+                out.corners.push(sparse::metrics(c));
+                Ok(out)
+            })
+            .collect::<Result<_>>()?;
+        let mut parts = parts.into_iter();
+        let mut out = parts.next().unwrap_or_default();
+        for other in parts {
+            out.corners.extend(other.corners);
+            out.slew_goals.extend(other.slew_goals);
+            out.drvs.extend(other.drvs);
+            out.setup.extend(other.setup);
+            out.hold.extend(other.hold);
         }
         Ok(out)
     }

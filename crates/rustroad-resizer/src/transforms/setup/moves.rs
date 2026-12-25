@@ -4,6 +4,51 @@
 use super::*;
 use ruststa::engine::types::Tr;
 
+struct Stage<'a> {
+    lib: &'a ruststa::engine::input::libview::TimingLib,
+    output: &'a str,
+    source: Tr,
+    dest: Tr,
+    slew: f64,
+    load: ruststa::engine::delay::wire::DriverLoad,
+}
+impl Stage<'_> {
+    fn delay(&self, cell: &str, input: &str) -> Option<f64> {
+        use ruststa::engine::input::libview::{PropArcKind, Sense};
+        let cell = self.lib.cell(cell)?;
+        let from = cell.pin(input)?;
+        let to = cell.pin(self.output)?;
+        cell.arcs
+            .iter()
+            .filter_map(|&id| {
+                let arc = self.lib.arc(id);
+                if arc.from != from || arc.to != to {
+                    return None;
+                }
+                let PropArcKind::Combinational { outs } = arc.kind else {
+                    return None;
+                };
+                if !outs[self.dest.index()]
+                    || match arc.sense {
+                        Sense::Positive => self.source != self.dest,
+                        Sense::Negative => self.source == self.dest,
+                        Sense::Non => false,
+                    }
+                {
+                    return None;
+                }
+                let delay = self
+                    .lib
+                    .arc_delay_drive_checked(id, self.dest, self.slew, self.load, 0.)
+                    .ok()?
+                    .0
+                    .delay;
+                delay.is_finite().then_some(delay)
+            })
+            .max_by(f64::total_cmp)
+    }
+}
+
 fn exchange_gain(slow: f64, fast: f64, critical: f64, sibling: f64) -> Option<f64> {
     let delta = slow - fast;
     (fast > 0.0 && delta > 0.005 && sibling > critical + delta + 0.05).then_some(delta)
@@ -51,7 +96,7 @@ impl Planner<'_> {
             .collect()
     }
 
-    fn swap_moves(&self, pin: PinId, out: &mut Vec<SetupMove>) {
+    fn swap_moves(&self, pin: PinId, stage: &Stage<'_>, out: &mut Vec<SetupMove>) {
         let nl = self.view.nl;
         let info = pin_info(nl, pin);
         if !self.editable(info.instance) || !self.model.can_rewire(pin) {
@@ -72,7 +117,9 @@ impl Planner<'_> {
             return;
         };
         let id = nl.pin(pin).unwrap().inst;
-        let slow = self.families.input(info.cell, info.pin).arc_delay_ns;
+        let Some(slow) = stage.delay(info.cell, info.pin) else {
+            return;
+        };
         for other in group.iter().filter(|name| *name != info.pin) {
             let Ok(pb) = nl.find_pin(id, other.as_str()) else {
                 continue;
@@ -84,7 +131,9 @@ impl Planner<'_> {
             {
                 continue;
             }
-            let fast = self.families.input(info.cell, other).arc_delay_ns;
+            let Some(fast) = stage.delay(info.cell, other) else {
+                continue;
+            };
             let Some(gain) = exchange_gain(slow, fast, self.pin_slack(pin), self.pin_slack(pb))
             else {
                 continue;
@@ -205,16 +254,28 @@ impl Planner<'_> {
         })
     }
 
-    pub(super) fn setup_moves(&self, sequence: &mut usize, worst: f64) -> Vec<SetupMove> {
+    pub(super) fn setup_moves(
+        &self,
+        sequence: &mut usize,
+        worst: f64,
+        existing: &mut rustc_hash::FxHashSet<String>,
+    ) -> Vec<SetupMove> {
         let nl = self.view.nl;
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
         let mut endpoints = BTreeSet::new();
-        let mut existing = nl
-            .nets()
-            .filter_map(|(_, net)| net.name.map(|n| nl.resolve(n).to_owned()))
-            .collect();
         let variants = self.buffer_variants(Target::Setup, 0.);
+        // Aggregate family strength works well when optimizing a single
+        // operating point. If several corners miss setup, use the actual
+        // path's NLDM at each endpoint's limiting corner. Extrapolating
+        // launch strength across corners is especially unreliable.
+        let multiple = self
+            .checks
+            .corners
+            .iter()
+            .filter(|c| c.setup_violations > 0)
+            .nth(1)
+            .is_some();
         for (corner, key, slack) in self.ranked(false) {
             if endpoints.len() >= 12 {
                 break;
@@ -230,6 +291,47 @@ impl Planner<'_> {
                 continue;
             };
             let path = self.timing_path(corner, rec);
+            // Recover the transitions of the winning path, including
+            // inverting gates. The pin with the worst nominal table entry
+            // need not be the slow pin for this waveform and RC load.
+            let mut transition = rec.data_tr;
+            let edges: Vec<_> = path
+                .iter()
+                .map(|n| {
+                    let tr = transition;
+                    if let Some((_, src_tr)) = pred_source(c.node_values.predecessor(
+                        n.index(),
+                        rec.tag.index(),
+                        tr.index(),
+                        An::Late.index(),
+                    )) {
+                        transition = Tr::ALL[src_tr];
+                    }
+                    tr
+                })
+                .collect();
+            let stage = |i: usize| -> Option<Stage<'_>> {
+                let output = *path.get(i)?;
+                let input = *path.get(i + 1)?;
+                let SessionNodeKey::Pin(p) = self.view.keys[output.index()] else {
+                    return None;
+                };
+                let SessionNodeKey::Pin(q) = self.view.keys[input.index()] else {
+                    return None;
+                };
+                if nl.pin(p).ok()?.inst != nl.pin(q).ok()?.inst {
+                    return None;
+                }
+                let slew = c.slew(input, edges[i + 1], An::Late);
+                Some(Stage {
+                    lib: &c.lib,
+                    output: pin_info(nl, p).pin,
+                    source: edges[i + 1],
+                    dest: edges[i],
+                    slew,
+                    load: self.view.driver_load(corner, output, edges[i])?,
+                })
+            };
             let arrival = |node| {
                 Tr::ALL
                     .into_iter()
@@ -251,7 +353,9 @@ impl Planner<'_> {
                 }
                 let info = pin_info(nl, pin);
                 if info.direction == PinDir::Input {
-                    self.swap_moves(pin, &mut out);
+                    if let Some(arc) = i.checked_sub(1).and_then(stage) {
+                        self.swap_moves(pin, &arc, &mut out);
+                    }
                     continue;
                 }
                 if info.direction != PinDir::Output {
@@ -268,8 +372,22 @@ impl Planner<'_> {
                     .and_then(|p| self.families.family(pin_info(nl, p).cell))
                     .and_then(|(f, r)| f.variants[r].drive)
                     .map_or(0., |d| d.recip().min(20.));
-                let delay = path.get(i + 1).map_or(0., |&p| arrival(node) - arrival(p));
                 let base = v.delay_ns.unwrap_or(0.);
+                // Launch pins have no data predecessor. Only charge their
+                // output effort, never their propagated clock latency.
+                let delay = path.get(i + 1).map_or_else(
+                    || {
+                        if multiple {
+                            return 0.;
+                        }
+                        self.view
+                            .driver_load(corner, node, edges[i])
+                            .zip(v.drive)
+                            .filter(|(_, drive)| *drive > 0.)
+                            .map_or(0., |(load, drive)| base + load.total() / drive)
+                    },
+                    |&p| arrival(node) - arrival(p),
+                );
                 let effort = (delay - base).max(0.0);
                 // Output isolation cells are protected against rewiring. A
                 // same-signature stronger identity may still drive the port.
@@ -300,10 +418,18 @@ impl Planner<'_> {
                             0.
                         };
                         let fraction = v.drive.zip(larger.drive).map_or(0.4, |(a, b)| 1. - a / b);
-                        let gain = weight
-                            * (effort * fraction + base
-                                - larger.delay_ns.unwrap_or(base)
-                                - up_r * extra);
+                        let arc_gain = || {
+                            let arc = stage(i)?;
+                            let SessionNodeKey::Pin(p) = prior? else {
+                                return None;
+                            };
+                            let input = pin_info(nl, p).pin;
+                            Some(arc.delay(info.cell, input)? - arc.delay(&larger.name, input)?)
+                        };
+                        let saved = multiple.then(arc_gain).flatten().unwrap_or_else(|| {
+                            effort * fraction + base - larger.delay_ns.unwrap_or(base)
+                        });
+                        let gain = weight * (saved - up_r * extra);
                         out.push(SetupMove {
                             key: self.key(Action::Upsize, pin, None, &larger.name),
                             gain,
@@ -354,7 +480,7 @@ impl Planner<'_> {
                     && self.incident(pin).iter().all(|&n| self.data_net(n))
                     && (rank + 1 == f.variants.len() || rest.len() * 2 >= sinks.len())
                 {
-                    let (clone, wire) = self.fresh_name_pair(&mut existing, sequence);
+                    let (clone, wire) = self.fresh_name_pair(existing, sequence);
                     let edit = Edit::Clone {
                         instance: info.instance.to_owned(),
                         new_instance: clone.clone(),
@@ -410,7 +536,7 @@ impl Planner<'_> {
                     if gain <= 0.002 {
                         continue;
                     }
-                    let names = self.fresh_name_pair(&mut existing, sequence);
+                    let names = self.fresh_name_pair(existing, sequence);
                     let p = self.named_buffer(
                         net,
                         self.sink_pins(group),

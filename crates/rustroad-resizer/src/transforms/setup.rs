@@ -3,7 +3,8 @@
 //! legalized placement, with the same acceptance rule on the primary corner
 //! and the final scenario set.
 use super::*;
-use crate::session::SetupTrial;
+use crate::session::{SetupTrial, TrialChecks};
+pub(super) mod chains;
 mod moves;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -167,8 +168,109 @@ fn su_accept(
     }
     let (w, t) = score(before, primary, limits.setup_margin_ns);
     let (wn, tn) = score(after, None, limits.setup_margin_ns);
+    improves((w, t), (wn, tn))
+}
+
+fn improves((w, t): (f64, f64), (wn, tn): (f64, f64)) -> bool {
     let (dw, dt) = (wn - w, tn - t);
     (dw > 1e-5 && dt > -0.5_f64.max(0.01 * t.abs())) || (dw > -1e-6 && dt > 1e-4)
+}
+
+// The physical session refuses changes in endpoint, check kind, tag or
+// transition. Unchanged limits therefore cannot introduce a new violation.
+// Sum margin violations in the same order as the general acceptance test.
+fn accept_trial(
+    before: &Checks,
+    after: TrialChecks<'_>,
+    primary: Option<usize>,
+    limits: &ResizerLimits,
+    repair_hold: bool,
+) -> bool {
+    let (keys, corners, journal) = match after {
+        TrialChecks::Full(snapshot) => {
+            return su_accept(before, snapshot, primary, limits, repair_hold);
+        }
+        TrialChecks::Sparse {
+            keys,
+            corners,
+            journal,
+        } => (keys, corners, journal),
+    };
+    let select = |i| primary.is_none_or(|p| p == i);
+    let floor = if repair_hold {
+        before
+            .corners
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| select(*i))
+            .filter_map(|(_, c)| c.worst_hold_slack_ns)
+            .fold(0., f64::min)
+    } else {
+        limits.hold_margin_ns
+    };
+    let margin = limits.setup_margin_ns;
+    let (mut w, mut t) = (0_f64, 0.);
+    for (i, c) in corners.iter().enumerate().filter(|(i, _)| select(*i)) {
+        let s = c.summary();
+        if s.wns_hold_ns.is_some_and(|v| v < floor) {
+            return false;
+        }
+        for &idx in journal.limits(i) {
+            let row = &c.limits.rows[idx];
+            let key = (i, keys[row.node.index()], row.kind);
+            let regressed =
+                |slack: f64, old: Option<&f64>| slack < 0. && old.is_none_or(|&v| slack < v);
+            if regressed(row.slack, before.drvs.get(&key))
+                || (row.kind == ruststa::engine::limits::LimitKind::MaxTransition
+                    && limits.slew_derate < 1.
+                    && row.limit > 0.
+                    && regressed(
+                        row.limit * limits.slew_derate - row.value,
+                        before.slew_goals.get(&key),
+                    ))
+            {
+                return false;
+            }
+        }
+        w = w.min(s.wns_setup_ns.unwrap_or(margin) - margin);
+        if margin == 0. {
+            t += s.tns_setup_ns;
+        } else {
+            let mut violations: Vec<_> = c
+                .endpoints
+                .endpoints
+                .values()
+                .filter_map(|e| e.setup.as_ref())
+                .filter(|v| v.slack < margin)
+                .map(|v| v.slack - margin)
+                .collect();
+            violations.sort_unstable_by(f64::total_cmp);
+            t += violations.into_iter().sum::<f64>();
+        }
+    }
+    improves(score(before, primary, margin), (w, t))
+}
+
+// A sweep is a fixed budget of legalizations and trials. Spend another
+// sweep only if the previous one made progress and actual violations
+// remain. One failing corner gets a focused pass bounded by the size of
+// the critical path list. Simultaneous failures permit a second refinement
+// because improving one path group can expose a different limiting corner.
+fn refinement(checks: &Checks, limits: &ResizerLimits, sweep: usize, accepted: usize) -> usize {
+    let failing = checks
+        .corners
+        .iter()
+        .filter(|c| c.setup_violations != 0)
+        .count();
+    match (failing, sweep) {
+        (0, _) => 0,
+        (1, 0) => limits
+            .max_critical_paths
+            .saturating_sub(accepted)
+            .min(limits.max_iterations),
+        (2.., 0 | 1) => limits.max_iterations,
+        _ => 0,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -190,12 +292,34 @@ pub(super) fn repair(
     legalization: &mut LegalizationStats,
 ) -> Result<bool> {
     let mut history = History::default();
+    // Reserve all names once. The sequence is monotone through rejected
+    // trials so a speculative name is never reused in a later batch.
+    let nl = timing.view().nl;
+    let mut chains = chains::Chains::new(nl, model, families, limits.max_depth);
+    let mut existing = nl
+        .nets()
+        .filter_map(|(_, net)| net.name.map(|n| nl.resolve(n).to_owned()))
+        .collect();
     let mut count = 16;
+    let mut consecutive = 2_usize;
     // A rejected batch consumes a trial but no legalization iteration.
-    for _ in 0..limits.max_candidates_per_pass {
-        if transforms.setup.accepted >= limits.max_iterations {
-            break;
+    let (mut sweep, mut start, mut attempts) = (0, 0, 0);
+    let mut budget = limits.max_iterations;
+    loop {
+        let accepted = transforms.setup.accepted;
+        if accepted - start >= budget || attempts >= limits.max_candidates_per_pass {
+            if accepted == start {
+                break;
+            }
+            budget = refinement(checks, limits, sweep, accepted);
+            if budget == 0 {
+                break;
+            }
+            start = accepted;
+            sweep += 1;
+            attempts = 0;
         }
+        attempts += 1;
         let Some((primary, slack)) = worst(checks).filter(|(_, w)| *w < limits.setup_margin_ns)
         else {
             break;
@@ -216,7 +340,11 @@ pub(super) fn repair(
             fanout,
             rates.stage_cap_per_dbu(),
         );
-        let batch = history.pack(plan.setup_moves(sequence, slack), count, room);
+        let batch = history.pack(
+            plan.setup_moves(sequence, slack, &mut existing),
+            count,
+            room,
+        );
         if batch.is_empty() {
             break;
         }
@@ -255,20 +383,30 @@ pub(super) fn repair(
             legal,
             rates,
         };
+        // A veto makes the next few proposals less predictable.
+        // Only overlap fresh batches. After a rejection, wait for
+        // two consecutive accepts. This depends solely on the search
+        // history, never on worker speed or pool size.
+        let concurrent = consecutive >= 2 && !keys.iter().any(|k| history.failures.contains_key(k));
         transforms.setup.trials += 1;
         let mut trial = SetupTrial {
             primary,
-            accept: &|after, only| su_accept(checks, after, only, limits, repair_hold),
+            concurrent,
+            accept: &|before, after, only| accept_trial(before, after, only, limits, repair_hold),
             stats: &mut transforms.setup,
         };
-        let result = timing.try_setup(&estimate, rc, &edits, &moves, &mut trial, |nl| {
-            depth::allowed(nl, model, families, limits.max_depth)
+        let result = timing.try_setup(&estimate, rc, &edits, &moves, checks, &mut trial, |nl| {
+            let ok = chains.trial(nl, model, families, &edits, &moves, limits.max_depth);
+            debug_assert_eq!(ok, depth::allowed(nl, model, families, limits.max_depth));
+            ok
         });
-        let next = match result {
-            Ok(Some(next)) => next,
-            Ok(None) | Err(Error::Edit(_)) => {
+        chains.finish(matches!(result, Ok(true)));
+        match result {
+            Ok(true) => consecutive += 1,
+            Ok(false) | Err(Error::Edit(_)) => {
                 legal.rollback_apply(undo);
                 transforms.rollbacks += 1;
+                consecutive = 0;
                 count = history.reject(&keys);
                 continue;
             }
@@ -277,7 +415,6 @@ pub(super) fn repair(
                 return Err(e);
             }
         };
-        *checks = next;
         transforms.setup.accepted += 1;
         count = (2 * count).min(16);
         record_placements(legalization, &placed);
@@ -331,6 +468,22 @@ mod tests {
             hold: FxHashMap::from_iter([(key, hold)]),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn refinement_requires_real_violations_and_is_bounded() {
+        let limits = ResizerLimits {
+            setup_margin_ns: 0.3,
+            ..Default::default()
+        };
+        assert_eq!(refinement(&sample(0.1, 0.1), &limits, 0, 20), 0);
+        let mut a = sample(-0.2, 0.1);
+        assert_eq!(refinement(&a, &limits, 0, 20), 12);
+        assert_eq!(refinement(&a, &limits, 1, 32), 0);
+        a.corners.push(a.corners[0].clone());
+        assert_eq!(refinement(&a, &limits, 0, 20), 20);
+        assert_eq!(refinement(&a, &limits, 1, 40), 20);
+        assert_eq!(refinement(&a, &limits, 2, 60), 0);
     }
 
     #[test]

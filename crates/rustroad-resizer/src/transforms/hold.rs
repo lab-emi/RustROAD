@@ -116,6 +116,115 @@ impl Planner<'_> {
     }
 }
 
+/// A necessary-condition screen. The setup-limiting corner often
+/// vetoes a delay cell. Never infer the sign of a slack change from
+/// the buffer delay alone: upstream loading can change too.
+pub(super) fn primary(target: Target, before: &Checks) -> Option<usize> {
+    if !matches!(target, Target::Hold(_)) {
+        return None;
+    }
+    let slack = |c: &CornerMetrics| c.worst_setup_slack_ns.unwrap_or(f64::INFINITY);
+    before
+        .corners
+        .iter()
+        .enumerate()
+        .min_by(|a, b| slack(a.1).total_cmp(&slack(b.1)))
+        .map(|(i, _)| i)
+}
+
+/// Sparse trials cannot add or lose endpoints. Unchanged rows still
+/// meet the same per-pin inequalities as in the full acceptance rule.
+pub(super) fn screen(
+    before: &Checks,
+    trial: &crate::session::TrialChecks<'_>,
+    only: Option<usize>,
+    target: Target,
+    batch: &[Proposal],
+    margin: f64,
+) -> Option<bool> {
+    let Target::Hold(pin) = target else {
+        return None;
+    };
+    let crate::session::TrialChecks::Sparse {
+        keys,
+        corners,
+        journal,
+    } = trial
+    else {
+        return None;
+    };
+    let pins = batch
+        .iter()
+        .filter_map(|p| match p.target {
+            Target::Hold(k) => Some(k),
+            _ => None,
+        })
+        .chain(batch.is_empty().then_some(pin));
+    let mut targets: FxHashMap<_, _> = pins.map(|k| (k, vec![None; corners.len()])).collect();
+    for (i, c) in corners
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| only.is_none_or(|j| j == *i))
+    {
+        let old = &before.corners[i];
+        let now = c.summary();
+        if now.wns_setup_ns.unwrap_or(0.).min(0.) + EPSILON < old.wns_ns.unwrap_or(0.)
+            || now.tns_setup_ns + EPSILON < old.tns_ns
+        {
+            return Some(false);
+        }
+        for &idx in journal.limits(i) {
+            let row = &c.limits.rows[idx];
+            if row.slack < 0.
+                && before
+                    .drvs
+                    .get(&(i, keys[row.node.index()], row.kind))
+                    .is_none_or(|&old| row.slack + EPSILON < old)
+            {
+                return Some(false);
+            }
+        }
+        for j in journal.endpoints(i) {
+            let ep = &c.endpoints.endpoints.values().as_slice()[j];
+            let key = keys[ep.node.index()];
+            if let Some(setup) = &ep.setup
+                && setup.slack + EPSILON
+                    < before.setup.get(&(i, key)).copied().unwrap_or(0.).min(0.)
+            {
+                return Some(false);
+            }
+            if let Some(hold) = &ep.hold {
+                let old = before.hold[&(i, key)];
+                if hold.slack < 0. && (old >= 0. || hold.slack + EPSILON < old) {
+                    return Some(false);
+                }
+                if let Some(t) = targets.get_mut(&key) {
+                    t[i] = Some(hold.slack)
+                } else if hold.slack + EPSILON < old.min(margin) {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    Some(
+        !targets.is_empty()
+            && targets.into_iter().all(|(k, changes)| {
+                let mut old = f64::INFINITY;
+                let mut new = f64::INFINITY;
+                for (i, slack) in changes.into_iter().enumerate() {
+                    if let Some(&v) = before.hold.get(&(i, k)) {
+                        old = old.min(v);
+                        if only.is_none_or(|j| j == i) {
+                            new = new.min(slack.unwrap_or(v));
+                        }
+                    }
+                }
+                // A primary-only minimum is an upper bound on the final one.
+                old < margin && new > old + EPSILON
+            }),
+    )
+}
+
 /// Preserve each live setup, electrical and non-target hold constraint.
 /// Positive slack above the requested reserve is available for repair.
 pub(super) fn improves(
