@@ -196,7 +196,7 @@ pub struct PlaceConfig {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_detail: bool,
     /// Unseeded placement without an explicit `io_plan`: run a fast initial
-    /// global pass with bus-grouped I/O to infer a connectivity-centroid
+    /// global pass with free ports to infer a connectivity-centroid
     /// nearest-side `IoPlan` before the main placement.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub optimize_io: bool,

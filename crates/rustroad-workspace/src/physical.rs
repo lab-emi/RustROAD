@@ -1621,41 +1621,39 @@ pub(super) fn prepare_with_device(
     if cfg.placer.as_ref().is_some_and(|p| p.optimize_io)
         && cfg.io_plan.is_none()
         && bundle.placement_seed.is_none()
-        && let Some(initial_plan) = initial_io_plan(design, bundle)?
+        && bundle
+            .connectivity
+            .ports
+            .iter()
+            .any(|p| !p.use_.is_supply() && !p.bits.is_empty())
     {
-        // Keep single-sink input cones attached to provisional boundary
-        // anchors. Only the inferred I/O plan survives this pass.
+        // Infer boundary locations from the cell topology alone. Only the
+        // resulting plan survives, so the final solution can be replayed
+        // verbatim with an explicit plan.
         let mut provisional = placed.clone();
-        let physical = bundle.config.as_mut().expect("checked above");
-        physical.io_plan = Some(initial_plan);
-        if let Some(e) = physical
-            .placer
-            .as_mut()
-            .and_then(|p| p.electrostatic.as_mut())
-            && e.overflow_target_milli.is_some()
-        {
-            e.overflow_target_milli = Some(200);
-        }
         let first = analytic_with_device(
             design,
             bundle,
             &mut provisional,
-            gap,
+            PlacementIo::Free,
             limits,
             device,
             &supply,
         )?;
-        let pins = reoptimize_io_plan_from_placed(design, bundle, &provisional)?;
-        let physical = bundle.config.as_mut().expect("checked above");
-        physical.placer = cfg.placer.clone();
-        if let Some(plan) = pins {
-            physical.io_plan = Some(plan);
-        }
+        let plan = reoptimize_io_plan_from_placed(design, bundle, &provisional)?;
+        bundle.config.as_mut().expect("checked above").io_plan = Some(plan);
         io_pass = Some(Box::new(first));
     }
     bundle.placement = if cfg.placer.is_some() {
-        let mut report =
-            analytic_with_device(design, bundle, &mut placed, gap, limits, device, &supply)?;
+        let mut report = analytic_with_device(
+            design,
+            bundle,
+            &mut placed,
+            PlacementIo::Fixed,
+            limits,
+            device,
+            &supply,
+        )?;
         if let Some(first) = io_pass {
             report.work = report
                 .work
@@ -2171,15 +2169,13 @@ pub(crate) fn io_pins(design: &Design, bundle: &PhysicalBundle) -> Result<Vec<Io
     .map_err(|e| Error::Invalid(e.to_string()))
 }
 
-/// Keep contiguous bus bits together for provisional boundary anchors.
-fn initial_io_plan(
+/// Choose legal track lattices once, after the unpinned pass.
+fn reoptimize_io_plan_from_placed(
     design: &Design,
     bundle: &PhysicalBundle,
-) -> Result<Option<rustroad_core::io::IoPlan>> {
+    placed: &[Placed],
+) -> Result<rustroad_core::io::IoPlan> {
     let (constraints, names) = io_constraints_and_names(design, bundle)?;
-    if names.is_empty() {
-        return Ok(None);
-    }
     let cfg = bundle.config.as_ref().unwrap();
     let io_layer = layer(&bundle.technology, &cfg.io_layer)?;
     let (x_track, y_track) = {
@@ -2212,85 +2208,6 @@ fn initial_io_plan(
             (None, None)
         }
     };
-    let probe = rustroad_core::io::IoPlan {
-        west: Vec::new(),
-        east: Vec::new(),
-        south: Vec::new(),
-        north: Vec::new(),
-        x_track,
-        y_track,
-        targets: Default::default(),
-    };
-    let caps = rustroad_core::io::planned_capacity(&constraints, &probe, &IoLimits::default())
-        .map_err(|e| Error::Invalid(e.to_string()))?;
-    let total_cap: usize = caps.iter().sum();
-    if total_cap < names.len() {
-        return Ok(None);
-    }
-
-    // Keep bus bits contiguous. A positive fractional quota must leave a
-    // usable slot, otherwise rounding can force every port onto the last side.
-    let mut init_sides: [Vec<String>; 4] = Default::default();
-    let target_per_side: [usize; 4] = std::array::from_fn(|s| {
-        let share = (names.len() as u128 * caps[s] as u128 / total_cap as u128) as usize;
-        share.max(usize::from(caps[s] > 0))
-    });
-    let mut cur_side = 0usize;
-    for name in &names {
-        while cur_side < 3
-            && (init_sides[cur_side].len() >= caps[cur_side]
-                || (init_sides[cur_side].len() >= target_per_side[cur_side]
-                    && init_sides[cur_side + 1..]
-                        .iter()
-                        .enumerate()
-                        .any(|(k, v)| v.len() < caps[cur_side + 1 + k])))
-        {
-            cur_side += 1;
-        }
-        if init_sides[cur_side].len() >= caps[cur_side] {
-            cur_side = (0..4)
-                .find(|&s| init_sides[s].len() < caps[s])
-                .ok_or_else(|| Error::Invalid("I/O capacity exhausted".into()))?;
-        }
-        init_sides[cur_side].push(name.clone());
-    }
-    let [west, east, south, north] = init_sides;
-    let init_plan = rustroad_core::io::IoPlan {
-        west,
-        east,
-        south,
-        north,
-        x_track,
-        y_track,
-        targets: Default::default(),
-    };
-    Ok(Some(init_plan))
-}
-
-/// Assign I/O pins once from the first legalized pass.
-fn reoptimize_io_plan_from_placed(
-    design: &Design,
-    bundle: &PhysicalBundle,
-    placed: &[Placed],
-) -> Result<Option<rustroad_core::io::IoPlan>> {
-    let (constraints, names) = io_constraints_and_names(design, bundle)?;
-    if names.is_empty() {
-        return Ok(None);
-    }
-    // Reuse the track policy selected for the provisional plan. The die,
-    // layer and port set are unchanged between passes.
-    let probe = bundle
-        .config
-        .as_ref()
-        .and_then(|cfg| cfg.io_plan.as_ref())
-        .ok_or_else(|| Error::Invalid("provisional I/O plan absent".into()))?;
-    let (x_track, y_track) = (probe.x_track, probe.y_track);
-    let caps = rustroad_core::io::planned_capacity(&constraints, probe, &IoLimits::default())
-        .map_err(|e| Error::Invalid(e.to_string()))?;
-    let total_cap: usize = caps.iter().sum();
-    if total_cap < names.len() {
-        return Ok(None);
-    }
     let model = &bundle.connectivity;
     let bit_index: HashMap<&str, usize> = names
         .iter()
@@ -2352,65 +2269,15 @@ fn reoptimize_io_plan_from_placed(
             }
         })
         .collect();
-    let dist = |p: [i64; 2]| -> [i64; 4] {
-        [
-            p[0] - core.lx,
-            core.ux - p[0],
-            p[1] - core.ly,
-            core.uy - p[1],
-        ]
-    };
-    let mut order: Vec<usize> = (0..names.len()).collect();
-    order.sort_by_key(|&b| {
-        let mut v = dist(centroid[b]);
-        v.sort_unstable();
-        (std::cmp::Reverse(v[1] - v[0]), b)
-    });
-    let balanced_cap: [usize; 4] = std::array::from_fn(|s| {
-        let share = ((names.len() as u128 * caps[s] as u128) / (total_cap as u128).max(1)) as usize;
-        (share + share / 5 + 4).min(caps[s])
-    });
-    let mut sides: [Vec<usize>; 4] = Default::default();
-    for b in order {
-        let dv = dist(centroid[b]);
-        let mut ranked = [0usize, 1, 2, 3];
-        ranked.sort_by_key(|&s| (dv[s], s));
-        let Some(s) = ranked
-            .into_iter()
-            .find(|&s| sides[s].len() < balanced_cap[s])
-            .or_else(|| ranked.into_iter().find(|&s| sides[s].len() < caps[s]))
-        else {
-            return Ok(None);
-        };
-        sides[s].push(b);
-    }
-    let mut targets = std::collections::BTreeMap::new();
-    let mut lists: [Vec<String>; 4] = Default::default();
-    for (s, list) in sides.iter_mut().enumerate() {
-        let axis = usize::from(s < 2);
-        list.sort_by_key(|&b| (centroid[b][axis], b));
-        for &b in list.iter() {
-            targets.insert(names[b].clone(), centroid[b][axis]);
-            lists[s].push(names[b].clone());
-        }
-    }
-    let [west, east, south, north] = lists;
-    let plan = rustroad_core::io::IoPlan {
-        west,
-        east,
-        south,
-        north,
+    rustroad_core::io::plan_nearest_io(
+        &names,
+        &centroid,
         x_track,
         y_track,
-        targets,
-    };
-    if rustroad_core::io::place_planned_io(&names, &plan, &constraints, &IoLimits::default())
-        .is_ok()
-    {
-        Ok(Some(plan))
-    } else {
-        Ok(None)
-    }
+        &constraints,
+        &IoLimits::default(),
+    )
+    .map_err(|e| Error::Invalid(e.to_string()))
 }
 
 fn tap_limits(design: &Design, cfg: &PhysicalConfig) -> rustroad_core::tap::TapLimits {
@@ -2760,7 +2627,15 @@ pub(crate) fn diagnostic_problem<'config>(
     let gap = i64::from(cfg.cell_spacing_sites)
         .checked_mul(design.site.width)
         .ok_or_else(|| Error::Budget("diagnostic spacing overflow".into()))?;
-    analytic_problem(design, bundle, placed, gap, limits, Some(admission))
+    analytic_problem(
+        design,
+        bundle,
+        placed,
+        gap,
+        limits,
+        PlacementIo::Fixed,
+        Some(admission),
+    )
 }
 
 /// Admit the interval upper bound before even the legacy initial row packing.
@@ -2814,12 +2689,19 @@ pub(crate) fn diagnostic_admit(design: &Design, bundle: &PhysicalBundle) -> Resu
         .ok_or_else(|| Error::Budget("diagnostic input record work".into()))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlacementIo {
+    Free,
+    Fixed,
+}
+
 fn analytic_problem<'config>(
     design: &Design,
     bundle: &'config PhysicalBundle,
     placed: &[Placed],
     gap: i64,
     limits: &Limits,
+    io_mode: PlacementIo,
     mut diagnostic: Option<&mut DiagnosticPreparation>,
 ) -> Result<AnalyticProblem<'config>> {
     let (mut moving, net_order) = canonical::order(design, &bundle.connectivity)?;
@@ -2836,7 +2718,10 @@ fn analytic_problem<'config>(
     let cfg = bundle.config.as_ref().unwrap();
     let pc = cfg.placer.as_ref().unwrap();
     let model = &bundle.connectivity;
-    let io = io_pins(design, bundle)?;
+    let io = match io_mode {
+        PlacementIo::Free => Vec::new(),
+        PlacementIo::Fixed => io_pins(design, bundle)?,
+    };
     let centre: HashMap<&str, [i64; 2]> = io
         .iter()
         .map(|p| {
@@ -2848,6 +2733,7 @@ fn analytic_problem<'config>(
         .collect();
     let mut nets: Vec<Vec<rustroad_core::place::PinRef>> = vec![Vec::new(); model.nets.len()];
     let mut offsets = vec![Vec::new(); model.nets.len()];
+    let mut free_port = vec![false; model.nets.len()];
     // Timing-driven weights by net name (aliases too); unlisted nets 1000.
     let mut weights: Vec<u32> = Vec::new();
     let mut weight_use = None;
@@ -2907,7 +2793,9 @@ fn analytic_problem<'config>(
             }
             PinOwner::Port { port, bit } => {
                 let name = &model.ports[port as usize].bits[bit as usize];
-                if let Some(c) = centre.get(name.as_str()) {
+                if io_mode == PlacementIo::Free {
+                    free_port[n as usize] = true;
+                } else if let Some(c) = centre.get(name.as_str()) {
                     nets[n as usize].push(rustroad_core::place::PinRef::Fixed(*c));
                     offsets[n as usize].push([0, 0]);
                 }
@@ -2916,7 +2804,10 @@ fn analytic_problem<'config>(
     }
     let selected: Vec<_> = net_order
         .into_iter()
-        .filter(|&k| nets[k].len() >= 2)
+        // A floating port with one internal terminal has zero minimum
+        // HPWL. Retain the terminal for density and later pin assignment
+        // without applying a force toward any preselected wall.
+        .filter(|&k| nets[k].len() >= 2 || (free_port[k] && nets[k].len() == 1))
         .collect();
     if !weights.is_empty() {
         weights = selected.iter().map(|&k| weights[k]).collect();
@@ -3009,7 +2900,15 @@ pub(super) fn post_resize_detail(
         limits: place_limits,
         config,
         ..
-    } = analytic_problem(design, bundle, placed, gap, limits, None)?;
+    } = analytic_problem(
+        design,
+        bundle,
+        placed,
+        gap,
+        limits,
+        PlacementIo::Fixed,
+        None,
+    )?;
     let state = bundle
         .state
         .as_ref()
@@ -3034,18 +2933,33 @@ fn analytic_with_device(
     design: &Design,
     bundle: &PhysicalBundle,
     placed: &mut [Placed],
-    gap: i64,
+    io_mode: PlacementIo,
     limits: &Limits,
     device: rusteda_compute::device::DeviceChoice,
     supply: &SupplyGrid,
 ) -> Result<PlacementReport> {
+    let gap = i64::from(bundle.config.as_ref().unwrap().cell_spacing_sites)
+        .checked_mul(design.site.width)
+        .ok_or_else(|| Error::Budget("cell spacing overflow".into()))?;
     let AnalyticProblem {
         moving,
         mut problem,
         limits: place_limits,
         config: pc,
         weight_use,
-    } = analytic_problem(design, bundle, placed, gap, limits, None)?;
+    } = analytic_problem(design, bundle, placed, gap, limits, io_mode, None)?;
+    let mut provisional;
+    let pc = if io_mode == PlacementIo::Free {
+        provisional = pc.clone();
+        if let Some(e) = &mut provisional.electrostatic
+            && e.overflow_target_milli.is_some()
+        {
+            e.overflow_target_milli = Some(200);
+        }
+        &provisional
+    } else {
+        pc
+    };
     problem.intervals = exclude_supply(design, bundle, supply, problem.intervals)?;
     let mut seed_use = None;
     let mut seeds = Vec::new();

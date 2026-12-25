@@ -331,6 +331,115 @@ pub struct IoPlan {
     pub targets: BTreeMap<String, i64>,
 }
 
+/// Assign free ports to their nearest eligible sides. Reserve capacity
+/// first for ports with the largest penalty for a second choice. Ties use
+/// logical names, including numeric bit indices, never import order.
+pub fn plan_nearest_io(
+    names: &[String],
+    points: &[[i64; 2]],
+    x_track: Option<[i64; 2]>,
+    y_track: Option<[i64; 2]>,
+    config: &IoConstraints,
+    limits: &IoLimits,
+) -> IoResult<IoPlan> {
+    if names.len() != points.len() {
+        return Err(invalid("expected one location per I/O pin"));
+    }
+    check_text(names.iter().map(String::as_str), &config.layer, limits)?;
+    let mut plan = IoPlan {
+        west: Vec::new(),
+        east: Vec::new(),
+        south: Vec::new(),
+        north: Vec::new(),
+        x_track,
+        y_track,
+        targets: BTreeMap::new(),
+    };
+    let (width, gap) = config.validate()?;
+    let lanes = planned_slots(config, &plan, width, gap, limits)?;
+    let capacity = lanes.iter().map(|lane| lane.2 as u128).sum();
+    if names.len() as u128 > capacity {
+        return Err(IoError::Capacity {
+            requested: names.len(),
+            capacity,
+        });
+    }
+    if names.len().saturating_mul(4) > limits.max_expansions {
+        return Err(budget("max_expansions exceeded"));
+    }
+    let core = config.core;
+    let distances = |[x, y]: [i64; 2]| {
+        [
+            i128::from(x) - i128::from(core.lx),
+            i128::from(core.ux) - i128::from(x),
+            i128::from(y) - i128::from(core.ly),
+            i128::from(core.uy) - i128::from(y),
+        ]
+    };
+    let key = |i: usize| {
+        let name = names[i].as_str();
+        let bit = name
+            .strip_suffix(']')
+            .and_then(|s| s.rsplit_once('['))
+            .and_then(|(bus, bit)| Some((bus, bit.parse::<i64>().ok()?)));
+        (bit.unwrap_or((name, 0)), name)
+    };
+    let mut order: Vec<_> = (0..names.len()).collect();
+    order.sort_unstable_by_key(|&i| {
+        let mut ds = distances(points[i]);
+        ds.sort_unstable();
+        (std::cmp::Reverse(ds[1] - ds[0]), key(i))
+    });
+    let mut sides: [Vec<usize>; 4] = Default::default();
+    for i in order {
+        let ds = distances(points[i]);
+        let s = (0..4)
+            .filter(|&s| sides[s].len() < lanes[s].2)
+            .min_by_key(|&s| (ds[s], s))
+            .ok_or_else(|| invalid("inconsistent I/O capacity"))?;
+        sides[s].push(i);
+    }
+    let lists = [
+        &mut plan.west,
+        &mut plan.east,
+        &mut plan.south,
+        &mut plan.north,
+    ];
+    for (s, list) in lists.into_iter().enumerate() {
+        let axis = usize::from(s < 2);
+        let ids = &mut sides[s];
+        ids.sort_unstable_by_key(|&i| (points[i][axis], key(i)));
+        let (first, step, count) = lanes[s];
+        let centre = first + i128::from(width / 2);
+        // Subtract the mandatory slot spacing. L1 isotonic regression
+        // then minimizes total slot displacement with no crossing. A
+        // max-heap stores prefix medians, without enumerating empty slots.
+        let mut heap = std::collections::BinaryHeap::new();
+        let mut shifts = Vec::with_capacity(ids.len());
+        for (k, &i) in ids.iter().enumerate() {
+            let slot = (i128::from(points[i][axis]) - centre + step / 2).div_euclid(step);
+            let shift = (slot - k as i128).clamp(0, (count - ids.len()) as i128);
+            heap.push(shift);
+            heap.push(shift);
+            heap.pop();
+            shifts.push(*heap.peek().expect("one entry per pin"));
+        }
+        let mut upper = (count - ids.len()) as i128;
+        for shift in shifts.iter_mut().rev() {
+            upper = upper.min(*shift);
+            *shift = upper;
+        }
+        for (k, (&i, shift)) in ids.iter().zip(shifts).enumerate() {
+            list.push(names[i].clone());
+            plan.targets.insert(
+                names[i].clone(),
+                coord(centre + step * (shift + k as i128))?,
+            );
+        }
+    }
+    Ok(plan)
+}
+
 /// Place pins by an explicit plan: evenly spread along each side in plan
 /// order, centres snapped to the side's track grid, spacing preserved.
 /// Targeted pins move to the slot nearest their target, still in plan order
@@ -363,11 +472,6 @@ pub fn place_planned_io(
     }
     if plan.targets.keys().any(|n| !seen.contains(n.as_str())) {
         return Err(invalid("I/O plan target names an unplanned pin"));
-    }
-    for t in [plan.x_track, plan.y_track].into_iter().flatten() {
-        if t[0] <= 0 || t[0] % config.grid != 0 || t[1] % config.grid != 0 {
-            return Err(invalid("I/O track must be positive and on the grid"));
-        }
     }
     let slots = planned_slots(config, plan, width, gap, limits)?;
     let mut placed = std::collections::HashMap::new();
@@ -429,6 +533,11 @@ fn planned_slots(
     gap: i64,
     limits: &IoLimits,
 ) -> IoResult<[(i128, i128, usize); 4]> {
+    for t in [plan.x_track, plan.y_track].into_iter().flatten() {
+        if t[0] <= 0 || t[0] % config.grid != 0 || t[1] % config.grid != 0 {
+            return Err(invalid("I/O track must be positive and on the grid"));
+        }
+    }
     let lanes = lanes(config, width, gap, limits.max_pins);
     let g = i128::from(config.grid);
     let half = i128::from(width / 2 / config.grid * config.grid);
@@ -603,6 +712,66 @@ mod tests {
     fn names(count: usize) -> Vec<String> {
         (0..count).map(|i| format!("port[{i}]")).collect()
     }
+    #[test]
+    fn nearest_side_uses_the_physical_capacity_and_centres_a_crowded_bus() {
+        let c = constraints();
+        let limits = IoLimits::default();
+        let mut ports = names(13);
+        let points = vec![[100, 42]; ports.len()];
+        let infer =
+            |names: &[String]| plan_nearest_io(names, &points, None, None, &c, &limits).unwrap();
+        let p = infer(&ports);
+        // All 13 fit on the south wall. A 1.2x fair share plus four
+        // would have pushed six pins to unrelated walls.
+        assert_eq!(p.south, ports);
+        let pins = place_planned_io(&ports, &p, &c, &limits).unwrap();
+        assert_eq!(pins.len(), 13);
+        assert!(pins.iter().all(|pin| pin.side == IoSide::South));
+        let centre = |p: &IoPin| (p.rect.lx + p.rect.ux) / 2;
+        assert!((centre(&pins[6]) - 100).abs() <= 4);
+        for pin in &pins {
+            assert_eq!(centre(pin), p.targets[&pin.name]);
+        }
+        ports.reverse();
+        assert_eq!(infer(&ports), p);
+    }
+
+    #[test]
+    fn nearest_side_respects_tracks_keepouts_and_budget() {
+        let mut c = constraints();
+        c.core.lx = 0;
+        let limits = IoLimits::default();
+        let ports = names(15);
+        let points = [[100, 41]; 15];
+        let infer =
+            |track, limits: &IoLimits| plan_nearest_io(&ports, &points, track, track, &c, limits);
+        let plan = infer(Some([20, 0]), &limits).unwrap();
+        assert_eq!(
+            plan.south.len(),
+            planned_capacity(&c, &plan, &limits).unwrap()[2]
+        );
+        assert!(plan.west.is_empty());
+        place_planned_io(&ports, &plan, &c, &limits).unwrap();
+        assert!(matches!(
+            infer(Some([0, 0]), &limits),
+            Err(IoError::Invalid(_))
+        ));
+        assert!(matches!(
+            infer(Some([50, 0]), &limits),
+            Err(IoError::Capacity { .. })
+        ));
+        assert!(matches!(
+            infer(
+                None,
+                &IoLimits {
+                    max_expansions: 59,
+                    ..limits
+                }
+            ),
+            Err(IoError::Budget(_))
+        ));
+    }
+
     #[test]
     fn planned_pins_follow_order_side_and_track() {
         let c = constraints();

@@ -2953,6 +2953,22 @@ fn automatic_io_replays_as_one_fixed_pass_after_instance_shuffle() {
             bundle.config.clone().unwrap(),
         )
     };
+    // Each net has just one cell terminal. The floating solution has
+    // zero wire cost, yet both ports must contribute real fixed endpoints
+    // to the second pass. Changing the port order cannot move those pins.
+    let (_, one, planned) = solve(
+        "module chip(input a, output y); BUF b(.A(a),.Y(y)); endmodule",
+        &cfg,
+    );
+    assert_eq!(one.io_pass.unwrap().hpwl_dbu, 0);
+    assert!(one.hpwl_dbu > 0);
+    let plan = planned.io_plan.unwrap();
+    assert_eq!(plan.targets.len(), 2);
+    let (_, _, reordered) = solve(
+        "module chip(output y, input a); BUF b(.A(a),.Y(y)); endmodule",
+        &cfg,
+    );
+    assert_eq!(reordered.io_plan.unwrap(), plan);
     let (definition, report, mut fixed) = solve(LOGIC, &cfg);
     assert!(report.io_pass.is_some());
     assert!(fixed.io_plan.is_some());

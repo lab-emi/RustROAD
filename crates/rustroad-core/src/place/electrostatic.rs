@@ -641,10 +641,9 @@ fn prepare_model<'a>(
     };
     let pin_counts = if cfg.pin_density_sites_milli > 0 {
         let mut counts = vec![0u32; n];
+        // A single cell terminal still consumes pin access when its
+        // boundary port is free in the first I/O planning pass.
         for net in &problem.nets {
-            if net.len() < 2 {
-                continue;
-            }
             for pin in net {
                 if let PinRef::Cell(c) = *pin {
                     let idx = c as usize;

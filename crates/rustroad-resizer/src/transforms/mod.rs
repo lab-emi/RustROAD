@@ -179,11 +179,11 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                 }
                 long_wire_checked = true;
             }
-            if !enabled || !has_work(pass, &checks) {
+            if !enabled || !has_work(pass, &checks, limits.hold_margin_ns) {
                 continue;
             }
-            // Fast batched closure for DRV buffer trees and non-critical area/power recovery.
-            if matches!(pass, Pass::Drv | Pass::LongWire | Pass::Area) {
+            // Stage independent repairs in one legalizer and timing transaction.
+            if matches!(pass, Pass::Drv | Pass::LongWire | Pass::Hold | Pass::Area) {
                 let remaining_cells = limits
                     .max_new_cells
                     .saturating_sub(transforms.buffers_inserted + transforms.cloned);
@@ -210,6 +210,10 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                         ),
                         Pass::LongWire => plan
                             .long_wire_guard_batch(&mut sequence, remaining_cells, rates.units())
+                            .into_iter()
+                            .collect(),
+                        Pass::Hold => plan
+                            .hold_batch(&mut sequence, remaining_cells)
                             .into_iter()
                             .collect(),
                         Pass::Area => plan.area_batches(),
@@ -303,10 +307,11 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                         }
                         continue;
                     }
-                    if !accept(
+                    if !accept_candidate(
                         &checks,
                         &candidate.checks,
                         batch.target,
+                        &batch.proposals,
                         limits,
                         operations.repair_hold,
                     ) {
@@ -314,12 +319,16 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                         transforms.rollbacks += 1;
                         rc.rollback(undo);
                         transforms.slew_rollbacks += usize::from(repairs_slew);
-                        if pass == Pass::Area && batch_idx == 1 && batch.proposals.len() > 1 {
+                        if ((pass == Pass::Area && batch_idx == 1) || pass == Pass::Hold)
+                            && batch.proposals.len() > 1
+                        {
+                            // Keep the most urgent half. If none pass, the
+                            // single-edit path can try alternate delay cells.
                             let mut proposals = batch.proposals;
                             proposals.truncate(proposals.len() / 2);
                             batches.push(ProposalBatch {
                                 proposals,
-                                target: Target::Area,
+                                target: batch.target,
                             });
                         } else if pass == Pass::LongWire && batch_idx < 3 {
                             // Exclude the complete tree of a newly overloaded
@@ -613,12 +622,12 @@ fn legalize_batch(
     Ok(batch)
 }
 
-fn has_work(pass: Pass, checks: &Checks) -> bool {
+fn has_work(pass: Pass, checks: &Checks, hold_margin_ns: f64) -> bool {
     match pass {
         Pass::Drv => !checks.drvs.is_empty() || !checks.slew_goals.is_empty(),
         Pass::LongWire => true,
         Pass::Setup | Pass::Skew => checks.corners.iter().any(|c| c.setup_violations > 0),
-        Pass::Hold => checks.hold.values().any(|&s| s < 0.0),
+        Pass::Hold => checks.hold.values().any(|&s| s < hold_margin_ns),
         Pass::Area => {
             checks.drvs.is_empty() && checks.corners.iter().all(|c| c.hold_violations == 0)
         }
@@ -673,6 +682,17 @@ fn accept(
     before: &Checks,
     after: &Checks,
     target: Target,
+    limits: &ResizerLimits,
+    repair_hold: bool,
+) -> bool {
+    accept_candidate(before, after, target, &[], limits, repair_hold)
+}
+
+fn accept_candidate(
+    before: &Checks,
+    after: &Checks,
+    target: Target,
+    batch: &[Proposal],
     limits: &ResizerLimits,
     repair_hold: bool,
 ) -> bool {
@@ -733,13 +753,17 @@ fn accept(
     match target {
         Target::Setup => improves_setup,
         Target::Drv(_) | Target::LongWire => unreachable!("electrical acceptance handled above"),
-        Target::Hold(target) => after.hold.iter().any(|(key, &slack)| {
-            key.1 == target
-                && before
-                    .hold
-                    .get(key)
-                    .is_some_and(|&old| old < 0.0 && slack > old + EPSILON)
-        }),
+        Target::Hold(pin) => {
+            // Legalization can drop an edit. Check exactly the survivors.
+            let pins = batch
+                .iter()
+                .filter_map(|p| match p.target {
+                    Target::Hold(key) => Some(key),
+                    _ => None,
+                })
+                .chain(batch.is_empty().then_some(pin));
+            hold::improves(before, after, pins, limits.hold_margin_ns)
+        }
         Target::Skew(target) => {
             improves_setup
                 && after.hold.iter().all(|(key, &slack)| {
@@ -1010,8 +1034,8 @@ impl<'a> Planner<'a> {
         anchor: [i64; 2],
         variant: &Variant,
         target: Target,
+        (instance, wire): &(String, String),
     ) -> Proposal {
-        let (instance, wire) = &self.generated;
         Proposal {
             edit: Edit::InsertBuffer {
                 net: self.view.nl.net_label(net),
@@ -1079,6 +1103,7 @@ impl<'a> Planner<'a> {
                 cell_origin(at, &self.model.masters[&variant.name]),
                 variant,
                 target,
+                &self.generated,
             ));
         }
     }
@@ -1204,9 +1229,14 @@ impl<'a> Planner<'a> {
         } else {
             &self.checks.setup
         };
+        let target = if hold {
+            self.limits.hold_margin_ns
+        } else {
+            0.0
+        };
         let mut list: Vec<_> = list
             .iter()
-            .filter(|(_, s)| **s < 0.0)
+            .filter(|(_, s)| **s < target)
             .map(|(&(c, key), &slack)| (c, key, slack))
             .collect();
         list.sort_by(|a, b| {
@@ -1559,14 +1589,34 @@ mod tests {
     }
 
     #[test]
+    fn positive_hold_margin_requires_real_worst_corner_progress() {
+        let pin = SessionNodeKey::PortBit(3);
+        let sample = |a, b| Checks {
+            hold: FxHashMap::from_iter([((0, pin), a), ((1, pin), b)]),
+            ..Default::default()
+        };
+        let limits = ResizerLimits::default();
+        let before = sample(0.03, 0.04);
+        assert!(has_work(Pass::Hold, &before, limits.hold_margin_ns));
+        assert!(!has_work(Pass::Hold, &before, 0.0));
+        let ok = |after: &Checks| accept(&before, after, Target::Hold(pin), &limits, true);
+        assert!(ok(&sample(0.06, 0.08)));
+        assert!(!ok(&sample(0.02, 0.06)));
+        assert!(!ok(&sample(-0.02, 0.06)));
+        let mut lost = sample(0.06, 0.08);
+        lost.hold.remove(&(0, pin));
+        assert!(!ok(&lost));
+    }
+
+    #[test]
     fn sizing_continues_when_only_a_transition_margin_is_missing() {
         let mut checks = Checks::default();
-        assert!(!has_work(Pass::Drv, &checks));
+        assert!(!has_work(Pass::Drv, &checks, 0.0));
         checks.slew_goals.insert(
             (0, SessionNodeKey::PortBit(0), LimitKind::MaxTransition),
             -0.01,
         );
-        assert!(has_work(Pass::Drv, &checks));
+        assert!(has_work(Pass::Drv, &checks, 0.0));
         assert!(checks.drvs.is_empty());
     }
 

@@ -6,6 +6,13 @@ fn in_window(slack: f64, worst: f64) -> bool {
     slack.is_finite() && worst.is_finite() && slack <= worst + 0.3
 }
 
+/// Both factors reserve transition headroom against the same routed
+/// detour. Use the tighter target once. Hard checks still use the full
+/// propagated Liberty and SDC limits.
+fn wire_slew_target(derate: f64) -> f64 {
+    derate.min(0.75)
+}
+
 /// Output bits retain their external net. An ambiguous port alias or an
 /// unplaced boundary contact cannot safely be split this way.
 fn output_drive(
@@ -24,7 +31,7 @@ fn output_drive(
 }
 
 impl Planner<'_> {
-    fn fresh_name_pair(
+    pub(super) fn fresh_name_pair(
         &self,
         existing_nets: &mut rustc_hash::FxHashSet<String>,
         sequence: &mut usize,
@@ -316,16 +323,12 @@ impl Planner<'_> {
                 && self.editable(pin_info(self.view.nl, driver).instance)
                 && let Some(at) = self.driver_location(net)
                 && let Some(index) = output_drive(ports, at, self.wire_rate(), &drives)
-                && ports[0].at.is_some_and(|p| {
-                    let span = distance(p, at) as f64;
-                    let max_cap = self
-                        .families
-                        .family(pin_info(self.view.nl, driver).cell)
-                        .and_then(|(f, rank)| f.variants[rank].max_cap)
-                        .unwrap_or(nom_cap);
-                    span * inv_dbu >= 145.0 && span * self.wire_rate() > 0.50 * max_cap
-                })
-                && slew.get(&net).copied().unwrap_or_default() > 0.75 * self.limits.slew_derate
+                // A flat max_cap does not bound transition on an output
+                // with external load. The propagated slew already accounts
+                // for this load, even after the interior branch was split.
+                && ports[0].at.is_some_and(|p| distance(p, at) >= self.long_wire_dbu)
+                && slew.get(&net).copied().unwrap_or_default()
+                    > wire_slew_target(self.limits.slew_derate)
             {
                 let names = self.fresh_name_pair(&mut existing_nets, sequence);
                 budget -= 1;
@@ -429,8 +432,8 @@ impl Planner<'_> {
             // relative to pre-route STA, which already verified exact Liberty cap/slew.
             // Reserve margin for the routed detour and floating fill only
             // when sizing the guard, never by relaxing a reported limit.
-            let slew_ratio =
-                slew.get(&net).copied().unwrap_or_default() / (0.75 * self.limits.slew_derate);
+            let slew_ratio = slew.get(&net).copied().unwrap_or_default()
+                / wire_slew_target(self.limits.slew_derate);
             let flat_cap_lib = cur_cap >= 0.20;
             if slew_ratio <= 1.0
                 && sinks.len() < 4
@@ -936,6 +939,13 @@ pub(super) fn retry_guard(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wire_margin_is_not_compounded_with_transition_derating() {
+        assert_eq!(wire_slew_target(1.0), 0.75);
+        assert_eq!(wire_slew_target(0.81), 0.75);
+        assert_eq!(wire_slew_target(0.65), 0.65);
+    }
 
     #[test]
     fn output_branch_needs_a_single_located_output_and_adequate_drive() {
