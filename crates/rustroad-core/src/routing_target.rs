@@ -108,6 +108,7 @@ impl CostModel {
         };
         Ok(Self { hops, wrong, axis })
     }
+    #[inline]
     fn estimate(&self, from: usize, to: usize, dx: u64, dy: u64) -> Option<u64> {
         self.estimate_hops(self.hops.get(from)?.get(to)?, dx, dy)
     }
@@ -130,7 +131,38 @@ impl CostModel {
         }
         self.estimate_hops(&hops, dx, dy)
     }
+    #[inline]
     fn estimate_hops(&self, hops: &[u64; 4], dx: u64, dy: u64) -> Option<u64> {
+        // With unit prices, a walk covering both directions needs only the
+        // Manhattan displacement. Otherwise choose between the cheapest
+        // available single direction plus its wrong-way surcharge, and
+        // paying for the missing direction. No alternative requires less.
+        if self.axis.x == 1000 && self.axis.y == 1000 {
+            if hops[0] == u64::MAX {
+                return None;
+            }
+            let length = dx.checked_add(dy)?;
+            if hops[0] == hops[3] {
+                return length.checked_add(hops[0]);
+            }
+            let wrong = self.wrong - 1;
+            let single = if hops[1] == hops[0] && hops[2] == hops[0] {
+                dx.min(dy)
+            } else if hops[1] == hops[0] {
+                dy
+            } else {
+                dx
+            };
+            let direct = single
+                .checked_mul(wrong)
+                .and_then(|cost| cost.checked_add(hops[0]));
+            let extra = match (direct, hops[3]) {
+                (Some(a), b) => a.min(b),
+                (None, u64::MAX) => return None,
+                (None, b) => b,
+            };
+            return length.checked_add(extra);
+        }
         let cost = |mask: usize, x: u64, y: u64| {
             (hops[mask] != u64::MAX).then_some(())?;
             hops[mask].checked_add(x)?.checked_add(y)
@@ -301,6 +333,7 @@ impl Block {
         Ok(model.estimate_layers(layer, node.layers, dx, dy))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn distance(
         &self,
         layer: usize,
@@ -309,6 +342,7 @@ impl Block {
         mut best: Option<u64>,
         work: &mut usize,
         cap: usize,
+        improved: &mut impl FnMut(Rect),
     ) -> Result<Option<u64>> {
         let Some(root_bound) =
             Self::lower_bound(&self.nodes[self.root as usize], layer, p, model, work, cap)?
@@ -331,6 +365,7 @@ impl Block {
             }
             let node = &self.nodes[id as usize];
             if node.left == NONE {
+                improved(node.rect);
                 best = Some(bound);
                 continue;
             }
@@ -383,7 +418,7 @@ impl TreeDistance {
         pending.push(Target { layer, rect });
         Ok(Self {
             pending,
-            blocks: (0..BLOCK_LEVELS).map(|_| None).collect(),
+            blocks: Vec::new(),
             bounds: rect,
             count: 1,
             limit,
@@ -425,7 +460,20 @@ impl TreeDistance {
         if self.count == self.limit {
             return Err(budget("routing target-segment limit"));
         }
-        charge(work, 1, cap)?;
+        // The end of a new span often repeats a via point or escape.
+        // Keep only maximal pending targets on a layer. The insertion budget
+        // remains a bound on all submitted geometry, including covered ends.
+        charge(work, 1 + self.pending.len(), cap)?;
+        self.count += 1;
+        if self
+            .pending
+            .iter()
+            .any(|t| t.layer == layer && t.rect.contains(rect))
+        {
+            return Ok(());
+        }
+        self.pending
+            .retain(|t| t.layer != layer || !rect.contains(t.rect));
         if self.pending.capacity() < PENDING {
             self.pending
                 .try_reserve_exact(PENDING - self.pending.len())
@@ -433,13 +481,15 @@ impl TreeDistance {
         }
         self.pending.push(Target { layer, rect });
         self.bounds = merged(self.bounds, rect);
-        self.count += 1;
         if self.pending.len() == PENDING {
             let mut targets = std::mem::take(&mut self.pending);
             let mut level = 0;
             loop {
-                if level == self.blocks.len() {
+                if level == BLOCK_LEVELS {
                     return Err(budget("routing target-index levels"));
+                }
+                if level == self.blocks.len() {
+                    self.blocks.push(None);
                 }
                 let Some(old) = self.blocks[level].take() else {
                     break;
@@ -470,21 +520,58 @@ impl TreeDistance {
         work: &mut usize,
         cap: usize,
     ) -> Result<u64> {
+        self.nearest(layer, p, model, work, cap, |_| {})
+    }
+
+    /// The next two-pin branch ends at a projection onto the cheapest
+    /// existing trunk in the relaxed layer graph. Find it during the source
+    /// bound query, without a second BVH walk. This point guides the search,
+    /// but every existing tree node remains a legal destination.
+    pub fn connection(
+        &self,
+        layer: usize,
+        p: [i64; 2],
+        model: &CostModel,
+        work: &mut usize,
+        cap: usize,
+    ) -> Result<(u64, [i64; 2])> {
+        let mut segment = self.bounds;
+        let h = self.nearest(layer, p, model, work, cap, |r| segment = r)?;
+        Ok((
+            h,
+            [
+                p[0].clamp(segment.lx, segment.ux),
+                p[1].clamp(segment.ly, segment.uy),
+            ],
+        ))
+    }
+
+    fn nearest(
+        &self,
+        layer: usize,
+        p: [i64; 2],
+        model: &CostModel,
+        work: &mut usize,
+        cap: usize,
+        mut improved: impl FnMut(Rect),
+    ) -> Result<u64> {
         let mut best = None;
+        charge(work, 3 * self.pending.len(), cap)?;
         for target in &self.pending {
-            charge(work, 3, cap)?;
             let r = target.rect;
             if let Some(cost) = model.estimate(
                 layer,
                 target.layer,
                 p[0].abs_diff(p[0].clamp(r.lx, r.ux)),
                 p[1].abs_diff(p[1].clamp(r.ly, r.uy)),
-            ) {
-                best = Some(best.map_or(cost, |b: u64| b.min(cost)));
+            ) && best.is_none_or(|b| cost < b)
+            {
+                best = Some(cost);
+                improved(r);
             }
         }
         for block in self.blocks.iter().flatten() {
-            best = block.distance(layer, p, model, best, work, cap)?;
+            best = block.distance(layer, p, model, best, work, cap, &mut improved)?;
         }
         best.map_or_else(
             || {
@@ -510,6 +597,30 @@ mod tests {
         assert_eq!(model.estimate(0, 0, u64::MAX, 0), Some(u64::MAX));
         assert_eq!(model.estimate(0, 1, u64::MAX, 0), None);
         assert_eq!(model.estimate(0, 0, u64::MAX, 1), None);
+    }
+
+    #[test]
+    fn exact_hops_include_round_trips_to_the_missing_direction() {
+        // A cheap detour onto a vertical layer can beat a long wrong-way
+        // run even if start and target are on the same horizontal layer.
+        let model = CostModel::weighted(
+            &[false, false, true, true],
+            &[(0, 1, 3), (0, 2, 20), (1, 2, 5)],
+            3,
+            &[1000; 4],
+        )
+        .unwrap();
+        for dy in 0..50 {
+            let direct = 4 + 3 * dy;
+            let turn = 4 + dy + 2 * (3 + 5);
+            assert_eq!(model.estimate(0, 0, 4, dy), Some(direct.min(turn)));
+            assert_eq!(model.estimate(0, 2, 4, dy), Some(4 + dy + 8));
+            assert_eq!(model.estimate(0, 3, 4, dy), None);
+            assert_eq!(
+                model.estimate_layers(0, 0b1101, 4, dy),
+                Some(direct.min(4 + dy + 8))
+            );
+        }
     }
 
     #[test]
@@ -711,6 +822,22 @@ mod tests {
         }
         // Multipliers below unit price would make the bound inadmissible.
         assert!(CostModel::weighted(&vertical, &weighted, 4, &[999, 1000, 1000, 1000]).is_err());
+    }
+
+    #[test]
+    fn branch_projection_is_soft_and_the_next_move_can_join_another_trunk() {
+        let m = CostModel::new(&[false, true], &[(0, 1)], 20, 6).unwrap();
+        let mut t = TreeDistance::new(0, [0, 0], 32).unwrap();
+        let mut work = 0;
+        t.add(0, [0, 0], [100, 0], &mut work, 4096).unwrap();
+        t.add(1, [100, 0], [100, 100], &mut work, 4096).unwrap();
+        assert_eq!(
+            t.connection(1, [30, 10], &m, &mut work, 4096).unwrap(),
+            (30, [30, 0])
+        );
+        // A forced junction at [30,0] would overestimate this state.
+        assert_eq!(t.distance(0, [97, 80], &m, &mut work, 4096).unwrap(), 23);
+        assert_eq!(t.distance(1, [100, 80], &m, &mut work, 4096).unwrap(), 0);
     }
 
     #[test]

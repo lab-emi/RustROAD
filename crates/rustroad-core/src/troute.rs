@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Track router (`cpu_ref`, deterministic, single worker).
+//! Track router (`cpu_ref`, deterministic parallel batches).
 //!
 //! 1. **Track graph.** Every routing layer gets its own track lines from the
 //!    LEF PITCH/OFFSET (or a profile override). Along a track the nodes are
@@ -34,6 +34,11 @@
 mod cycle_repair;
 #[path = "route_owner_repair.rs"]
 mod owner_repair;
+#[path = "route_trial.rs"]
+mod trial;
+use trial::Trial;
+#[path = "route_parallel.rs"]
+mod parallel;
 #[path = "prior_escape.rs"]
 mod prior_escape;
 #[path = "route_replay.rs"]
@@ -2158,6 +2163,7 @@ impl<'a> Router<'a> {
     /// first; the ordinary escape remains the fallback for a crowded pin.
     fn escape_avoiding(
         &mut self,
+        scratch: &mut AccessScratch,
         t: &Terminal,
         tables: &mut AccessTables,
         avoid: &[LayerRect],
@@ -2165,11 +2171,10 @@ impl<'a> Router<'a> {
         preferred_slot: Option<usize>,
     ) -> Result<Option<Plan>> {
         self.ensure_access_table(t, tables)?;
-        let mut scratch = AccessScratch::new(self.input.layers.len());
         let base_work = self.spatial.work;
         let base_exp = self.expansions;
         let (raw, work_delta, exp_delta) = self.escape_avoiding_readonly(
-            &mut scratch,
+            scratch,
             base_work,
             base_exp,
             t,
@@ -3308,8 +3313,11 @@ impl<'a> Router<'a> {
         } else {
             Vec::new()
         };
+        // Retry many crowded pins without clearing one spatial mark vector
+        // per pin. Scratch uses epochs and never retains search decisions.
+        let mut retry_scratch = AccessScratch::new(num_layers);
         while !queue.is_empty() {
-            // Deterministic parallel pin-access batch: collect up to 96
+            // Deterministic parallel pin-access batch: collect up to 256
             // terminals whose dilated escape windows are pairwise disjoint
             // (and disjoint from any skipped earlier terminal, and distinct
             // nets when net-aware hinting is enabled).
@@ -3571,10 +3579,12 @@ impl<'a> Router<'a> {
             upper_attempts += usize::from(preferred.is_some());
             let mut plan = None;
             if !avoid.is_empty() {
-                plan = self.escape_avoiding(t, tables, &avoid, &hint, preferred)?;
+                plan =
+                    self.escape_avoiding(&mut retry_scratch, t, tables, &avoid, &hint, preferred)?;
             }
             if plan.is_none() {
-                plan = self.escape_avoiding(t, tables, &[], &hint, preferred)?;
+                plan =
+                    self.escape_avoiding(&mut retry_scratch, t, tables, &[], &hint, preferred)?;
             }
             if let Some(plan) = plan {
                 upper_kept += usize::from(preferred.is_some_and(|slot| {
@@ -4658,6 +4668,14 @@ impl<'a> Router<'a> {
                     tree_sorted.sort_unstable();
                 }
             }
+            let (start_layer, start_point) = self.graph.point(start);
+            let (initial_distance, junction) = target.connection(
+                self.graph.slot[&start_layer],
+                start_point,
+                &self.target_costs,
+                &mut self.spatial.work,
+                self.limits.max_comparisons,
+            )?;
             let mut found = None;
             let mut limited = false;
             let mut touched_guide = false;
@@ -4720,6 +4738,15 @@ impl<'a> Router<'a> {
                 if pin_limit == 0 {
                     break;
                 }
+                // The ordinary soft scout already tried the full new-owner
+                // penalty. On its last fallback, avoid flooding an entire
+                // guide just to get past one blocked escape. The price
+                // still scales with prior displacements of each owner.
+                let conflict = if stage == 2 && self.allowed_victim.is_none() {
+                    conflict.min(via_cost.saturating_mul(2 * SINGLE_OWNER_VIAS))
+                } else {
+                    conflict
+                };
                 self.epoch = self
                     .epoch
                     .checked_add(1)
@@ -4740,15 +4767,7 @@ impl<'a> Router<'a> {
                 )?;
                 heap.offer(
                     (
-                        target
-                            .distance(
-                                self.graph.slot[&self.graph.point(start).0],
-                                self.graph.point(start).1,
-                                &self.target_costs,
-                                &mut self.spatial.work,
-                                self.limits.max_comparisons,
-                            )?
-                            .saturating_mul(pin_weight),
+                        initial_distance.saturating_mul(pin_weight),
                         Reverse(0u64),
                         start,
                     ),
@@ -4853,7 +4872,7 @@ impl<'a> Router<'a> {
                         && (search <= 16 || s_.is_multiple_of(64))
                     {
                         projection_attempts += 1;
-                        let work = self.graph.target_neighbors(id, root_point, &mut nbuf);
+                        let work = self.graph.target_neighbors(id, junction, &mut nbuf);
                         self.spatial.work = self
                             .spatial
                             .work
@@ -4907,7 +4926,9 @@ impl<'a> Router<'a> {
                         } else {
                             None
                         };
-                        let (nl, q) = self.graph.point(next);
+                        let (next_slot, nt, ns) = self.graph.locate(next);
+                        let nl = self.graph.layers[next_slot].layer;
+                        let q = self.graph.xy(next_slot, nt, ns);
                         if !self.plan.allows_routing_layer(nl) {
                             continue;
                         }
@@ -4915,7 +4936,7 @@ impl<'a> Router<'a> {
                         if matches!(mv, Move::Along) && id.abs_diff(next) > 1 {
                             if let Some(current) = interior_distance {
                                 let remaining = target.distance(
-                                    self.graph.slot[&nl],
+                                    next_slot,
                                     q,
                                     &self.target_costs,
                                     &mut self.spatial.work,
@@ -5284,7 +5305,7 @@ impl<'a> Router<'a> {
                         let remaining = match next_distance {
                             Some(value) => value,
                             None => target.distance(
-                                self.graph.slot[&nl],
+                                next_slot,
                                 q,
                                 &self.target_costs,
                                 &mut self.spatial.work,
@@ -5547,679 +5568,6 @@ impl<'a> Router<'a> {
         victims_out.sort_unstable();
         Ok(Outcome::Routed(out, victims_out))
     }
-
-    /// Read-only hard initial-pass detailed routing for one net (runs both
-    /// guide-exact and corridor-expanded attempts on a worker-local scratch).
-    /// Requires empty history, empty notch_zones, and empty own_exclusions.
-    #[allow(clippy::too_many_arguments)]
-    fn route_net_hard_readonly(
-        &self,
-        worker: &mut DetailWorker,
-        base_work: usize,
-        base_exp: usize,
-        net: u32,
-        terminals: &[&Terminal],
-        plans: &HashMap<u32, Plan>,
-        guide: &[u32],
-        first_pass_cap: Option<usize>,
-    ) -> Result<(RawOutcome, usize, usize)> {
-        let mut work = base_work;
-        let mut exp_delta = 0usize;
-        let mut terms: Vec<&Terminal> = terminals.to_vec();
-        let mut swapped = false;
-        let mut last_outcome = RawOutcome::Failed;
-
-        let heuristic_weight = match self.plan.qor.as_ref() {
-            Some(q)
-                if self.heuristic_weight_override.is_none()
-                    && terms.len() <= q.small_net_terminals =>
-            {
-                q.small_net_weight
-            }
-            _ => self.detail_weight(false),
-        };
-        let via_cost = self.plan.via_cost;
-        let near_cost = via_cost;
-        let wrong = self
-            .wrong_way_override
-            .unwrap_or(self.plan.wrong_way_factor);
-        let pin_limit = if self.close_expanded
-            && let Some(limit) = first_pass_cap
-        {
-            limit
-        } else {
-            self.limits
-                .max_hard_search_expansions
-                .unwrap_or(self.limits.max_search_expansions)
-        };
-
-        if terms.iter().any(|t| {
-            !self
-                .plan
-                .allows_routing_layer(self.graph.point(plans[&t.pin].top).0)
-        }) {
-            return Err(no_route(
-                "pin escape top lies outside signal-routing layers",
-            ));
-        }
-        let own_count = terms.iter().try_fold(0usize, |n, t| {
-            n.checked_add(t.shapes.len())
-                .filter(|&n| n <= self.limits.max_active_nodes)
-                .ok_or_else(|| budget("active detailed routing topology: same-net pin geometry"))
-        })?;
-        let mut own_vec = Vec::new();
-        own_vec
-            .try_reserve_exact(own_count)
-            .map_err(|_| budget("same-net pin geometry allocation"))?;
-        for t in &terms {
-            let top = self.graph.point(plans[&t.pin].top).1;
-            own_vec.extend(t.shapes.iter().map(|s| (s.layer, s.rect, top)));
-        }
-        let own = crate::own_pins::OwnPins::with_index(
-            own_vec,
-            self.input.layers.len(),
-            &mut work,
-            self.limits.max_comparisons,
-            self.query_indices_override
-                .as_ref()
-                .map_or(self.plan.own_pin_index, |q| q.own_pin_index),
-        )?;
-
-        for expand_by in [None, Some(self.plan.expand_margin)] {
-            if self.close_expanded {
-                if let Some(m) = expand_by {
-                    worker.mark_region_corridor(&self.cells, guide, m);
-                } else {
-                    worker.mark_region(&self.cells, guide, None);
-                }
-            } else {
-                worker.mark_region(&self.cells, guide, expand_by);
-            }
-
-            let mut local_own: Vec<(u32, Rect)> = Vec::new();
-            let mut edges: BTreeMap<(u32, u32), u32> = BTreeMap::new();
-            let root = plans[&terms[0].pin].top;
-            let (root_layer, root_point) = self.graph.point(root);
-            let mut target = crate::routing_target::TreeDistance::new(
-                self.graph.slot[&root_layer],
-                root_point,
-                self.limits.max_target_segments,
-            )?;
-            let mut tree: HashSet<u32, BuildFx> = HashSet::with_hasher(BuildFx);
-            tree.insert(root);
-            let mut attempt_failed: Option<(bool, u32, bool)> = None;
-
-            for t in &terms[1..] {
-                let start = plans[&t.pin].top;
-                let start_via = plans[&t.pin].top_via;
-                let start_pad_ok = self.escape_pad_ok(&plans[&t.pin]);
-                if tree.contains(&start) {
-                    continue;
-                }
-                let mut tree_sorted = Vec::new();
-                if self.close_expanded && tree.len() > 1 {
-                    tree_sorted
-                        .try_reserve_exact(tree.len())
-                        .map_err(|_| budget("routing tree sort allocation"))?;
-                    tree_sorted.extend(tree.iter().copied());
-                    tree_sorted.sort_unstable();
-                }
-
-                worker.epoch = worker
-                    .epoch
-                    .checked_add(1)
-                    .ok_or_else(|| budget("routing search count"))?;
-                let epoch = worker.epoch;
-                worker.heap.clear();
-                worker.search.begin(epoch);
-                worker.search.set(
-                    start,
-                    State {
-                        cost: 0,
-                        parent: NONE,
-                        kind: WIRE,
-                    },
-                )?;
-                worker.heap.offer(
-                    (
-                        target
-                            .distance(
-                                self.graph.slot[&self.graph.point(start).0],
-                                self.graph.point(start).1,
-                                &self.target_costs,
-                                &mut work,
-                                self.limits.max_comparisons,
-                            )?
-                            .saturating_mul(heuristic_weight),
-                        Reverse(0u64),
-                        start,
-                    ),
-                    &mut worker.search,
-                )?;
-                let mut found = None;
-                let mut limited = false;
-                let mut touched_guide = false;
-                let mut projection_attempts = 0usize;
-                let mut search = 0usize;
-                while let Some((priority, Reverse(cost), id)) = worker.heap.pop(&mut worker.search)
-                {
-                    let close_nodes =
-                        self.close_expanded || (heuristic_weight > 1 && search >= 32_768);
-                    let Some((state, closed)) = worker.search.get_with_closed(id) else {
-                        continue;
-                    };
-                    if (close_nodes && closed) || state.cost != cost {
-                        continue;
-                    }
-                    if tree.contains(&id) {
-                        found = Some(id);
-                        break;
-                    }
-                    if search >= pin_limit {
-                        limited = true;
-                        break;
-                    }
-                    search += 1;
-                    exp_delta += 1;
-                    if search > self.limits.max_search_expansions {
-                        return Err(budget(&format!(
-                            "routing expansion limit: per-search detailed, pin {} net {net}",
-                            t.pin
-                        )));
-                    }
-                    if base_exp.saturating_add(exp_delta) > self.limits.max_expansions {
-                        return Err(budget(&format!(
-                            "routing expansion limit: total detailed, pin {} net {net}",
-                            t.pin
-                        )));
-                    }
-                    if close_nodes {
-                        worker.search.close(id);
-                    }
-                    let (l, t_, s_) = self.graph.locate(id);
-                    let layer = self.graph.layers[l].layer;
-                    let p = self.graph.xy(l, t_, s_);
-                    let layer_milli = self.layer_milli[layer as usize];
-                    let incoming_wire = id != start && state.kind == WIRE;
-                    let incoming_vertical =
-                        if self.bend_cost != 0 && incoming_wire && state.parent != NONE {
-                            let (parent_layer, at) = self.graph.point(state.parent);
-                            (parent_layer == layer).then_some(at[0] == p[0])
-                        } else {
-                            None
-                        };
-                    let target_distance = target.bounds_distance(p);
-                    let interior_distance = if target_distance == 0 {
-                        Some(if priority != u64::MAX {
-                            (priority - cost) / heuristic_weight
-                        } else {
-                            target.distance(
-                                l,
-                                p,
-                                &self.target_costs,
-                                &mut work,
-                                self.limits.max_comparisons,
-                            )?
-                        })
-                    } else {
-                        None
-                    };
-                    self.graph.neighbors(id, &mut worker.nbuf);
-                    if projection_attempts < MAX_TARGET_PROJECTIONS_PER_SINK
-                        && (search <= 16 || s_.is_multiple_of(64))
-                    {
-                        projection_attempts += 1;
-                        let pw = self
-                            .graph
-                            .target_neighbors(id, root_point, &mut worker.nbuf);
-                        work = work
-                            .checked_add(pw)
-                            .filter(|&n| n <= self.limits.max_comparisons)
-                            .ok_or_else(|| budget("target projection work"))?;
-                    }
-                    let mut escape_stack = false;
-                    let no_stack = self.area_level > 0 && !self.stack_ok[layer as usize] && {
-                        let need = self.min_run[layer as usize];
-                        let mut run = 0u64;
-                        let mut cur = id;
-                        let mut steps = 0usize;
-                        loop {
-                            if cur == start {
-                                escape_stack = start_via && !start_pad_ok && run < need;
-                                break self.area_level > 1 && escape_stack;
-                            }
-                            let previous = worker
-                                .search
-                                .get(cur)
-                                .ok_or_else(|| invalid("missing routing parent state"))?;
-                            if previous.kind != WIRE {
-                                let kind = previous.kind as usize;
-                                break !self.via_pad_ok[layer as usize][kind] && run < need;
-                            }
-                            let prev = previous.parent;
-                            run += distance(self.graph.point(cur).1, self.graph.point(prev).1)?;
-                            cur = prev;
-                            steps += 1;
-                            if run >= need || steps > 64 {
-                                break false;
-                            }
-                        }
-                    };
-                    for &(next, mv) in &worker.nbuf {
-                        let previous_cost = if close_nodes {
-                            match worker.search.get_with_closed(next) {
-                                Some((_, true)) => continue,
-                                Some((st, false)) => Some(st.cost),
-                                None => None,
-                            }
-                        } else {
-                            None
-                        };
-                        let (nl, q) = self.graph.point(next);
-                        if !self.plan.allows_routing_layer(nl) {
-                            continue;
-                        }
-                        let mut next_distance = None;
-                        if matches!(mv, Move::Along) && id.abs_diff(next) > 1 {
-                            if let Some(current) = interior_distance {
-                                let remaining = target.distance(
-                                    self.graph.slot[&nl],
-                                    q,
-                                    &self.target_costs,
-                                    &mut work,
-                                    self.limits.max_comparisons,
-                                )?;
-                                if remaining >= current {
-                                    continue;
-                                }
-                                next_distance = Some(remaining);
-                            } else if target.bounds_distance(q) >= target_distance {
-                                continue;
-                            }
-                        }
-                        let joins = tree.contains(&next);
-                        if worker.gmark[self.cells.of(q) as usize] != worker.gepoch && !joins {
-                            touched_guide = true;
-                            continue;
-                        }
-                        let mut step = match mv {
-                            Move::Along => scaled(distance(p, q)?, layer_milli),
-                            Move::Wrong => {
-                                scaled(distance(p, q)?.saturating_mul(wrong), layer_milli)
-                            }
-                            Move::Via(pi) if escape_stack => self.pair_via[pi].saturating_mul(3),
-                            Move::Via(pi) => self.pair_via[pi],
-                        };
-                        if self.bend_cost != 0
-                            && !matches!(mv, Move::Via(_))
-                            && incoming_vertical.is_some_and(|v| v != (p[0] == q[0]))
-                        {
-                            step = step.saturating_add(self.bend_cost);
-                        }
-                        let previous_cost = if close_nodes {
-                            previous_cost
-                        } else {
-                            worker.search.get(next).map(|st| st.cost)
-                        };
-                        if previous_cost.is_some_and(|old| old <= cost.saturating_add(step)) {
-                            continue;
-                        }
-                        let jump = if matches!(mv, Move::Along) {
-                            id.abs_diff(next) as usize
-                        } else {
-                            1
-                        };
-                        if jump > 1 {
-                            let from_cell = self.cells.of(p);
-                            let to_cell = self.cells.of(q);
-                            let stride = if p[0] == q[0] { self.cells.nx } else { 1 };
-                            let cell_count = from_cell.abs_diff(to_cell) as usize / stride + 1;
-                            let inspect_nodes = tree.len() > 1;
-                            let extra_work = if !inspect_nodes {
-                                0
-                            } else if self.close_expanded {
-                                tree_sorted.len().max(1).ilog2() as usize + 1
-                            } else {
-                                jump
-                            };
-                            work = work
-                                .checked_add(cell_count + extra_work)
-                                .filter(|&n| n <= self.limits.max_comparisons)
-                                .ok_or_else(|| budget("routing macro-move work"))?;
-                            let before_end = if next > id { next - 1 } else { next + 1 };
-                            let only_end_in_cell =
-                                self.cells.of(self.graph.point(before_end).1) != to_cell;
-                            let mut usable = true;
-                            for cell in
-                                (from_cell.min(to_cell)..=from_cell.max(to_cell)).step_by(stride)
-                            {
-                                if worker.gmark[cell as usize] != worker.gepoch
-                                    && !(cell == to_cell && joins && only_end_in_cell)
-                                {
-                                    touched_guide = true;
-                                    usable = false;
-                                    break;
-                                }
-                            }
-                            if tree.len() == 1 && id.min(next) < root && root < id.max(next) {
-                                usable = false;
-                            }
-                            if usable && inspect_nodes {
-                                if self.close_expanded {
-                                    let idx = tree_sorted.partition_point(|&n| n <= id.min(next));
-                                    if tree_sorted.get(idx).is_some_and(|&n| n < id.max(next)) {
-                                        usable = false;
-                                    }
-                                } else {
-                                    for node in id.min(next)..=id.max(next) {
-                                        if node != id && node != next && tree.contains(&node) {
-                                            usable = false;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            if !usable {
-                                continue;
-                            }
-                        }
-                        let base = cost.saturating_add(step);
-                        if previous_cost.is_some_and(|old| old <= base) {
-                            continue;
-                        }
-                        let (kind, extra) = match mv {
-                            Move::Via(pi) => {
-                                worker.via_kinds.clear();
-                                for &k in &self.graph.pairs[pi].kinds {
-                                    if no_stack && !self.via_pad_ok[layer as usize][k] {
-                                        continue;
-                                    }
-                                    if !self.via_on_own_pin_work(k, p, &own, &mut work)? {
-                                        worker.via_kinds.push(k);
-                                    }
-                                }
-                                if worker.via_kinds.is_empty() {
-                                    continue;
-                                }
-                                if incoming_wire && worker.via_kinds.len() > 1 {
-                                    let vertical = incoming_vertical.unwrap_or_else(|| {
-                                        self.graph.point(state.parent).1[0] == p[0]
-                                    });
-                                    let mut front = 0usize;
-                                    for idx in 0..worker.via_kinds.len() {
-                                        if self.pad_along(worker.via_kinds[idx], layer, vertical) {
-                                            if idx != front {
-                                                let k = worker.via_kinds[idx];
-                                                worker.via_kinds.copy_within(front..idx, front + 1);
-                                                worker.via_kinds[front] = k;
-                                            }
-                                            front += 1;
-                                        }
-                                    }
-                                }
-                                match self.spatial.choose_with_scratch_local(
-                                    &mut worker.spatial_scratch,
-                                    &mut work,
-                                    &worker.via_kinds,
-                                    p,
-                                    net,
-                                    &local_own,
-                                )? {
-                                    Some(k) => (k as u32, 0),
-                                    None => continue,
-                                }
-                            }
-                            _ => {
-                                let rect = self.edge_rect(layer, p, q, net)?;
-                                if own.blocks(
-                                    layer,
-                                    rect,
-                                    &[p, q],
-                                    &mut work,
-                                    self.limits.max_comparisons,
-                                )? {
-                                    continue;
-                                }
-                                match self.spatial.probe_with_scratch_local(
-                                    &mut worker.spatial_scratch,
-                                    &mut work,
-                                    layer,
-                                    rect,
-                                    net,
-                                    &local_own,
-                                )? {
-                                    None => continue,
-                                    Some(near) => (WIRE, if near { near_cost } else { 0 }),
-                                }
-                            }
-                        };
-                        let nc = base.saturating_add(extra);
-                        if previous_cost.is_some_and(|old| old <= nc) {
-                            continue;
-                        }
-                        worker.search.set(
-                            next,
-                            State {
-                                cost: nc,
-                                parent: id,
-                                kind,
-                            },
-                        )?;
-                        let remaining = match next_distance {
-                            Some(value) => value,
-                            None => target.distance(
-                                self.graph.slot[&nl],
-                                q,
-                                &self.target_costs,
-                                &mut work,
-                                self.limits.max_comparisons,
-                            )?,
-                        };
-                        worker
-                            .heap
-                            .offer(
-                                (
-                                    nc.saturating_add(remaining.saturating_mul(heuristic_weight)),
-                                    Reverse(nc),
-                                    next,
-                                ),
-                                &mut worker.search,
-                            )
-                            .map_err(|e| budget(&format!("{e}; pin {} net {net}", t.pin)))?;
-                    }
-                }
-                let Some(mut current) = found else {
-                    attempt_failed = Some((limited, t.pin, touched_guide));
-                    break;
-                };
-                let mut path = Vec::new();
-                loop {
-                    let st = worker
-                        .search
-                        .get(current)
-                        .ok_or_else(|| invalid("missing routing trace state"))?;
-                    if st.parent == NONE {
-                        break;
-                    }
-                    let prev = st.parent;
-                    let a = self.graph.locate(prev);
-                    let b = self.graph.locate(current);
-                    if st.kind == WIRE && a.0 == b.0 && a.1 == b.1 && prev.abs_diff(current) > 1 {
-                        let mut at = current;
-                        while at != prev {
-                            if path.len() >= self.limits.max_search_expansions {
-                                return Err(budget("routing macro trace limit"));
-                            }
-                            let before = if at < prev { at + 1 } else { at - 1 };
-                            path.push((before, at, st.kind));
-                            at = before;
-                        }
-                    } else {
-                        path.push((prev, current, st.kind));
-                    }
-                    current = prev;
-                    if path.len() > self.limits.max_search_expansions {
-                        return Err(budget("routing trace limit"));
-                    }
-                }
-                type Line = (u32, bool, i64);
-                type Span = (i64, i64, u32, u32);
-                let mut lines: BTreeMap<Line, Vec<Span>> = BTreeMap::new();
-                for &(a, b, kind) in &path {
-                    let (la, pa) = self.graph.point(a);
-                    let (lb, pb) = self.graph.point(b);
-                    let key = (a.min(b), a.max(b));
-                    if edges.contains_key(&key) {
-                        continue;
-                    }
-                    if edges.len() >= self.limits.max_segments {
-                        return Err(budget("detailed routing net size"));
-                    }
-                    let new_nodes =
-                        usize::from(!tree.contains(&a)) + usize::from(!tree.contains(&b));
-                    if edges.len() >= self.limits.max_active_nodes
-                        || tree.len().saturating_add(new_nodes) > self.limits.max_active_nodes
-                    {
-                        return Err(budget("active detailed routing topology"));
-                    }
-                    edges.insert(key, kind);
-                    tree.insert(a);
-                    tree.insert(b);
-                    if la == lb {
-                        let vertical = pa[0] == pb[0];
-                        let (cross, lo, hi) = if vertical {
-                            (pa[0], pa[1].min(pb[1]), pa[1].max(pb[1]))
-                        } else {
-                            (pa[1], pa[0].min(pb[0]), pa[0].max(pb[0]))
-                        };
-                        lines
-                            .entry((la, vertical, cross))
-                            .or_default()
-                            .push((lo, hi, a, b));
-                    } else {
-                        target.add(
-                            self.graph.slot[&la],
-                            pa,
-                            pa,
-                            &mut work,
-                            self.limits.max_comparisons,
-                        )?;
-                        target.add(
-                            self.graph.slot[&lb],
-                            pb,
-                            pb,
-                            &mut work,
-                            self.limits.max_comparisons,
-                        )?;
-                        for s in &self.input.vias[kind as usize].shapes {
-                            local_own.push((s.layer, shifted(s.rect, pa)?));
-                        }
-                    }
-                }
-                for ((layer, vertical, cross), mut spans) in lines {
-                    spans.sort_unstable();
-                    let mut first = 0;
-                    while first < spans.len() {
-                        let (lo, mut hi, _, _) = spans[first];
-                        let mut end = first + 1;
-                        while end < spans.len() && spans[end].0 <= hi {
-                            hi = hi.max(spans[end].1);
-                            end += 1;
-                        }
-                        let (pa, pb) = if vertical {
-                            ([cross, lo], [cross, hi])
-                        } else {
-                            ([lo, cross], [hi, cross])
-                        };
-                        target.add(
-                            self.graph.slot[&layer],
-                            pa,
-                            pb,
-                            &mut work,
-                            self.limits.max_comparisons,
-                        )?;
-                        let rect = self.edge_rect(layer, pa, pb, net)?;
-                        local_own.push((layer, rect));
-                        first = end;
-                    }
-                }
-                target.add(
-                    self.graph.slot[&self.graph.point(start).0],
-                    self.graph.point(start).1,
-                    self.graph.point(start).1,
-                    &mut work,
-                    self.limits.max_comparisons,
-                )?;
-                tree.insert(start);
-            }
-
-            if let Some((limited, pin, touched_guide)) = attempt_failed {
-                if !limited && self.close_expanded && !touched_guide {
-                    return Ok((RawOutcome::Failed, work - base_work, exp_delta));
-                }
-                if limited && self.close_expanded {
-                    if terms
-                        .get(1)
-                        .is_some_and(|t| t.pin == pin && t.class.is_some())
-                    {
-                        terms.swap(0, 1);
-                        swapped = !swapped;
-                    }
-                    last_outcome = RawOutcome::Limited {
-                        swap_first_two: swapped,
-                    };
-                } else {
-                    last_outcome = RawOutcome::Failed;
-                }
-                continue;
-            }
-
-            let mut wires = Vec::new();
-            let mut out_vias = Vec::new();
-            for ((a, b), kind) in edges {
-                let (la, pa) = self.graph.point(a);
-                let (lb, pb) = self.graph.point(b);
-                if la == lb {
-                    wires.push(Wire {
-                        net,
-                        layer: la,
-                        start: pa,
-                        end: pb,
-                    });
-                } else {
-                    if kind == WIRE {
-                        return Err(invalid("missing path via"));
-                    }
-                    out_vias.push(Via { net, kind, at: pa });
-                }
-            }
-            let vias_ref: Vec<&Via> = out_vias
-                .iter()
-                .chain(terms.iter().flat_map(|t| plans[&t.pin].vias.iter()))
-                .collect();
-            let access_ref: Vec<&Access> = terms.iter().map(|t| &plans[&t.pin].access).collect();
-            let pairs: Vec<(u32, u32)> =
-                self.input.vias.iter().map(|v| (v.lower, v.upper)).collect();
-            let merged_wires = crate::wire_runs::collinear_runs(
-                &wires.iter().collect::<Vec<_>>(),
-                &vias_ref,
-                &pairs,
-                &access_ref,
-                self.limits.max_comparisons,
-            )?;
-            return Ok((
-                RawOutcome::Routed(RawNetRoute {
-                    wires: merged_wires,
-                    vias: out_vias,
-                    rects: local_own,
-                }),
-                work - base_work,
-                exp_delta,
-            ));
-        }
-
-        Ok((last_outcome, work - base_work, exp_delta))
-    }
 }
 
 /// Fill to reserve for a same-net notch between `a` and `b` on `layer` that
@@ -6392,8 +5740,8 @@ fn route_length(route: &NetRoute) -> u64 {
 /// old route's index shapes unchanged (no index compaction runs in between,
 /// so every removed shape id is still its own). Candidates: at most
 /// `max_terminals` terminals and at least `min_vias` routed vias, by
-/// decreasing via count then net id, so the order is a function of the
-/// routed state alone. In an ECO route (`prior`), a net whose route still
+/// decreasing via count then a fixed net-id key (bit-reversed for batched
+/// trials). The order is a function of the routed state alone. In an ECO route (`prior`), a net whose route still
 /// equals its prior geometry is no candidate: the ECO keeps unchanged nets
 /// as they were and only the nets it routed are re-assigned.
 #[allow(clippy::too_many_arguments)]
@@ -6408,6 +5756,7 @@ fn reduce_vias(
     demoted: &BTreeMap<u32, u8>,
     prior: Option<&PriorRoutes>,
     t0: std::time::Instant,
+    workers: &mut [DetailWorker],
 ) -> Result<()> {
     if r.trial_search_limit.is_some()
         || r.trial_expansion_limit.is_some()
@@ -6442,6 +5791,7 @@ fn reduce_vias(
         demoted,
         prior,
         t0,
+        workers,
     );
     r.trial_expansion_limit = None;
     r.wrong_way_override = None;
@@ -6485,6 +5835,7 @@ fn reduce_vias_passes(
     demoted: &BTreeMap<u32, u8>,
     prior: Option<&PriorRoutes>,
     t0: std::time::Instant,
+    workers: &mut [DetailWorker],
 ) -> Result<()> {
     let limits = r.limits;
     let none = BTreeMap::new();
@@ -6523,7 +5874,18 @@ fn reduce_vias_passes(
                 .then_some((Reverse(vias as usize), net))
             })
             .collect();
-        order.sort_unstable();
+        let use_trials = cfg.passes == 1
+            && !workers.is_empty()
+            && r.close_expanded
+            && r.notch_zones.is_empty()
+            && r.own_exclusions.is_empty();
+        if use_trials {
+            // Preserve the highest via counts first. Spread local runs of
+            // consecutive ids across the window, with a fixed, unique tie key.
+            order.sort_unstable_by_key(|&(cost, net)| (cost, net.reverse_bits()));
+        } else {
+            order.sort_unstable();
+        }
         r.spatial.work = r
             .spatial
             .work
@@ -6540,117 +5902,224 @@ fn reduce_vias_passes(
         // Trace only: [nets, kept, vias removed, expansions] by terminal
         // count (2, 3, 4-5, 6-10, more).
         let mut classes = [[0usize; 4]; 5];
-        for &(_, net) in &order {
-            if groups[&net].iter().any(|t| plans[&t.pin].prior_backed) {
-                continue;
-            }
-            let class = match groups[&net].len() {
-                0..=2 => 0,
-                3 => 1,
-                4..=5 => 2,
-                6..=10 => 3,
-                _ => 4,
-            };
-            let expansions_before = r.expansions;
-            let old = remove_route(routed, retained_edges, net)
-                .ok_or_else(|| invalid("via reduction candidate without a route"))?;
-            r.spatial.work = r
-                .spatial
-                .work
-                .checked_add(old.shapes.len())
-                .filter(|&n| n <= limits.max_comparisons)
-                .ok_or_else(|| budget("via reduction rip-up work"))?;
-            for &id in &old.shapes {
-                r.spatial.remove(id);
-            }
-            r.area_level = if r.plan.area_stacks {
+        let margin = cfg.margin.unwrap_or(r.plan.expand_margin);
+        let mut pending = (0..order.len())
+            .filter(|&idx| {
+                !groups[&order[idx].1]
+                    .iter()
+                    .any(|t| plans[&t.pin].prior_backed)
+            })
+            .collect::<VecDeque<_>>();
+        let mut window = parallel::Window::default();
+        let bounds: Vec<_> = if use_trials {
+            r.history.ensure_prefix()?;
+            order
+                .iter()
+                .map(|&(_, net)| parallel::guide_box(&r.cells, &guides[&net], margin))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let stacks = r.plan.area_stacks;
+        let area = |net| {
+            if stacks {
                 2 - demoted.get(&net).copied().unwrap_or(0)
             } else {
                 0
-            };
-            let g = &guides[&net];
-            let margin = cfg.margin.unwrap_or(r.plan.expand_margin);
-            if r.close_expanded {
-                r.mark_region_corridor(g, margin);
-            } else {
-                r.mark_region(g, Some(margin));
             }
-            r.trial_expansion_limit = Some(r.expansions.saturating_add(cfg.net_expansions));
-            let outcome = r.route_net(net, &groups[&net], plans, false, false, &none, 0);
-            r.trial_expansion_limit = None;
-            let terminals = &groups[&net];
-            let (old_vias, old_len) = routed_size(&old, terminals, plans);
-            let mut new_size = None;
-            let better = match outcome? {
-                Outcome::Routed(new, victims) => {
-                    if !victims.is_empty() {
-                        return Err(invalid("hard via-reduction search displaced a net"));
+        };
+        let mut batches = 0usize;
+        let mut wave = Vec::new();
+        while !pending.is_empty() {
+            wave.clear();
+            if use_trials {
+                // Each batch is disjoint. Share a read-only snapshot across
+                // a few batches to amortize worker wakeups. Commit checks
+                // below include all earlier replacements in this wave.
+                for _ in 0..4 {
+                    window.select(&mut pending, |idx| Some(bounds[idx]));
+                    batches += 1;
+                    wave.extend_from_slice(&window.batch);
+                    if wave.len() >= 96 || pending.is_empty() {
+                        break;
                     }
-                    let (new_vias, new_len) = routed_size(&new, terminals, plans);
-                    new_size = Some((new_vias, new_len));
-                    let allowance = old_vias
-                        .saturating_sub(new_vias)
-                        .saturating_mul(cfg.length_per_via);
-                    let pieces_ok = !cfg.keep_pieces
-                        || !(new_vias < old_vias && new_len <= old_len.saturating_add(allowance))
-                        || straighten::net_pieces(r, &new, terminals, plans)?
-                            <= straighten::net_pieces(r, &old, terminals, plans)?;
-                    if new_vias < old_vias
-                        && new_len <= old_len.saturating_add(allowance)
-                        && pieces_ok
-                    {
-                        vias_removed += old_vias - new_vias;
-                        length_added += new_len.saturating_sub(old_len);
-                        length_removed += old_len.saturating_sub(new_len);
-                        Some(new)
+                }
+            } else {
+                batches += 1;
+                wave.extend(pending.pop_front());
+            }
+            let mut trials = if use_trials {
+                parallel::evaluate(workers, wave.len(), |worker, pos| {
+                    let net = order[wave[pos]].1;
+                    worker
+                        .spatial_scratch
+                        .hidden
+                        .extend(routed[&net].shapes.iter().copied());
+                    let result = r.route_net_hard_readonly(
+                        worker,
+                        r.spatial.work,
+                        r.expansions,
+                        net,
+                        &groups[&net],
+                        plans,
+                        &guides[&net],
+                        Trial::Replacement {
+                            per_pin: None,
+                            margin,
+                            limit: cfg.net_expansions,
+                            area: area(net),
+                        },
+                    );
+                    worker.spatial_scratch.hidden.clear();
+                    result
+                })?
+                .into_iter()
+            } else {
+                Vec::new().into_iter()
+            };
+            for &idx in &wave {
+                let net = order[idx].1;
+                let class = match groups[&net].len() {
+                    0..=2 => 0,
+                    3 => 1,
+                    4..=5 => 2,
+                    6..=10 => 3,
+                    _ => 4,
+                };
+                let expansions_before = r.expansions;
+                let old = remove_route(routed, retained_edges, net)
+                    .ok_or_else(|| invalid("via reduction candidate without a route"))?;
+                r.spatial.work = r
+                    .spatial
+                    .work
+                    .checked_add(old.shapes.len())
+                    .filter(|&n| n <= limits.max_comparisons)
+                    .ok_or_else(|| budget("via reduction rip-up work"))?;
+                for &id in &old.shapes {
+                    r.spatial.remove(id);
+                }
+                let mut pending_rects = None;
+                r.area_level = area(net);
+                let outcome = if let Some((raw, work, exp)) = trials.next() {
+                    parallel::charge(r, net, work, exp)?;
+                    match raw {
+                        RawOutcome::Routed(trial) => {
+                            pending_rects = Some(trial.rects);
+                            Outcome::Routed(
+                                NetRoute {
+                                    wires: trial.wires,
+                                    vias: trial.vias,
+                                    shapes: Vec::new(),
+                                },
+                                Vec::new(),
+                            )
+                        }
+                        RawOutcome::Limited { .. } => Outcome::Limited(net),
+                        RawOutcome::Failed => Outcome::Failed(net),
+                    }
+                } else {
+                    let g = &guides[&net];
+                    if r.close_expanded {
+                        r.mark_region_corridor(g, margin);
                     } else {
-                        discard_route(r, new)?;
+                        r.mark_region(g, Some(margin));
+                    }
+                    r.trial_expansion_limit = Some(r.expansions.saturating_add(cfg.net_expansions));
+                    let outcome = r.route_net(net, &groups[&net], plans, false, false, &none, 0);
+                    r.trial_expansion_limit = None;
+                    outcome?
+                };
+                let terminals = &groups[&net];
+                let (old_vias, old_len) = routed_size(&old, terminals, plans);
+                let mut new_size = None;
+                let better = match outcome {
+                    Outcome::Routed(new, victims) => {
+                        if !victims.is_empty() {
+                            return Err(invalid("hard via-reduction search displaced a net"));
+                        }
+                        let (new_vias, new_len) = routed_size(&new, terminals, plans);
+                        new_size = Some((new_vias, new_len));
+                        let allowance = old_vias
+                            .saturating_sub(new_vias)
+                            .saturating_mul(cfg.length_per_via);
+                        let pieces_ok = !cfg.keep_pieces
+                            || !(new_vias < old_vias
+                                && new_len <= old_len.saturating_add(allowance))
+                            || straighten::net_pieces(r, &new, terminals, plans)?
+                                <= straighten::net_pieces(r, &old, terminals, plans)?;
+                        if new_vias < old_vias
+                            && new_len <= old_len.saturating_add(allowance)
+                            && pieces_ok
+                        {
+                            let accepted = if let Some(rects) = pending_rects {
+                                parallel::commit_clear(
+                                    r,
+                                    net,
+                                    RawNetRoute {
+                                        wires: new.wires,
+                                        vias: new.vias,
+                                        rects,
+                                    },
+                                )?
+                            } else {
+                                Some(new)
+                            };
+                            if accepted.is_some() {
+                                vias_removed += old_vias - new_vias;
+                                length_added += new_len.saturating_sub(old_len);
+                                length_removed += old_len.saturating_sub(new_len);
+                            }
+                            accepted
+                        } else {
+                            discard_route(r, new)?;
+                            None
+                        }
+                    }
+                    Outcome::Limited(_) => {
+                        limited += 1;
                         None
                     }
-                }
-                Outcome::Limited(_) => {
-                    limited += 1;
-                    None
-                }
-                Outcome::Failed(_) => {
-                    failed += 1;
-                    None
-                }
-            };
-            let spent = r.expansions.saturating_sub(expansions_before);
-            if trace_nets {
-                eprintln!(
-                    "[troute-via] net {net} terminals {} vias {old_vias} length {old_len} new {new_size:?} kept {} exp {spent}",
-                    terminals.len(),
-                    better.is_some()
-                );
-            }
-            let row = &mut classes[class];
-            row[0] += 1;
-            row[3] = row[3].saturating_add(spent);
-            if better.is_some() {
-                row[1] += 1;
-                row[2] += old_vias.saturating_sub(new_size.map_or(old_vias, |(v, _)| v)) as usize;
-            }
-            let route = match better {
-                Some(new) => {
-                    kept += 1;
-                    new
-                }
-                None => {
-                    for &id in &old.shapes {
-                        r.spatial.restore(id)?;
+                    Outcome::Failed(_) => {
+                        failed += 1;
+                        None
                     }
-                    old
+                };
+                let spent = r.expansions.saturating_sub(expansions_before);
+                if trace_nets {
+                    eprintln!(
+                        "[troute-via] net {net} terminals {} vias {old_vias} length {old_len} new {new_size:?} kept {} exp {spent}",
+                        terminals.len(),
+                        better.is_some()
+                    );
                 }
-            };
-            retain_route(routed, retained_edges, net, route, limits.max_segments)?;
+                let row = &mut classes[class];
+                row[0] += 1;
+                row[3] = row[3].saturating_add(spent);
+                if better.is_some() {
+                    row[1] += 1;
+                    row[2] +=
+                        old_vias.saturating_sub(new_size.map_or(old_vias, |(v, _)| v)) as usize;
+                }
+                let route = match better {
+                    Some(new) => {
+                        kept += 1;
+                        new
+                    }
+                    None => {
+                        for &id in &old.shapes {
+                            r.spatial.restore(id)?;
+                        }
+                        old
+                    }
+                };
+                retain_route(routed, retained_edges, net, route, limits.max_segments)?;
+            }
         }
         trace(
             "via reduction",
             t0,
             format_args!(
-                "pass {pass} candidates {} kept {kept} limited {limited} failed {failed} vias -{vias_removed} length +{length_added} -{length_removed} work {} exp {} by terminals [nets kept vias exp] 2:{:?} 3:{:?} 4-5:{:?} 6-10:{:?} more:{:?}{}",
+                "pass {pass} candidates {} kept {kept} batches {batches} limited {limited} failed {failed} vias -{vias_removed} length +{length_added} -{length_removed} work {} exp {} by terminals [nets kept vias exp] 2:{:?} 3:{:?} 4-5:{:?} 6-10:{:?} more:{:?}{}",
                 order.len(),
                 r.spatial.work,
                 r.expansions,
@@ -7307,25 +6776,10 @@ pub(crate) fn route_with_prior(
     let pad_extra =
         ((max_layer_pad.saturating_add(max_via_pad) + r.cells.g - 1) / r.cells.g).max(1) as usize;
     let gbox_pad = r.plan.expand_margin.saturating_add(pad_extra);
-    let gboxes: Vec<(usize, usize, usize, usize)> = if order.len() >= 16 {
+    let gboxes: Vec<_> = if order.len() >= 16 {
         order
             .iter()
-            .map(|&(_, net)| {
-                let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
-                for &c in &guides[&net] {
-                    let (x, y) = r.cells.xy(c);
-                    x0 = x0.min(x);
-                    y0 = y0.min(y);
-                    x1 = x1.max(x);
-                    y1 = y1.max(y);
-                }
-                (
-                    x0.saturating_sub(gbox_pad),
-                    y0.saturating_sub(gbox_pad),
-                    x1.saturating_add(gbox_pad),
-                    y1.saturating_add(gbox_pad),
-                )
-            })
+            .map(|&(_, net)| parallel::guide_box(&r.cells, &guides[&net], gbox_pad))
             .collect()
     } else {
         Vec::new()
@@ -7336,9 +6790,7 @@ pub(crate) fn route_with_prior(
     let mut processed = 0usize;
     let mut next_trace = 0usize;
     let mut next_guard = 512usize;
-    let mut net_batch: Vec<usize> = Vec::with_capacity(64);
-    let mut net_deferred: Vec<usize> = Vec::with_capacity(32);
-    let mut blocked_gboxes: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(96);
+    let mut window = parallel::Window::default();
     let worker_search_limit = limits
         .max_search_expansions
         .saturating_add(limits.max_heap)
@@ -7381,99 +6833,25 @@ pub(crate) fn route_with_prior(
             && r.notch_zones.is_empty()
             && r.own_exclusions.is_empty()
         {
-            net_batch.clear();
-            net_deferred.clear();
-            blocked_gboxes.clear();
-            while let Some(idx) = pending_order.pop_front() {
-                let net = order[idx].1;
-                if groups[&net].len() > 64 {
-                    net_deferred.push(idx);
-                    break;
-                }
-                let gb = gboxes[idx];
-                let conflicts = blocked_gboxes
-                    .iter()
-                    .any(|b| gb.0 <= b.2 && b.0 <= gb.2 && gb.1 <= b.3 && b.1 <= gb.3);
-                blocked_gboxes.push(gb);
-                if conflicts {
-                    net_deferred.push(idx);
-                    if net_deferred.len() >= 32 {
-                        break;
-                    }
-                } else {
-                    net_batch.push(idx);
-                    if net_batch.len() >= 64 {
-                        break;
-                    }
-                }
-            }
-            for idx in net_deferred.drain(..).rev() {
-                pending_order.push_front(idx);
-            }
-            let mut speculative = false;
-            if net_batch.len() < 4 {
-                for &idx in net_batch.iter().rev() {
-                    pending_order.push_front(idx);
-                }
-                net_batch.clear();
-                // Batch boundaries decide which already committed routes are
-                // visible to a search. Keep the 1–4 worker ordering at any
-                // pool size; workers only affect evaluation concurrency.
-                const SPECULATIVE_WINDOW: usize = 8;
-                while net_batch.len() < SPECULATIVE_WINDOW {
-                    let Some(&idx) = pending_order.front() else {
-                        break;
-                    };
-                    let net = order[idx].1;
-                    if groups[&net].len() > 64 {
-                        break;
-                    }
-                    let _ = pending_order.pop_front();
-                    net_batch.push(idx);
-                }
-                if net_batch.len() >= 4 {
-                    speculative = true;
-                }
-            }
+            let speculative = window.detail(&mut pending_order, |idx| {
+                (groups[&order[idx].1].len() <= 64).then(|| gboxes[idx])
+            });
+            let net_batch = &window.batch;
             if net_batch.len() >= 4 {
-                let base_work = r.spatial.work;
-                let base_exp = r.expansions;
-                let next_item = AtomicUsize::new(0);
-                let active_workers = net_batch.len().min(detail_workers.len());
-                type DetailEval = Result<(RawOutcome, usize, usize)>;
-                let worker_out: Vec<Vec<(usize, DetailEval)>> = detail_workers[..active_workers]
-                    .par_iter_mut()
-                    .map(|worker| {
-                        let mut local = Vec::new();
-                        loop {
-                            let pos = next_item.fetch_add(1, Ordering::Relaxed);
-                            if pos >= net_batch.len() {
-                                break;
-                            }
-                            let idx = net_batch[pos];
-                            let net = order[idx].1;
-                            let res = r.route_net_hard_readonly(
-                                worker,
-                                base_work,
-                                base_exp,
-                                net,
-                                &groups[&net],
-                                &plans,
-                                &guides[&net],
-                                first_pass_cap,
-                            );
-                            local.push((pos, res));
-                        }
-                        local
-                    })
-                    .collect();
-                let mut results: Vec<Option<Result<(RawOutcome, usize, usize)>>> =
-                    (0..net_batch.len()).map(|_| None).collect();
-                for chunk in worker_out {
-                    for (pos, res) in chunk {
-                        results[pos] = Some(res);
-                    }
-                }
+                let results =
+                    parallel::evaluate(&mut detail_workers, net_batch.len(), |worker, pos| {
+                        let net = order[net_batch[pos]].1;
+                        r.route_net_hard_readonly(
+                            worker,
+                            r.spatial.work,
+                            r.expansions,
+                            net,
+                            &groups[&net],
+                            &plans,
+                            &guides[&net],
+                            Trial::Initial(first_pass_cap),
+                        )
+                    })?;
                 let mut committed_by_layer: Vec<Vec<Rect>> = if speculative {
                     vec![Vec::new(); r.input.layers.len()]
                 } else {
@@ -7485,25 +6863,10 @@ pub(crate) fn route_with_prior(
                     Vec::new()
                 };
                 let mut conflicts_requeue: Vec<usize> = Vec::new();
-                for (pos, (res, &idx)) in results.into_iter().zip(&net_batch).enumerate() {
+                for (pos, (res, &idx)) in results.into_iter().zip(net_batch).enumerate() {
                     let net = order[idx].1;
-                    let (outcome, work_delta, exp_delta) =
-                        res.ok_or_else(|| invalid("missing parallel detail result"))??;
-                    r.spatial.work = r
-                        .spatial
-                        .work
-                        .checked_add(work_delta)
-                        .filter(|&w| w <= limits.max_comparisons)
-                        .ok_or_else(|| budget("routing comparison limit"))?;
-                    r.expansions = r
-                        .expansions
-                        .checked_add(exp_delta)
-                        .filter(|&e| e <= limits.max_expansions)
-                        .ok_or_else(|| {
-                            budget(&format!(
-                                "routing expansion limit: total detailed, net {net}"
-                            ))
-                        })?;
+                    let (outcome, work_delta, exp_delta) = res;
+                    parallel::charge(&mut r, net, work_delta, exp_delta)?;
                     match outcome {
                         RawOutcome::Routed(raw) => {
                             if speculative && pos > 0 {
@@ -7719,6 +7082,29 @@ pub(crate) fn route_with_prior(
             )?;
         }
     }
+    let mut exhausted = parallel::repair(
+        &mut r,
+        &mut queue,
+        &mut detail_workers,
+        &mut groups,
+        &plans,
+        &guides,
+        &mut routed,
+        &mut retained_edges,
+        &mut detour,
+        &mut rips,
+        prior.is_none(),
+    )?;
+    trace(
+        "hard retries",
+        t0,
+        format_args!(
+            "remaining {} work {} exp {}",
+            queue.len(),
+            r.spatial.work,
+            r.expansions
+        ),
+    );
     let mut round = 0usize;
     let via_layers: Vec<(u32, u32)> = input.vias.iter().map(|v| (v.lower, v.upper)).collect();
     for pass in 0..=MAX_RULE_PASS {
@@ -7754,70 +7140,78 @@ pub(crate) fn route_with_prior(
             } else {
                 0
             };
-            if r.close_expanded {
-                r.mark_region_corridor(g, r.plan.expand_margin);
+            // The parallel pass already ran the hard searches for these
+            // nets. Negotiate once, then use ordinary hard retries again
+            // for any later rip-up or rule-repair pass.
+            let negotiated = exhausted.remove(&net);
+            let (mut repair_pin, hard_touched_guide) = if negotiated {
+                (None, false)
             } else {
-                r.mark_region(g, Some(r.plan.expand_margin));
-            }
-            let hard = r
-                .route_net(net, &groups[&net], &plans, false, tight, &rips, round)
-                .inspect_err(|error| {
-                    replay::capture_budget_error(
-                        &r,
-                        error,
-                        replay::BudgetCapturePoint {
+                if r.close_expanded {
+                    r.mark_region_corridor(g, r.plan.expand_margin);
+                } else {
+                    r.mark_region(g, Some(r.plan.expand_margin));
+                }
+                let hard = r
+                    .route_net(net, &groups[&net], &plans, false, tight, &rips, round)
+                    .inspect_err(|error| {
+                        replay::capture_budget_error(
+                            &r,
+                            error,
+                            replay::BudgetCapturePoint {
+                                net,
+                                terminals: &groups[&net],
+                                plans: &plans,
+                                strict: tight,
+                                rips: &rips,
+                                round,
+                                stage: replay::BudgetErrorStage::RepairHard,
+                            },
+                        )
+                    })?;
+                let repair_pin = match hard {
+                    Outcome::Routed(route, _) if detour.admits(net, &route) => {
+                        retain_route(
+                            &mut routed,
+                            &mut retained_edges,
                             net,
-                            terminals: &groups[&net],
-                            plans: &plans,
-                            strict: tight,
-                            rips: &rips,
+                            route,
+                            limits.max_segments,
+                        )?;
+                        trace_repair_round(
+                            &r,
                             round,
-                            stage: replay::BudgetErrorStage::RepairHard,
-                        },
-                    )
-                })?;
-            let mut repair_pin = match hard {
-                Outcome::Routed(route, _) if detour.admits(net, &route) => {
-                    retain_route(
-                        &mut routed,
-                        &mut retained_edges,
-                        net,
-                        route,
-                        limits.max_segments,
-                    )?;
-                    trace_repair_round(
-                        &r,
-                        round,
-                        net,
-                        round_before,
-                        queue.len(),
-                        &routed[&net],
-                        &[],
-                    );
-                    continue;
-                }
-                Outcome::Routed(route, _) => {
-                    discard_route(&mut r, route)?;
-                    None
-                }
-                Outcome::Failed(pin) => Some(pin),
-                Outcome::Limited(pin) => {
-                    if r.close_expanded
-                        && let Some(group) = groups.get_mut(&net)
-                    {
-                        let group_len = group.len();
-                        if let Some(pos) = group
-                            .iter()
-                            .position(|t| t.pin == pin && (group_len == 2 || t.class.is_some()))
-                            && pos > 0
-                        {
-                            group.swap(0, pos);
-                        }
+                            net,
+                            round_before,
+                            queue.len(),
+                            &routed[&net],
+                            &[],
+                        );
+                        continue;
                     }
-                    None
-                }
+                    Outcome::Routed(route, _) => {
+                        discard_route(&mut r, route)?;
+                        None
+                    }
+                    Outcome::Failed(pin) => Some(pin),
+                    Outcome::Limited(pin) => {
+                        if r.close_expanded
+                            && let Some(group) = groups.get_mut(&net)
+                        {
+                            let group_len = group.len();
+                            if let Some(pos) = group
+                                .iter()
+                                .position(|t| t.pin == pin && (group_len == 2 || t.class.is_some()))
+                                && pos > 0
+                            {
+                                group.swap(0, pos);
+                            }
+                        }
+                        None
+                    }
+                };
+                (repair_pin, r.last_search_touched_guide)
             };
-            let hard_touched_guide = r.last_search_touched_guide;
             let wide = r
                 .plan
                 .expand_margin
@@ -7828,7 +7222,7 @@ pub(crate) fn route_with_prior(
             } else {
                 r.mark_region(g, Some(wide));
             }
-            if r.close_expanded && (repair_pin.is_none() || hard_touched_guide) {
+            if !negotiated && r.close_expanded && (repair_pin.is_none() || hard_touched_guide) {
                 let prev_weight = r.heuristic_weight_override;
                 let prev_limit = r.trial_search_limit;
                 if repair_pin.is_some() {
@@ -8408,6 +7802,7 @@ pub(crate) fn route_with_prior(
                 &demoted,
                 prior,
                 t0,
+                &mut detail_workers,
             )?;
             r.guard("via reduction")?;
         }
@@ -12853,6 +12248,123 @@ mod tests {
     }
 
     #[test]
+    fn one_pass_parallel_via_trials_match_independent_serial_routes() {
+        let config = crate::routing::ViaReduction {
+            passes: 1,
+            keep_pieces: true,
+            margin: Some(1),
+            ..via_reduction(16_000, 1)
+        };
+        let single = with_reduction(offset_pair(), Some(config.clone()));
+        let reference = route_cpu_ref(&single, &limits()).unwrap();
+        let mut design = with_reduction(offset_pair(), Some(config));
+        design.die = rect(0, 0, 12000, 12000);
+        design.tracks.as_mut().unwrap().memory_mib = 1024;
+        design.terminals.clear();
+        // Keep the 36 copies farther apart than the expanded guide.
+        for n in 0..36 {
+            for mut t in offset_pair().terminals {
+                t.net = n;
+                t.pin += 2 * n;
+                let offset = [i64::from(n % 6) * 2000, i64::from(n / 6) * 2000];
+                t.shapes[0].rect = shifted(t.shapes[0].rect, offset).unwrap();
+                design.terminals.push(t);
+            }
+        }
+        let run = |threads| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| {
+                    let routed = route_cpu_ref(&design, &limits()).unwrap();
+                    let tally = take_tally().expect("reduction executed");
+                    assert_eq!(tally.kept, 36);
+                    assert_eq!(routed.vias.len(), 36 * reference.vias.len());
+                    assert_eq!(route_length_of(&routed), 36 * route_length_of(&reference));
+                    validate(&design, &routed, &limits()).unwrap();
+                    (tally, serde_json::to_vec(&routed).unwrap())
+                })
+        };
+        let serial = run(1);
+        assert_eq!(serial, run(4));
+        assert_eq!(serial, run(12));
+    }
+
+    #[test]
+    fn replacement_trial_masks_only_its_old_route_and_rechecks_late_blockers() {
+        let design = offset_pair();
+        let limits = limits();
+        let plan = design.tracks.as_ref().unwrap();
+        let graph = Graph::new(&design, plan, &limits).unwrap();
+        let cells = Cells::new(design.die, plan.gcell).unwrap();
+        let mut r = Router::prepared(&design, &limits, graph, cells).unwrap();
+        let old_cut = rect(100, 100, 110, 110);
+        let shifted_cut = rect(105, 100, 115, 110);
+        let old = r
+            .spatial
+            .add_routed(Blockage {
+                layer: 3,
+                rect: old_cut,
+                net: Some(0),
+            })
+            .unwrap();
+        let mut scratch = SpatialQueryScratch::default();
+        let mut work = 0;
+        assert_eq!(
+            r.spatial
+                .probe_with_scratch(&mut scratch, &mut work, 3, shifted_cut, 0)
+                .unwrap(),
+            None
+        );
+        scratch.displace = true;
+        assert_eq!(
+            r.spatial
+                .probe_with_scratch(&mut scratch, &mut work, 3, shifted_cut, 1)
+                .unwrap(),
+            Some(false)
+        );
+        assert!(scratch.crossed);
+        scratch.displace = false;
+        scratch.crossed = false;
+        scratch.hidden.insert(old);
+        assert_eq!(
+            r.spatial
+                .probe_with_scratch(&mut scratch, &mut work, 3, shifted_cut, 0)
+                .unwrap(),
+            Some(false)
+        );
+        r.spatial.remove(old);
+        r.spatial
+            .add_fixed(Blockage {
+                layer: 3,
+                rect: old_cut,
+                net: Some(0),
+            })
+            .unwrap();
+        assert_eq!(
+            r.spatial
+                .probe_with_scratch(&mut scratch, &mut work, 3, shifted_cut, 0)
+                .unwrap(),
+            None
+        );
+        scratch.displace = true;
+        assert_eq!(
+            r.spatial
+                .probe_with_scratch(&mut scratch, &mut work, 3, shifted_cut, 1)
+                .unwrap(),
+            None
+        );
+        assert!(!scratch.crossed);
+        let raw = RawNetRoute {
+            wires: Vec::new(),
+            vias: Vec::new(),
+            rects: vec![(3, shifted_cut)],
+        };
+        assert!(parallel::commit_clear(&mut r, 0, raw).unwrap().is_none());
+    }
+
+    #[test]
     fn via_reduction_trades_routed_vias_for_a_wrong_way_jog() {
         let legacy = route_cpu_ref(&offset_pair(), &limits()).unwrap();
         let reduced_design = with_reduction(offset_pair(), Some(via_reduction(16_000, 1)));
@@ -14585,6 +14097,7 @@ mod tests {
             &BTreeMap::new(),
             None,
             std::time::Instant::now(),
+            &mut [],
         )
         .unwrap();
         let tally = take_tally().expect("the pass ran");

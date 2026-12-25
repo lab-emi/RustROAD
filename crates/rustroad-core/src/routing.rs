@@ -1329,9 +1329,11 @@ pub(crate) fn invalid(s: &str) -> Error {
 pub(crate) fn no_route(s: &str) -> Error {
     Error::Invalid(format!("NO_ROUTE: {s}"))
 }
+#[inline]
 pub(crate) fn int(v: i128) -> Result<i64> {
     i64::try_from(v).map_err(|_| invalid("routing coordinate overflow"))
 }
+#[inline]
 pub(crate) fn expand(r: Rect, amount: i64) -> Result<Rect> {
     Ok(Rect {
         lx: int(i128::from(r.lx) - i128::from(amount))?,
@@ -1356,6 +1358,7 @@ pub fn wire_rect(w: &Wire, width: i64) -> Result<Rect> {
         uy: int(i128::from(w.start[1].max(w.end[1])) + h)?,
     })
 }
+#[inline]
 pub fn shifted(r: Rect, at: [i64; 2]) -> Result<Rect> {
     Ok(Rect {
         lx: int(i128::from(r.lx) + i128::from(at[0]))?,
@@ -1367,12 +1370,14 @@ pub fn shifted(r: Rect, at: [i64; 2]) -> Result<Rect> {
 pub(crate) fn contains(r: Rect, p: [i64; 2]) -> bool {
     r.lx <= p[0] && p[0] <= r.ux && r.ly <= p[1] && p[1] <= r.uy
 }
+#[inline]
 pub(crate) fn overlap(a: Rect, b: Rect) -> bool {
     a.lx < b.ux && b.lx < a.ux && a.ly < b.uy && b.ly < a.uy
 }
 /// The rectangular envelope is a broad-phase test. Routing-metal corners
 /// use the same integer minimum distance as native rule validation. Cut
 /// spacing keeps its existing conservative envelope.
+#[inline]
 pub(crate) fn routing_separated(rule: &RouteLayer, a: Rect, b: Rect) -> bool {
     rule.vertical.is_some()
         && route_rules::relation(a, b, rule.spacing) == route_rules::Relation::Far
@@ -1575,7 +1580,7 @@ impl BinGrid {
         self.entries.push([id, NIL]);
         Ok(())
     }
-    #[inline]
+    #[inline(always)]
     fn iter(&self, layer: u32, x: i64, y: i64) -> BinIter<'_> {
         let dx = x - self.bx0;
         let dy = y - self.by0;
@@ -2198,6 +2203,13 @@ pub(crate) struct Spatial<'a> {
 
 #[derive(Default)]
 pub(crate) struct SpatialQueryScratch {
+    /// Explicit old-route ids hidden from one replacement trial. Pin
+    /// escapes and other fixed shapes of this same net remain visible.
+    pub(crate) hidden: HashSet<usize, BuildFx>,
+    /// A paired repair may propose crossing movable metal. Live rechecks
+    /// must identify a single owner and find a legal route for it as well.
+    pub(crate) displace: bool,
+    pub(crate) crossed: bool,
     marks: Vec<u32>,
     generation: u32,
     instance_scratch: InstanceQueryScratch,
@@ -2989,6 +3001,9 @@ impl<'a> Spatial<'a> {
                         continue;
                     }
                     let b = self.shape(id);
+                    if b.net == Some(net) && scratch.hidden.contains(&id) {
+                        continue;
+                    }
                     if !overlap(query, b.rect) {
                         continue;
                     }
@@ -2998,6 +3013,13 @@ impl<'a> Spatial<'a> {
                     let shared =
                         same_net_shapes(tie, net, layer, rect, b) && (routing || rect == b.rect);
                     if !shared {
+                        if scratch.displace
+                            && self.routed(id)
+                            && b.net.is_some_and(|other| other != net)
+                        {
+                            scratch.crossed = true;
+                            continue;
+                        }
                         return Ok(None);
                     }
                     if self.input.rules
@@ -3150,15 +3172,23 @@ impl<'a> Spatial<'a> {
     ) -> Result<Option<usize>> {
         let mut fallback = None;
         for &kind in kinds {
-            match self.via_probe_with_scratch_local(scratch, work, kind, at, net, local_own)? {
-                None => {}
-                Some(near) if !near || !self.input.rules => return Ok(Some(kind)),
-                Some(_) => {
-                    fallback = fallback.or(Some(kind));
+            // A rejected variant may have crossed a movable shape before
+            // hitting fixed geometry. Only the chosen variant pays for it.
+            scratch.crossed = false;
+            if let Some(near) =
+                self.via_probe_with_scratch_local(scratch, work, kind, at, net, local_own)?
+            {
+                let key = (scratch.crossed, near && self.input.rules);
+                if key == (false, false) {
+                    return Ok(Some(kind));
+                }
+                if fallback.is_none_or(|(best, _)| key < best) {
+                    fallback = Some((key, kind));
                 }
             }
         }
-        Ok(fallback)
+        scratch.crossed = fallback.is_some_and(|((crossed, _), _)| crossed);
+        Ok(fallback.map(|(_, kind)| kind))
     }
     /// None when blocked; otherwise whether a same-net routing-layer shape is
     /// within spacing without connecting (a potential notch; rules mode only).
