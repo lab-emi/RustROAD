@@ -166,6 +166,7 @@ fn placement_validation_scales_with_cells_times_macros() {
             }),
         });
         placed.push(Placed {
+            mirrored_x: false,
             id: i as u64,
             x: 2000 + i * 12_000,
             y: 60_000,
@@ -184,6 +185,7 @@ fn placement_validation_scales_with_cells_times_macros() {
                 fixed: None,
             });
             placed.push(Placed {
+                mirrored_x: false,
                 id,
                 x: site * 100,
                 y: row * 1000,

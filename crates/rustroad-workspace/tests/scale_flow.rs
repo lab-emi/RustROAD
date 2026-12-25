@@ -337,7 +337,7 @@ fn explicit_signal_layer_names_survive_export_and_reject_invalid_ranges() {
 }
 
 #[test]
-fn floorplan_place_and_track_route_round_trip_through_schema_6() {
+fn floorplan_place_and_track_route_round_trip_through_schema_7() {
     let f = Fixture::new();
     let report = f.floorplan("a").unwrap();
     assert_eq!(report["io_pins"], 5);
@@ -363,7 +363,8 @@ fn floorplan_place_and_track_route_round_trip_through_schema_6() {
     // Schema 6: records only in routes.rbin, its hash in design.json.
     let meta: serde_json::Value =
         serde_json::from_slice(&fs::read(dir.join("design.json")).unwrap()).unwrap();
-    assert_eq!(meta["format_version"], 6);
+    assert_eq!(meta["format_version"], 7);
+    assert_eq!(meta["payload_version"], 6);
     let routing = &meta["physical"]["routing"];
     assert_eq!(routing["routes"]["wires"].as_array().unwrap().len(), 0);
     assert!(routing["table"]["wires"].as_u64().unwrap() > 0);
@@ -395,6 +396,42 @@ fn floorplan_place_and_track_route_round_trip_through_schema_6() {
     assert!(read(&ws, &limits()).is_err());
     fs::write(&table, &bytes).unwrap();
     assert_eq!(first, def(&ws));
+}
+
+#[test]
+fn v6_route_and_legacy_instances_reload_then_upgrade_to_v7() {
+    let f = Fixture::new();
+    let ws = f.flow("legacy", "track.json").unwrap();
+    let dir = head_dir(&ws);
+    let expected = def(&ws);
+    let mut meta: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("design.json")).unwrap()).unwrap();
+    let records = fs::read(dir.join("instances.rbin")).unwrap();
+    assert_eq!(meta["payload_version"], 6);
+    let legacy: Vec<u8> = records
+        .as_chunks::<48>()
+        .0
+        .iter()
+        .flat_map(|r| r[..40].iter().copied())
+        .collect();
+    meta.as_object_mut().unwrap().remove("payload_version");
+    meta["format_version"] = 6.into();
+    fs::write(dir.join("design.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+    fs::write(dir.join("instances.rbin"), legacy).unwrap();
+    let snapshot = read(&ws, &limits()).unwrap();
+    assert!(snapshot.records().all(|p| !p.mirrored_x));
+    let rev = snapshot.metadata().revision.clone();
+    drop(snapshot);
+    assert_eq!(def(&ws), expected);
+    place(&ws, &rev, &limits()).unwrap();
+    let upgraded = read(&ws, &limits()).unwrap();
+    assert_eq!(upgraded.metadata().format_version, 7);
+    assert_eq!(
+        fs::read(head_dir(&ws).join("instances.rbin"))
+            .unwrap()
+            .len(),
+        48 * upgraded.records().len()
+    );
 }
 
 #[test]
@@ -585,13 +622,14 @@ fn eco_route_accepts_one_batch_and_refuses_a_multi_batch_plan() {
 }
 
 #[test]
-fn lattice_profile_keeps_schema_5_and_track_budgets_fail_explicitly() {
+fn lattice_profile_keeps_payload_5_and_track_budgets_fail_explicitly() {
     let f = Fixture::new();
     let ws = f.flow("a", "lattice.json").unwrap();
     let dir = head_dir(&ws);
     let meta: serde_json::Value =
         serde_json::from_slice(&fs::read(dir.join("design.json")).unwrap()).unwrap();
-    assert_eq!(meta["format_version"], 5);
+    assert_eq!(meta["format_version"], 7);
+    assert_eq!(meta["payload_version"], 5);
     assert!(dir.join("routing.rbin").is_file() && !dir.join("routes.rbin").exists());
     // A memory budget below the upfront estimate is refused before search.
     let mut v = routing(true);

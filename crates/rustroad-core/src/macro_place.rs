@@ -60,7 +60,7 @@ pub struct MacroSpec {
     /// Optional per-macro halo override; effective halo is `max(config.halo_dbu, halo_dbu)`.
     #[serde(default)]
     pub halo_dbu: i64,
-    /// Allowed orientations (subset of `N`, `FS`; empty defaults to `[N, FS]`).
+    /// Allowed DEF orientations that preserve width and height. Empty defaults to `[N, FS]`.
     #[serde(default)]
     pub allowed_orientations: Vec<Orientation>,
     /// Optional prior/seed placement from an input floorplan (used for `hpwl_before_dbu`).
@@ -232,7 +232,7 @@ struct MacroBody {
     width: i64,
     height: i64,
     halo: i64,
-    allow_fs: bool,
+    orientations: u8,
     min_x: i64,
     max_x: i64,
     min_y: i64,
@@ -308,13 +308,45 @@ fn snap_floor(val: i64, origin: i64, step: i64) -> i64 {
     snapped.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
-fn transform_pin(pose: MacroPose, height: i64, offset: [i64; 2]) -> [i64; 2] {
-    let x = pose.x.saturating_add(offset[0]);
-    let y = match pose.orient {
-        Orientation::N => pose.y.saturating_add(offset[1]),
-        Orientation::FS => pose.y.saturating_add(height.saturating_sub(offset[1])),
+impl MacroBody {
+    fn allows(self, o: Orientation) -> bool {
+        self.orientations & (1 << o.index()) != 0
+    }
+
+    fn preferred(self, o: Orientation) -> Orientation {
+        if self.allows(o) {
+            return o;
+        }
+        let mirrored = o.with_mirrored_x(!o.is_mirrored_x());
+        if self.allows(mirrored) {
+            return mirrored;
+        }
+        Orientation::ALL[self.orientations.trailing_zeros() as usize]
+    }
+
+    fn next(self, o: Orientation) -> Orientation {
+        for step in 1..4 {
+            let other = Orientation::ALL[(o.index() + step) % 4];
+            if self.allows(other) {
+                return other;
+            }
+        }
+        o
+    }
+}
+
+fn transform_pin(pose: MacroPose, body: MacroBody, offset: [i64; 2]) -> [i64; 2] {
+    let x = if pose.orient.is_mirrored_x() {
+        body.width.saturating_sub(offset[0])
+    } else {
+        offset[0]
     };
-    [x, y]
+    let y = if pose.orient.is_flipped_y() {
+        body.height.saturating_sub(offset[1])
+    } else {
+        offset[1]
+    };
+    [pose.x.saturating_add(x), pose.y.saturating_add(y)]
 }
 
 fn macro_envelope(pose: MacroPose, body: MacroBody) -> Rect {
@@ -942,7 +974,7 @@ fn net_hpwl_exact(
                 pin_offset,
             } => {
                 let m = macro_idx as usize;
-                transform_pin(poses[m], bodies[m].height, pin_offset)
+                transform_pin(poses[m], bodies[m], pin_offset)
             }
             CoarsePin::Cluster(c) => cluster_pos[c as usize],
             CoarsePin::Io(at) => at,
@@ -1077,7 +1109,7 @@ fn relax_clusters(
                             pin_offset,
                         } => {
                             let m = macro_idx as usize;
-                            transform_pin(poses[m], bodies[m].height, pin_offset)
+                            transform_pin(poses[m], bodies[m], pin_offset)
                         }
                         CoarsePin::Io(at) => at,
                     };
@@ -1147,7 +1179,7 @@ fn pack_macros_shelf(
             let y_raw = top_y - b.halo - b.height;
             let y = snap_floor(y_raw, core.ly, site.height).clamp(b.min_y, b.max_y);
             poses[idx].y = y;
-            poses[idx].orient = Orientation::N;
+            poses[idx].orient = b.preferred(Orientation::N);
             min_env_y = min_env_y.min(y - b.halo);
         }
         min_env_y
@@ -1204,11 +1236,11 @@ fn pack_macros_shelf(
         poses[idx] = MacroPose {
             x: cur_x,
             y,
-            orient: if top_band || !b.allow_fs {
+            orient: b.preferred(if top_band {
                 Orientation::N
             } else {
                 Orientation::FS
-            },
+            }),
         };
         cur_band_h = cur_band_h.max(b.height + 2 * b.halo);
         cur_band_halo = cur_band_halo.max(b.halo);
@@ -1392,7 +1424,7 @@ fn legalize_macros(
         MacroPose {
             x: snap_to_grid(p.x, core.lx, site.width).clamp(b.min_x, b.max_x),
             y: snap_to_grid(p.y, core.ly, site.height).clamp(b.min_y, b.max_y),
-            orient: if b.allow_fs { p.orient } else { Orientation::N },
+            orient: b.preferred(p.orient),
         }
     };
 
@@ -1574,7 +1606,7 @@ fn legalize_macros(
         compact[idx] = MacroPose {
             x: px,
             y: py,
-            orient: Orientation::N,
+            orient: b.preferred(Orientation::N),
         };
         let step_gap = b.halo.max(channel_dbu);
         x = px + b.width + step_gap;
@@ -1667,13 +1699,17 @@ pub fn place_macros(
                 spec.name, spec.width_dbu, spec.height_dbu, halo
             )));
         }
-        let allow_fs = spec.allowed_orientations.is_empty()
-            || spec.allowed_orientations.contains(&Orientation::FS);
+        let allowed = if spec.allowed_orientations.is_empty() {
+            &[Orientation::N, Orientation::FS][..]
+        } else {
+            &spec.allowed_orientations
+        };
+        let orientations = allowed.iter().fold(0u8, |mask, o| mask | (1 << o.index()));
         bodies.push(MacroBody {
             width: spec.width_dbu,
             height: spec.height_dbu,
             halo,
-            allow_fs,
+            orientations,
             min_x,
             max_x,
             min_y,
@@ -1698,11 +1734,7 @@ pub fn place_macros(
                 MacroPose {
                     x: p.x.clamp(b.min_x, b.max_x),
                     y: p.y.clamp(b.min_y, b.max_y),
-                    orient: if b.allow_fs {
-                        p.orientation
-                    } else {
-                        Orientation::N
-                    },
+                    orient: b.preferred(p.orientation),
                 }
             })
             .collect()
@@ -1717,7 +1749,7 @@ pub fn place_macros(
             .map(|b| MacroPose {
                 x: b.min_x,
                 y: b.min_y,
-                orient: Orientation::N,
+                orient: b.preferred(Orientation::N),
             })
             .collect()
     };
@@ -1762,7 +1794,7 @@ pub fn place_macros(
                         .clamp(b.min_x, b.max_x),
                     y: snap_to_grid((fy[i] - b.height as f64 / 2.0) as i64, core.ly, site.height)
                         .clamp(b.min_y, b.max_y),
-                    orient: Orientation::N,
+                    orient: b.preferred(Orientation::N),
                 }
             })
             .collect();
@@ -1899,11 +1931,11 @@ pub fn place_macros(
             let y = snap_to_grid((fy[i] - b.height as f64 / 2.0) as i64, core.ly, site.height)
                 .clamp(b.min_y, b.max_y);
             // Default orientation faces pins inward toward core center.
-            let orient = if b.allow_fs && y + b.height / 2 < core_cy {
+            let orient = b.preferred(if y + b.height / 2 < core_cy {
                 Orientation::FS
             } else {
                 Orientation::N
-            };
+            });
             MacroPose { x, y, orient }
         })
         .collect();
@@ -2180,14 +2212,12 @@ pub fn place_macros(
                 0 => {
                     cur_poses[i].x = rx.clamp(bi.min_x, bi.max_x);
                     cur_poses[i].y = bi.max_y;
-                    cur_poses[i].orient = Orientation::N;
+                    cur_poses[i].orient = bi.preferred(Orientation::N);
                 }
                 1 => {
                     cur_poses[i].x = rx.clamp(bi.min_x, bi.max_x);
                     cur_poses[i].y = bi.min_y;
-                    if bi.allow_fs {
-                        cur_poses[i].orient = Orientation::FS;
-                    }
+                    cur_poses[i].orient = bi.preferred(Orientation::FS);
                 }
                 2 => {
                     cur_poses[i].x = bi.min_x;
@@ -2232,15 +2262,13 @@ pub fn place_macros(
                     // Column-align on North perimeter opposite macro j.
                     cur_poses[i].x = pj.x.clamp(bi.min_x, bi.max_x);
                     cur_poses[i].y = bi.max_y;
-                    cur_poses[i].orient = Orientation::N;
+                    cur_poses[i].orient = bi.preferred(Orientation::N);
                 }
                 _ => {
                     // Column-align on South perimeter opposite macro j.
                     cur_poses[i].x = pj.x.clamp(bi.min_x, bi.max_x);
                     cur_poses[i].y = bi.min_y;
-                    if bi.allow_fs {
-                        cur_poses[i].orient = Orientation::FS;
-                    }
+                    cur_poses[i].orient = bi.preferred(Orientation::FS);
                 }
             }
         } else if move_roll < 90 && m >= 2 {
@@ -2256,12 +2284,9 @@ pub fn place_macros(
             cur_poses[j].x = old_i.x.clamp(bj.min_x, bj.max_x);
             cur_poses[j].y = old_i.y.clamp(bj.min_y, bj.max_y);
             swapped = Some((j, old_j));
-        } else if bi.allow_fs {
-            // 5. Orientation flip (N <-> FS).
-            cur_poses[i].orient = match old_i.orient {
-                Orientation::N => Orientation::FS,
-                Orientation::FS => Orientation::N,
-            };
+        } else {
+            // 5. Advance to the next permitted orientation.
+            cur_poses[i].orient = bi.next(old_i.orient);
         }
 
         let (new_energy, _, _, new_ov_pairs, new_unp) =
@@ -2341,15 +2366,12 @@ pub fn place_macros(
         let mut improved = false;
         // 7a. Try flipping each macro orientation to minimize exact HPWL.
         for i in 0..m {
-            if !bodies[i].allow_fs {
+            if bodies[i].orientations.count_ones() == 1 {
                 continue;
             }
             let before = eval_energy(&final_poses, &cluster_pos, 20.0).0;
             let orig = final_poses[i].orient;
-            final_poses[i].orient = match orig {
-                Orientation::N => Orientation::FS,
-                Orientation::FS => Orientation::N,
-            };
+            final_poses[i].orient = bodies[i].next(orig);
             trial_cpos.copy_from_slice(&cluster_pos);
             relax_clusters(
                 &graph,
@@ -2376,12 +2398,12 @@ pub fn place_macros(
                 let (pi, pj) = (final_poses[i], final_poses[j]);
                 final_poses[i].x = pj.x.clamp(bodies[i].min_x, bodies[i].max_x);
                 final_poses[i].y = pj.y.clamp(bodies[i].min_y, bodies[i].max_y);
-                if bodies[i].allow_fs {
+                if bodies[i].allows(pj.orient) {
                     final_poses[i].orient = pj.orient;
                 }
                 final_poses[j].x = pi.x.clamp(bodies[j].min_x, bodies[j].max_x);
                 final_poses[j].y = pi.y.clamp(bodies[j].min_y, bodies[j].max_y);
-                if bodies[j].allow_fs {
+                if bodies[j].allows(pi.orient) {
                     final_poses[j].orient = pi.orient;
                 }
                 if legal_pair(&final_poses) {

@@ -382,6 +382,7 @@ impl PdnMacroInstance {
             local,
             self.placement.x,
             self.placement.y,
+            self.width_dbu,
             self.height_dbu,
             self.placement.orientation,
         )

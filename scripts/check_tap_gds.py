@@ -137,9 +137,13 @@ def main():
         raise ValueError("missing-contact control was accepted")
 
     def transform(instance):
-        require(instance["orientation"] in ("N", "R0", "FS", "MX"), "unsupported GDS orientation")
-        mirror = instance["orientation"] in ("FS", "MX")
-        return pya.ICplxTrans(1, 0, mirror, instance["x"], instance["y"] + (instance["height"] if mirror else 0))
+        orient = instance["orientation"]
+        require(orient in ("N", "R0", "FS", "MX", "FN", "MY", "S", "R180"), "unsupported GDS orientation")
+        flip_x = orient in ("FN", "MY", "S", "R180")
+        flip_y = orient in ("FS", "MX", "S", "R180")
+        return pya.ICplxTrans(1, 180 if flip_x else 0, flip_x != flip_y,
+                              instance["x"] + (instance["width"] if flip_x else 0),
+                              instance["y"] + (instance["height"] if flip_y else 0))
 
     all_well, all_pwell, all_active = pya.Region(), pya.Region(), pya.Region()
     active_input_cells=0

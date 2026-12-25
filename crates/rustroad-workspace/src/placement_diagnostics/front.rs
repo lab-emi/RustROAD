@@ -16,7 +16,7 @@ pub(super) const DESIGN_CAP: u64 = 16 << 20;
 const REVISION_CAP: u64 = 32 << 20;
 const FILES: [(&str, u64); 5] = [
     ("design.json", DESIGN_CAP),
-    ("instances.rbin", 20_000 * 40),
+    ("instances.rbin", 20_000 * crate::RECORD_BYTES as u64),
     ("net_offsets.rbin", 20_001 * 8),
     ("net_pins.rbin", 100_000 * 4),
     ("pins.rbin", 100_000 * 16),
@@ -409,6 +409,7 @@ impl<'de> Visitor<'de> for &mut Scan<'_> {
                 && ![
                     "tables",
                     "format_version",
+                    "payload_version",
                     "revision",
                     "parent_revision",
                     "stage",
@@ -491,7 +492,7 @@ fn lexical(raw: &[u8]) -> Result<LexicalStats> {
     })
         .deserialize(&mut de)?;
     de.end()?;
-    if !matches!(stats.format_version, Some(3 | 4)) {
+    if !matches!(stats.format_version, Some(3 | 4 | 7)) {
         return Err(invalid("only inline imported schema3/4 is admitted"));
     }
     let caps = [
@@ -656,6 +657,10 @@ fn validate_typed(
     if metadata.stage != Stage::Imported
         || metadata.expansions != 0
         || metadata.tables.is_some()
+        || !matches!(
+            (metadata.format_version, metadata.payload_version),
+            (3 | 4, None) | (7, Some(3 | 4))
+        )
         || metadata.format_version != stats.format_version.unwrap_or(0) as u32
     {
         return Err(invalid("typed imported schema mismatch"));
@@ -700,7 +705,8 @@ fn validate_typed(
             return Err(invalid("pre/post decode count mismatch"));
         }
     }
-    if files["instances.rbin"] != metadata.design.cells.len() as u64 * 40
+    if files["instances.rbin"]
+        != metadata.design.cells.len() as u64 * metadata.record_bytes() as u64
         || files["pins.rbin"] != p.connectivity.pins.len() as u64 * 16
         || files["net_offsets.rbin"] != (p.connectivity.nets.len() as u64 + 1) * 8
         || !files["net_pins.rbin"].is_multiple_of(4)

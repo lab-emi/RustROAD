@@ -3,8 +3,8 @@
 use crate::geometry::ResourceLimits;
 use crate::pdk::read_input;
 use crate::{Error, Result, Snapshot, geometry};
+use rustroad_core::Rect;
 use rustroad_core::connectivity::{Direction, PinIndex, PinOwner};
-use rustroad_core::{Orientation, Rect};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -143,6 +143,7 @@ fn checked_path(dir: &Path, master: &str) -> Result<PathBuf> {
 struct Use<'a> {
     master: &'a str,
     at: [i64; 2],
+    x_sign: i64,
     y_sign: i64,
 }
 
@@ -150,13 +151,24 @@ fn transforms<'a>(top: &'a str, limits: &ResourceLimits) -> Result<BTreeMap<&'a 
     let mut out = BTreeMap::new();
     for line in top.lines().filter_map(|line| line.strip_prefix("use ")) {
         let fields: Vec<_> = line.split_whitespace().take(9).collect();
-        let [master, label, "1", "0", x, "0", sign @ ("1" | "-1"), y] = fields.as_slice() else {
+        let [
+            master,
+            label,
+            x_sign @ ("1" | "-1"),
+            "0",
+            x,
+            "0",
+            sign @ ("1" | "-1"),
+            y,
+        ] = fields.as_slice()
+        else {
             continue;
         };
         let coordinate = |value: &str| value.parse::<i64>().map_err(invalid);
         let site = Use {
             master,
             at: [coordinate(x)?, coordinate(y)?],
+            x_sign: coordinate(x_sign)?,
             y_sign: coordinate(sign)?,
         };
         if out.len() >= limits.max_instances {
@@ -181,16 +193,15 @@ fn local_gate(rect: [i64; 4], site: Use<'_>) -> Result<[i64; 4]> {
         a.checked_sub(b)
             .ok_or_else(|| invalid("Magic coordinate overflow"))
     };
+    let [x0, x1] = [
+        scale(rel(lx, site.at[0])?, site.x_sign)?,
+        scale(rel(ux, site.at[0])?, site.x_sign)?,
+    ];
     let [y0, y1] = [
         scale(rel(ly, site.at[1])?, site.y_sign)?,
         scale(rel(uy, site.at[1])?, site.y_sign)?,
     ];
-    Ok([
-        rel(lx, site.at[0])?,
-        y0.min(y1),
-        rel(ux, site.at[0])?,
-        y0.max(y1),
-    ])
+    Ok([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
 }
 
 type DeviceGates = BTreeMap<[i64; 4], BTreeSet<String>>;
@@ -226,8 +237,8 @@ fn devices(contents: &str, limits: &ResourceLimits) -> Result<DeviceGates> {
 }
 
 struct PlacedInputs<'a> {
-    // Cell sites use the GDS transform origin. FS places this at the top edge.
-    sites: BTreeMap<(&'a str, i64, i64, i64), u32>,
+    // The reference origin alone cannot distinguish reflected neighbours.
+    sites: BTreeMap<(&'a str, i64, i64, i64, i64), u32>,
     rows: BTreeMap<i64, Vec<(i64, i64, u32)>>,
     records: Vec<rustroad_core::Placed>,
 }
@@ -257,13 +268,10 @@ impl<'a> PlacedInputs<'a> {
                 continue;
             }
             let orientation = rustroad_core::placed_orientation_for(design, cell, place)?;
-            let (y, sign) = match orientation {
-                Orientation::N => (place.y, 1),
-                Orientation::FS => (place.y + place.height, -1),
-            };
+            let ([x, y], [sx, sy]) = orientation.reference_transform(place)?;
             if this
                 .sites
-                .insert((master.name.as_str(), place.x, y, sign), i as u32)
+                .insert((master.name.as_str(), x, y, sx, sy), i as u32)
                 .is_some()
             {
                 return Err(invalid("duplicate placed instance transform"));
@@ -335,6 +343,7 @@ pub fn bind_sky130_magic_antenna(
             site.master,
             scale(site.at[0], units)?,
             scale(site.at[1], units)?,
+            site.x_sign,
             site.y_sign,
         );
         if let Some(&instance) = placed.sites.get(&key) {
@@ -425,4 +434,28 @@ pub fn bind_sky130_magic_antenna(
             .count(),
         findings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn inverse_gate_uses_both_extracted_axis_signs() {
+        let uses = transforms(
+            "use inv n 1 0 10 0 1 20
+use inv fs 1 0 10 0 -1 20
+use inv fn -1 0 10 0 1 20
+use inv s -1 0 10 0 -1 20",
+            &ResourceLimits::default(),
+        )
+        .unwrap();
+        for (label, world) in [
+            ("n", [11, 22, 14, 25]),
+            ("fs", [11, 15, 14, 18]),
+            ("fn", [6, 22, 9, 25]),
+            ("s", [6, 15, 9, 18]),
+        ] {
+            assert_eq!(local_gate(world, uses[label]).unwrap(), [1, 2, 4, 5]);
+        }
+    }
 }

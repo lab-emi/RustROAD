@@ -77,7 +77,7 @@ impl PinGeometry {
             (Some(a), Some(b)) if a.0.abs_diff(y) <= b.0.abs_diff(y) => Some(a),
             (prev, next) => next.or(prev),
         };
-        row.is_some_and(|(_, orientation)| *orientation == crate::Orientation::FS)
+        row.is_some_and(|(_, orientation)| orientation.is_flipped_y())
     }
 }
 pub struct PlaceProblem {

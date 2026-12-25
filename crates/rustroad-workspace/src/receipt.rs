@@ -50,7 +50,7 @@ const SCHEMA: &str = "rustroad.validation-receipt.v1";
 /// `pdk::validate_bundle`/link, connection-table lowering,
 /// `physical::validate_state`, `rustroad_core::validate_placement` or the
 /// revision storage format.
-pub const VALIDATION_EPOCH: u32 = 1;
+pub const VALIDATION_EPOCH: u32 = 2;
 const MAX_RECEIPT_BYTES: u64 = 64 * 1024;
 const MAX_REVISION_FILES: usize = 32;
 /// What commit-time validation covered (documentation inside the receipt).

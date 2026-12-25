@@ -25,7 +25,7 @@ def drawing(layout):
         color = colors[c['role']]
         tip = html.escape(f"{c['name']} · {c['master']} · {c['orientation']} · {c['role']}")
         result.append(f'<rect class="cell {c["role"]}" x="{x}" y="{y}" width="{w}" height="{h}" fill="{color}" stroke="#101c25" stroke-width="{height/800:.4f}"><title>{tip}</title></rect>')
-        if c['orientation'] in ('MX', 'FS'):
+        if c['orientation'] in ('MX', 'FS', 'R180', 'S'):
             result.append(f'<path class="orientation" d="M{x} {y+h*.8}h{w}" stroke="#101c25" stroke-width="{height/950:.4f}" opacity=".55"/>')
     result.append('<g class="pg">')
     for wire in layout['wires']:
@@ -76,7 +76,7 @@ def main():
 <p class="muted">图形来自 OpenDB 重新读取 DEF 后的坐标。单元上的细线表示翻转行，悬停查看实例；红 / 蓝线为主供电。这里未绘制信号或时钟路由，也不是完成的 RustROAD GUI。</p>
 <div class="scroll"><table><thead><tr><th>工艺</th><th>总单元</th><th>tap</th><th>时钟 buffer</th><th>filler</th><th>最大 tap 净间隙 µm</th><th>每 tap 井 / 衬底接触</th><th>时钟级数</th><th>最大扇出</th></tr></thead><tbody>__ROWS__</tbody></table></div>
 <h2>两个独立的物理判断</h2>
-<div class="columns"><section class="card"><h3>LEF / OpenDB：放在哪里，连到哪里</h3><p>检查 N/FS 合法放置、每行 tap 边界与间距、VDD/VSS 引脚、原生电源轨连续性，以及带电源 Verilog 与 DEF 的端点分区一致性。</p><p>插入时钟树后，tap、filler、PG 和 I/O 全部重建；再次放置所得 DEF 的 SHA256 完全相同。</p></section><section class="card"><h3>原始 GDS / KLayout：接触确实存在</h3><p>用 nwell、掺杂、活性区、contact 与金属多边形核查：Sky130 的 licon → li1 → mcon → met1；GF180 的 Contact → Metal1。</p><p>同一井 / 衬底连通区域内，活性区到正确供电接触的 Manhattan 距离不超过 15 µm。此为明确的工程验收策略。</p></section></div>
+<div class="columns"><section class="card"><h3>LEF / OpenDB：放在哪里，连到哪里</h3><p>检查 N/FS/FN/S 合法放置、每行 tap 边界与间距、VDD/VSS 引脚、原生电源轨连续性，以及带电源 Verilog 与 DEF 的端点分区一致性。</p><p>插入时钟树后，tap、filler、PG 和 I/O 全部重建；再次放置所得 DEF 的 SHA256 完全相同。</p></section><section class="card"><h3>原始 GDS / KLayout：接触确实存在</h3><p>用 nwell、掺杂、活性区、contact 与金属多边形核查：Sky130 的 licon → li1 → mcon → met1；GF180 的 Contact → Metal1。</p><p>同一井 / 衬底连通区域内，活性区到正确供电接触的 Manhattan 距离不超过 15 µm。此为明确的工程验收策略。</p></section></div>
 <details open><summary>主动破坏后，验证器是否拒绝？</summary><p><strong>已拒绝：</strong>删除接触、移除全部 tap、仅保留行两端 tap、把 tap 接到错误电源、错误的时钟 buffer 极性断言、sink 旁路时钟树、断开时钟 buffer 输出，以及过期 revision 写入。</p><p class="muted">原有电源轨反极性、filler 缺口、主干断裂、VDD/VSS 短路和内部 I/O 反例继续通过。失败控制使用实际图形或连接数据，不依赖 RustROAD 自报结果。</p></details>
 <h2>RustSys → RustROAD → RustSTA</h2>
 <p>真实库函数的 Yosys 证明、原 RTL 对导出网表的等价检查、每套工艺 512 组 Verilator 仿真均通过。时钟树通过独立 OpenDB sink-to-driver 追踪，覆盖全部六个 sink 与新 buffer。</p><ul>__TIMING__</ul>

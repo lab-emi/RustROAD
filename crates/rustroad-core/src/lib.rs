@@ -36,40 +36,135 @@ pub use troute::MemoryEstimate;
 pub const MAX_PHYSICAL_INSTANCES: usize = 32_000_000;
 pub mod wire_runs;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub enum Orientation {
+    /// North, without reflection.
     #[default]
     N,
+    /// Reflect Y about the horizontal midline.
     FS,
+    /// Reflect X about the vertical midline.
+    FN,
+    /// Rotate 180 degrees.
+    S,
 }
 
+impl Orientation {
+    /// Orientations in access-table order.
+    pub const ALL: [Self; 4] = [Self::N, Self::FS, Self::FN, Self::S];
+
+    /// True when the top and bottom rails exchange positions.
+    #[must_use]
+    pub const fn is_flipped_y(self) -> bool {
+        matches!(self, Self::FS | Self::S)
+    }
+
+    /// True when the left and right edges exchange positions.
+    #[must_use]
+    pub const fn is_mirrored_x(self) -> bool {
+        matches!(self, Self::FN | Self::S)
+    }
+
+    /// Stable index for per-orientation tables.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::N => 0,
+            Self::FS => 1,
+            Self::FN => 2,
+            Self::S => 3,
+        }
+    }
+
+    /// Set horizontal reflection while preserving row polarity.
+    #[must_use]
+    pub const fn with_mirrored_x(self, mirrored_x: bool) -> Self {
+        match (self.is_flipped_y(), mirrored_x) {
+            (false, false) => Self::N,
+            (true, false) => Self::FS,
+            (false, true) => Self::FN,
+            (true, true) => Self::S,
+        }
+    }
+
+    /// Origin and axis signs of a layout reference whose bounding box starts
+    /// at the supplied lower-left corner.
+    pub fn reference_transform(self, p: &Placed) -> Result<([i64; 2], [i64; 2])> {
+        let axis = |origin: i64, size: i64, flip: bool| -> Result<_> {
+            if flip {
+                Ok((
+                    origin
+                        .checked_add(size)
+                        .ok_or_else(|| Error::Invalid("instance transform overflow".into()))?,
+                    -1,
+                ))
+            } else {
+                Ok((origin, 1))
+            }
+        };
+        let (x, sx) = axis(p.x, p.width, self.is_mirrored_x())?;
+        let (y, sy) = axis(p.y, p.height, self.is_flipped_y())?;
+        Ok(([x, y], [sx, sy]))
+    }
+
+    /// Canonical DEF orientation token.
+    #[must_use]
+    pub const fn as_def_str(self) -> &'static str {
+        match self {
+            Self::N => "N",
+            Self::FS => "FS",
+            Self::FN => "FN",
+            Self::S => "S",
+        }
+    }
+
+    /// Parse a DEF orientation that preserves the cell axes.
+    #[must_use]
+    pub fn parse_def(s: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|o| s.eq_ignore_ascii_case(o.as_def_str()))
+    }
+}
+
+/// Transform a local cell rectangle into world coordinates.
+///
+/// # Errors
+/// Returns `Error::Invalid` for invalid geometry, non-positive dimensions,
+/// or a final coordinate outside the signed 64-bit DBU range.
+#[inline]
 pub fn transform_rect(
     rect: Rect,
     x: i64,
     y: i64,
+    width: i64,
     height: i64,
     orientation: Orientation,
 ) -> Result<Rect> {
-    if !rect.valid() || height <= 0 {
+    if !rect.valid() || width <= 0 || height <= 0 {
         return Err(Error::Invalid("invalid rectangle transform input".into()));
     }
-    let (ly, uy) = match orientation {
-        Orientation::N => (
-            i128::from(y) + i128::from(rect.ly),
-            i128::from(y) + i128::from(rect.uy),
-        ),
-        Orientation::FS => (
-            i128::from(y) + i128::from(height) - i128::from(rect.uy),
-            i128::from(y) + i128::from(height) - i128::from(rect.ly),
-        ),
+    // A rail can extend outside the master. Only narrow the final coordinates.
+    let axis = |lo: i64, hi: i64, origin: i64, size: i64, flip: bool| {
+        let start = i128::from(origin);
+        if flip {
+            let end = start + i128::from(size);
+            (end - i128::from(hi), end - i128::from(lo))
+        } else {
+            (start + i128::from(lo), start + i128::from(hi))
+        }
     };
+    let (lx, ux) = axis(rect.lx, rect.ux, x, width, orientation.is_mirrored_x());
+    let (ly, uy) = axis(rect.ly, rect.uy, y, height, orientation.is_flipped_y());
     let convert = |v: i128| {
         i64::try_from(v).map_err(|_| Error::Invalid("rectangle transform overflow".into()))
     };
     Ok(Rect {
-        lx: convert(i128::from(x) + i128::from(rect.lx))?,
+        lx: convert(lx)?,
         ly: convert(ly)?,
-        ux: convert(i128::from(x) + i128::from(rect.ux))?,
+        ux: convert(ux)?,
         uy: convert(uy)?,
     })
 }
@@ -367,6 +462,7 @@ impl DesignDb {
             .map(|id| {
                 let inst = &self.instances[*id];
                 Placed {
+                    mirrored_x: false,
                     id: id.data().as_ffi(),
                     x: inst.fixed.map_or(0, |p| p.x),
                     y: inst.fixed.map_or(0, |p| p.y),
@@ -391,6 +487,7 @@ pub fn snapshot_records(design: &Design, limits: &Limits) -> Result<Vec<Placed>>
         .map_err(|_| Error::Budget("snapshot record allocation".into()))?;
     for cell in &design.cells {
         records.push(Placed {
+            mirrored_x: false,
             id: ids.insert(()).data().as_ffi(),
             x: cell.fixed.map_or(0, |p| p.x),
             y: cell.fixed.map_or(0, |p| p.y),
@@ -408,6 +505,9 @@ pub struct ComputeView {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Placed {
+    /// Horizontal reflection of a movable instance. The row determines Y.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mirrored_x: bool,
     pub id: u64,
     pub x: i64,
     pub y: i64,
@@ -458,6 +558,7 @@ pub fn place_cpu_ref(db: &DesignDb, limits: &Limits) -> Result<Placement> {
             let row = view.rows[row_index];
             if let Some(right) = x.checked_add(*width).filter(|right| *right <= row.x_end) {
                 cells.push(Placed {
+                    mirrored_x: false,
                     id: id.data().as_ffi(),
                     x,
                     y: row.y,
@@ -544,11 +645,8 @@ fn pack_records(
 }
 
 impl Orientation {
-    pub fn def(self) -> &'static str {
-        match self {
-            Self::N => "N",
-            Self::FS => "FS",
-        }
+    pub const fn def(self) -> &'static str {
+        self.as_def_str()
     }
 }
 
@@ -568,7 +666,9 @@ pub fn placed_orientation(design: &Design, placed: &Placed) -> Result<Orientatio
         .rows
         .binary_search_by_key(&placed.y, |r| r.y)
         .map_err(|_| Error::Invalid("instance outside rows".into()))?;
-    Ok(design.rows[index].orientation)
+    Ok(design.rows[index]
+        .orientation
+        .with_mirrored_x(placed.mirrored_x))
 }
 
 /// Bounded order-independent validation permits physical-only filler instances

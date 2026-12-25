@@ -365,14 +365,13 @@ pub fn resize_with_device(
             rustroad_core::routing::PinAccessChecker::new(&model.input, &cfg.limits)
         })
         .transpose()?;
-    let access = |master: &rustroad_core::connectivity::Master, orientation, origin| {
+    let access = |master: &rustroad_core::connectivity::Master,
+                  orientation: rustroad_core::Orientation,
+                  origin| {
         if let Some((model, checker)) = access_model.as_ref().zip(checker.as_ref())
             && let Some(pins) = model.pins.get(&master.name)
         {
-            return Ok(checker.pins_accessible_at(
-                &pins[usize::from(orientation == rustroad_core::Orientation::FS)],
-                origin,
-            )?);
+            return Ok(checker.pins_accessible_at(&pins[orientation.index()], origin)?);
         }
         Ok(true)
     };

@@ -16,7 +16,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
-const RECORD_BYTES: usize = 40;
+const RECORD_BYTES: usize = 48;
 
 struct Workspace(PathBuf);
 
@@ -126,7 +126,7 @@ fn reader_rejects_tampered_placed_coordinate() {
     let workspace = Workspace::new();
     let table = placed_table(&workspace);
     // No mmap is alive while simulating offline file corruption. The published
-    // v1 record consists of five little-endian 64-bit fields: id,x,y,width,height.
+    // v7 record starts with five little-endian 64-bit fields: id,x,y,width,height.
     let mut bytes = fs::read(&table).unwrap();
     assert_eq!(bytes.len(), 2 * RECORD_BYTES);
     bytes[8..16].copy_from_slice(&1_i64.to_le_bytes());
@@ -228,7 +228,7 @@ fn failed_publication_keeps_head_and_retry_skips_orphan() {
     assert!(orphan.join("design.json").is_file());
     assert_eq!(
         fs::metadata(orphan.join("instances.rbin")).unwrap().len(),
-        80
+        2 * RECORD_BYTES as u64
     );
 
     fs::remove_dir(conflict).unwrap();

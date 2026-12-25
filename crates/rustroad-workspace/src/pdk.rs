@@ -812,6 +812,7 @@ pub fn import_pdk_bounded(
     let records = rustroad_core::snapshot_records(&design, limits)?;
     let metadata = Metadata {
         tables: None,
+        payload_version: None,
         format_version: if physical
             .config
             .as_ref()

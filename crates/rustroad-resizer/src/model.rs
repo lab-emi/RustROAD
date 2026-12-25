@@ -5,7 +5,6 @@ use crate::{Error, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 use rusteda_core::names;
 use rusteda_core::netlist::{Conn, GateNetlist, InstId, NetId, PinDir, PinId, PortDir};
-use rustroad_core::Orientation;
 use rustroad_core::connectivity::{Direction, Geometry, Master, PinOwner};
 use rustroad_formats::verilog::{self, Expr};
 use rustroad_workspace::pdk::PhysicalBundle;
@@ -319,7 +318,12 @@ impl<'a> Model<'a> {
             _ => legal.position(info.instance)?,
         };
         let [dx, dy] = *self.offsets.get(info.cell)?.get(info.pin)?;
-        let dy = if orient == Orientation::FS {
+        let dx = if orient.is_mirrored_x() {
+            p.width.checked_sub(dx)?
+        } else {
+            dx
+        };
+        let dy = if orient.is_flipped_y() {
             p.height.checked_sub(dy)?
         } else {
             dy

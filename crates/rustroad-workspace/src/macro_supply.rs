@@ -328,6 +328,7 @@ pub(crate) fn collect(
                     },
                     p.x,
                     p.y,
+                    cell.width,
                     cell.height,
                     p.orientation,
                 )?;
@@ -389,6 +390,7 @@ pub(crate) fn collect(
                             },
                             p.x,
                             p.y,
+                            cell.width,
                             cell.height,
                             p.orientation,
                         )?;

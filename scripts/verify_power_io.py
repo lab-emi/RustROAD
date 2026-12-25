@@ -39,10 +39,12 @@ def overlap(a, b):
 
 def transformed(rect, inst):
     x0, y0, x1, y1 = rect
-    if inst['orientation'] in ('FS', 'MX'):
+    orient = inst['orientation']
+    require(orient in ('N', 'R0', 'FS', 'MX', 'FN', 'MY', 'S', 'R180'), 'unsupported orientation')
+    if orient in ('FN', 'MY', 'S', 'R180'):
+        x0, x1 = inst['width'] - x1, inst['width'] - x0
+    if orient in ('FS', 'MX', 'S', 'R180'):
         y0, y1 = inst['height'] - y1, inst['height'] - y0
-    else:
-        require(inst['orientation'] in ('N', 'R0'), 'unsupported orientation')
     return (inst['x'] + x0, inst['y'] + y0, inst['x'] + x1, inst['y'] + y1)
 
 
@@ -78,7 +80,7 @@ def check_power_geometry(data, profile):
     checked_pins = 0
     flips = 0
     for inst in data['instances']:
-        flips += inst['orientation'] in ('FS', 'MX')
+        flips += inst['orientation'] in ('FS', 'MX', 'S', 'R180')
         for pin in inst['pins']:
             if pin['name'] not in roles:
                 continue
@@ -94,10 +96,10 @@ def check_power_geometry(data, profile):
                 all_boxes = [transformed(shape['rect'], inst) for shape in pin['shapes']]
                 bounding = (min(r[0] for r in all_boxes),min(r[1] for r in all_boxes),max(r[2] for r in all_boxes),max(r[3] for r in all_boxes))
                 if pin.get('bbox') is not None:
-                    require(tuple(pin['bbox']) == bounding, 'N/FS transform differs from OpenDB ITerm bbox')
+                    require(tuple(pin['bbox']) == bounding, 'orientation transform differs from OpenDB ITerm bbox')
                 for rect in boxes:
                     conductors.append(dict(net=pin['net'],layer=profile['rail_layer'],rect=rect,kind='pin'))
-    require(flips > 0, 'no FS instances exercised')
+    require(flips > 0, 'no vertically flipped instances exercised')
     def cover(intervals, lo, hi):
         cursor=lo
         for a,b in sorted(intervals):

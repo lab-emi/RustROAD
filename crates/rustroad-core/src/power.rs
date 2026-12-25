@@ -202,13 +202,10 @@ struct Interval {
     y1: i64,
 }
 fn expected_polarity(orientation: Orientation, edge: RailEdge) -> RailPolarity {
-    match (orientation, edge) {
-        (Orientation::N, RailEdge::Bottom) | (Orientation::FS, RailEdge::Top) => {
-            RailPolarity::Ground
-        }
-        (Orientation::N, RailEdge::Top) | (Orientation::FS, RailEdge::Bottom) => {
-            RailPolarity::Power
-        }
+    if orientation.is_flipped_y() == matches!(edge, RailEdge::Top) {
+        RailPolarity::Ground
+    } else {
+        RailPolarity::Power
     }
 }
 fn crosses(rect: Rect, y: i64) -> bool {
@@ -419,7 +416,7 @@ pub fn validate_rail_continuity(
             )?;
             continue;
         }
-        if cell.orientation != row.orientation {
+        if cell.orientation.is_flipped_y() != row.orientation.is_flipped_y() {
             work.issue(
                 "CELL_ROW_ORIENTATION_MISMATCH",
                 Some(ri as u32),
@@ -440,8 +437,15 @@ pub fn validate_rail_continuity(
         }
         for local in &profiles[mi].as_ref().unwrap().rails {
             work.tick(1)?;
-            let rect = transform_rect(local.rect, cell.x, cell.y, master.size[1], cell.orientation)
-                .map_err(|_| overflow())?;
+            let rect = transform_rect(
+                local.rect,
+                cell.x,
+                cell.y,
+                master.size[0],
+                master.size[1],
+                cell.orientation,
+            )
+            .map_err(|_| overflow())?;
             for (edge, y) in [(RailEdge::Bottom, row.y), (RailEdge::Top, top)] {
                 work.tick(1)?;
                 if crosses(rect, y) {
@@ -759,6 +763,23 @@ mod tests {
             (30, 40)
         );
     }
+    #[test]
+    fn horizontal_mirrors_preserve_shared_rail_polarity() {
+        let mut cells = cells();
+        cells[1].orientation = Orientation::FN;
+        cells[3].orientation = Orientation::S;
+        let report = validate_rail_continuity(
+            &[master()],
+            &cells,
+            &rows(),
+            &config(),
+            &RailLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(report.status, "pass");
+        assert_eq!(report.shared_boundaries_checked, 1);
+    }
+
     #[test]
     fn alternating_rows_have_continuous_primary_rails() {
         let report = validate_rail_continuity(

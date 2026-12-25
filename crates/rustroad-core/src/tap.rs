@@ -271,7 +271,7 @@ pub fn reserve_with_pattern(
         extra.clear();
         if let Some(edge) = unpaired {
             let partner = core + ((row_number + 1) % 2) * phase;
-            let above = row.orientation == crate::Orientation::N;
+            let above = !row.orientation.is_flipped_y();
             let sides: &[bool] = match edge {
                 UnpairedEdge::CellTop => &[above],
                 UnpairedEdge::Both => &[true, false],
@@ -287,7 +287,7 @@ pub fn reserve_with_pattern(
                 let mut open = Vec::new();
                 for &(lo, hi, orientation) in by_y.get(&y).map_or(&[][..], Vec::as_slice) {
                     tick(&mut work, limits.max_work)?;
-                    if orientation == row.orientation {
+                    if orientation.is_flipped_y() == row.orientation.is_flipped_y() {
                         continue;
                     }
                     let (lo, hi) = (i128::from(lo), i128::from(hi));

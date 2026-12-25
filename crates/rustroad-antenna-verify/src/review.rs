@@ -564,7 +564,11 @@ impl<'a> Verifier<'a> {
         }
         let header = Value::Dict(values);
         need(
-            matches!(at(&header, "format_version")?.as_int(), Some(4..=6)),
+            match at(&header, "format_version")?.as_int() {
+                Some(4..=6) => true,
+                Some(7) => matches!(at(&header, "payload_version")?.as_int(), Some(4..=6)),
+                _ => false,
+            },
             "REVISION_FORMAT",
         )?;
         need(

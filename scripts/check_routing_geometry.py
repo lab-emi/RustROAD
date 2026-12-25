@@ -19,6 +19,17 @@ def require(value,message):
     if not value:raise ValueError(message)
 
 
+def transform(rect, inst):
+    a, b, c, d = rect
+    orient = inst['orientation']
+    require(orient in ('N', 'R0', 'FS', 'MX', 'FN', 'MY', 'S', 'R180'), 'orientation unsupported')
+    if orient in ('FN', 'MY', 'S', 'R180'):
+        a, c = inst['width'] - c, inst['width'] - a
+    if orient in ('FS', 'MX', 'S', 'R180'):
+        b, d = inst['height'] - d, inst['height'] - b
+    return [a + inst['x'], b + inst['y'], c + inst['x'], d + inst['y']]
+
+
 def profile_config(profile):
     config=json.loads((ROOT/profile['routing_config']).read_text())
     lef=profile['technology_lef']
@@ -37,11 +48,6 @@ def check(data,routes,profile,scope,spacing_override=None):
         work+=n;require(work<=5_000_000,'geometry comparison budget')
     def add(table,net,layer,rect):
         if layer in layers:table.setdefault((net,layer),pya.Region()).insert(pya.Box(*rect))
-    def transform(rect,inst):
-        a,b,c,d=rect
-        if inst['orientation'] in ('MX','FS'):b,d=inst['height']-d,inst['height']-b
-        else:require(inst['orientation'] in ('N','R0'),'orientation unsupported')
-        return [a+inst['x'],b+inst['y'],c+inst['x'],d+inst['y']]
     terminals={};obstacles={}
     for inst in data['instances']:
         for pin in inst['pins']:
@@ -150,10 +156,6 @@ def planted_gap(data,routes,profile,layer,gap,old_spacing,new_spacing,max_candid
     the planted gap is then the only interaction, and it is rejected exactly
     when the checker uses a spacing larger than ``gap``.
     """
-    def transform(rect,inst):
-        a,b,c,d=rect
-        if inst['orientation'] in ('MX','FS'):b,d=inst['height']-d,inst['height']-b
-        return [a+inst['x'],b+inst['y'],c+inst['x'],d+inst['y']]
     shapes=[]
     for inst in data['instances']:
         for pin in inst['pins']:

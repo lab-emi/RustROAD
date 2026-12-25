@@ -71,6 +71,7 @@ fn transform(c: &CellGlyph, r: Rect) -> Result<Rect, RenderError> {
         r,
         c.rect.lx,
         c.rect.ly,
+        c.rect.ux - c.rect.lx,
         c.rect.uy - c.rect.ly,
         c.orientation,
     )

@@ -11,7 +11,7 @@ use rustroad_core::power::RailPolarity::{self, Ground, Power};
 use rustroad_core::supply::{
     SupplyGrid, SupplyLimits, SupplyPort, SupplyVia, SupplyWire, wire_bounds,
 };
-use rustroad_core::{Design, Orientation, Rect, Row};
+use rustroad_core::{Design, Rect, Row};
 use rustroad_formats::lef::{LefGeometry, LefLayer};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -242,9 +242,10 @@ fn rails(design: &Design, rows: &[Row], limits: &SupplyLimits) -> Result<Vec<Rai
     }
     let mut edges = Vec::with_capacity(rows.len() * 2);
     for row in rows {
-        let [bottom, top] = match row.orientation {
-            Orientation::N => [Ground, Power],
-            Orientation::FS => [Power, Ground],
+        let [bottom, top] = if row.orientation.is_flipped_y() {
+            [Power, Ground]
+        } else {
+            [Ground, Power]
         };
         edges.push((bottom, row.y, row.x_start, row.x_end));
         edges.push((top, add(row.y, design.site.height)?, row.x_start, row.x_end));

@@ -242,6 +242,10 @@ pub struct PlacementSeed {
     #[serde(default)]
     pub source: serde_json::Value,
     pub cells: std::collections::BTreeMap<String, [i64; 2]>,
+    /// Horizontal mirrors follow the instance through legalization. The
+    /// destination row alone determines its vertical polarity.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub mirrored_x: std::collections::BTreeSet<String>,
     /// Clock sinks of the source revision's tree in leaf order. `clock-tree`
     /// reuses this order, and so the source topology, when its sink set is
     /// unchanged; empty for a source without a clock tree.
@@ -263,6 +267,15 @@ impl PlacementSeed {
         }
         if self.cells.len() > MAX_WEIGHTED_NETS || self.clock_sinks.len() > MAX_WEIGHTED_NETS {
             return Err(Error::Budget("placement seed: too many cells".into()));
+        }
+        if self
+            .mirrored_x
+            .iter()
+            .any(|name| !self.cells.contains_key(name))
+        {
+            return Err(Error::Invalid(
+                "placement seed: mirror without cell coordinates".into(),
+            ));
         }
         let mut seen = std::collections::HashSet::with_capacity(self.clock_sinks.len());
         if let Some(name) = self.clock_sinks.iter().find(|n| !seen.insert(n.as_str())) {
@@ -1218,6 +1231,7 @@ fn distribute_ties(
             free.push((y, x + width + gap, b));
         }
         placed.push(Placed {
+            mirrored_x: false,
             id: 0,
             x,
             y,
@@ -1609,6 +1623,13 @@ pub(super) fn prepare_with_device(
         .clone()
         .ok_or_else(|| Error::Invalid("physical config absent".into()))?;
     validate_tap_master(bundle)?;
+    if let Some(seed) = &bundle.placement_seed
+        && !seed.mirrored_x.is_empty()
+    {
+        for (p, cell) in placed.iter_mut().zip(&design.cells) {
+            p.mirrored_x = cell.fixed.is_none() && seed.mirrored_x.contains(&cell.name);
+        }
+    }
     let mut tap_work = 0usize;
     let row_segments = rustroad_core::fixed::row_segments(design, limits.max_expansions)?;
     let gap = i64::from(cfg.cell_spacing_sites)
@@ -1726,6 +1747,7 @@ pub(super) fn prepare_with_device(
             });
             bundle.generated_taps.push(name);
             placed.push(Placed {
+                mirrored_x: false,
                 id: 0,
                 x: slot.x,
                 y: slot.y,
@@ -1973,14 +1995,15 @@ pub(super) fn layout(
         })
         .collect::<Result<Vec<_>>>()?;
     for cell in &cells {
-        if cell.orientation == rustroad_core::Orientation::FS
-            && !bundle.connectivity.masters[cell.master as usize]
-                .symmetry
-                .iter()
-                .any(|s| s == "X")
-        {
+        let symmetry = &bundle.connectivity.masters[cell.master as usize].symmetry;
+        if cell.orientation.is_flipped_y() && !symmetry.iter().any(|s| s == "X") {
             return Err(Error::Invalid(
-                "FS placement requires LEF SYMMETRY X".into(),
+                "flipped placement requires LEF SYMMETRY X".into(),
+            ));
+        }
+        if cell.orientation.is_mirrored_x() && !symmetry.iter().any(|s| s == "Y") {
+            return Err(Error::Invalid(
+                "mirrored placement requires LEF SYMMETRY Y".into(),
             ));
         }
     }
@@ -2546,7 +2569,11 @@ pub(crate) fn pin_bounds(pin: &rustroad_core::connectivity::MasterPin) -> Option
 fn master_pin_offset(p: &Placed, pin: &rustroad_core::connectivity::MasterPin) -> [i64; 2] {
     pin_bounds(pin).map_or([0, 0], |[lx, ly, ux, uy]| {
         [
-            lx.midpoint(ux) - p.width / 2,
+            if p.mirrored_x {
+                p.width - lx.midpoint(ux)
+            } else {
+                lx.midpoint(ux)
+            } - p.width / 2,
             ly.midpoint(uy) - p.height / 2,
         ]
     })
@@ -2570,10 +2597,11 @@ fn fixed_pin_centre(
         rustroad_core::Rect { lx, ly, ux, uy },
         placed.x,
         placed.y,
+        placed.width,
         placed.height,
         orientation,
     )?;
-    Ok([(r.lx + r.ux) / 2, (r.ly + r.uy) / 2])
+    Ok([r.lx.midpoint(r.ux), r.ly.midpoint(r.uy)])
 }
 
 /// One owned compute problem borrowing the existing immutable physical config.
@@ -3679,6 +3707,7 @@ mod fixed_pin_tests {
             }),
         };
         let placed = Placed {
+            mirrored_x: false,
             id: 0,
             x: 20_000,
             y: 6_000,
@@ -3712,6 +3741,15 @@ mod fixed_pin_tests {
             .unwrap(),
             [20_600, 6_100]
         );
+        for (o, expected) in [
+            (Orientation::FN, [35_400, 6_100]),
+            (Orientation::S, [35_400, 9_900]),
+        ] {
+            assert_eq!(
+                fixed_pin_centre(&design, &cell(o), &placed, &pin(shapes.clone())).unwrap(),
+                expected
+            );
+        }
         assert_eq!(
             fixed_pin_centre(&design, &cell(Orientation::FS), &placed, &pin(shapes)).unwrap(),
             [20_600, 9_900]

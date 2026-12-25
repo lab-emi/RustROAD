@@ -1377,6 +1377,7 @@ pub fn synthesize_with_dont_use(
             .chain(tree.regrouped.iter().filter(|n| !kept.contains(n)))
         {
             seed.cells.remove(name);
+            seed.mirrored_x.remove(name);
         }
         if !seed_order
             && let Some(at) = root_driver

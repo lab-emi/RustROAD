@@ -1784,6 +1784,16 @@ mod tests {
             None,
             Some(Strans::reflect_x()),
             Some(Strans {
+                flags: Strans::REFLECT_X,
+                mag: None,
+                angle: Some(Real8::from_f64(180.0).unwrap()),
+            }),
+            Some(Strans {
+                flags: 0,
+                mag: None,
+                angle: Some(Real8::from_f64(180.0).unwrap()),
+            }),
+            Some(Strans {
                 flags: Strans::REFLECT_X | Strans::ABSOLUTE_MAG,
                 mag: Some(Real8::from_f64(0.5).unwrap()),
                 angle: None,

@@ -20,7 +20,7 @@ pub fn read_routing_config(path: &Path) -> Result<RoutingConfig> {
 /// snapshot. Distinct synthetic nets disallow sharing either pin's escape.
 pub struct BufferAccess {
     pub input: RouteInput,
-    pub pins: BTreeMap<String, [Vec<CandidatePin>; 2]>,
+    pub pins: BTreeMap<String, [Vec<CandidatePin>; 4]>,
 }
 
 pub fn buffer_access<'a>(
@@ -43,16 +43,15 @@ pub fn buffer_access<'a>(
     let (_, _, indices) = routing::route_technology(bundle, config)?;
     let mut pins = BTreeMap::new();
     for m in buffers {
-        let mut classes = [Vec::new(), Vec::new()];
-        for (row, orientation) in [Orientation::N, Orientation::FS].into_iter().enumerate() {
+        let mut classes = std::array::from_fn(|_| Vec::new());
+        for orientation in Orientation::ALL {
             for (i, pin) in m
                 .pins
                 .iter()
                 .enumerate()
                 .filter(|(_, p)| !p.use_.is_supply())
             {
-                let class =
-                    routing::access_class(m, orientation, m.size[1], i, &indices, &input.layers)?;
+                let class = routing::access_class(m, orientation, i, &indices, &input.layers)?;
                 if class.shapes.is_empty() {
                     return Err(Error::Invalid(format!(
                         "no routing geometry for {}.{}",
@@ -62,7 +61,7 @@ pub fn buffer_access<'a>(
                 let id = u32::try_from(input.access_classes.len())
                     .map_err(|_| Error::Budget("access class count".into()))?;
                 input.access_classes.push(class);
-                classes[row].push(CandidatePin {
+                classes[orientation.index()].push(CandidatePin {
                     class: id,
                     net: u32::MAX - 1 - i as u32,
                 });
@@ -239,7 +238,7 @@ pub fn commit_with_detail(
             .iter()
             .zip(&records)
             .filter(|(cell, _)| !fillers.contains(cell.name.as_str()))
-            .map(|(cell, p)| (cell.name.as_str(), (cell, [p.x, p.y])))
+            .map(|(cell, p)| (cell.name.as_str(), (cell, p)))
             .collect();
         let mut missing: BTreeSet<_> = original.keys().copied().collect();
         let mut known: BTreeSet<_> = bundle
@@ -265,9 +264,9 @@ pub fn commit_with_detail(
             let &[x, y] = changes.positions.get(&instance.name).ok_or_else(|| {
                 Error::Invalid(format!("resize position {} absent", instance.name))
             })?;
-            if let Some((c, xy)) = original.get(instance.name.as_str())
+            if let Some((c, old)) = original.get(instance.name.as_str())
                 && c.fixed.is_some()
-                && (c.master != instance.cell || *xy != [x, y])
+                && (c.master != instance.cell || [old.x, old.y] != [x, y])
             {
                 return Err(Error::Invalid("physical ECO changed a fixed cell".into()));
             }
@@ -280,6 +279,9 @@ pub fn commit_with_detail(
                 fixed,
             });
             placed.push(Placed {
+                mirrored_x: original
+                    .get(instance.name.as_str())
+                    .is_some_and(|(_, p)| p.mirrored_x),
                 id: 0,
                 x,
                 y,
@@ -345,6 +347,7 @@ pub fn commit_with_detail(
         } else {
             records = rustroad_core::snapshot_records(design, limits)?;
             for (record, p) in records.iter_mut().zip(placed) {
+                record.mirrored_x = p.mirrored_x;
                 record.x = p.x;
                 record.y = p.y;
             }

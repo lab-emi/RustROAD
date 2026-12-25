@@ -87,7 +87,7 @@ pub struct MacroState {
     pub x: i64,
     /// Lower-left y (DBU).
     pub y: i64,
-    /// Orientation (`N` or `FS`).
+    /// DEF placement orientation.
     pub orientation: Orientation,
     /// Committed as a FIXED placement (`Some(FixedPlacement)`) vs. left to the placer (`None`).
     pub fixed: bool,
@@ -367,10 +367,7 @@ pub fn shell_quote(s: &str) -> String {
 }
 
 const fn orient_label(o: Orientation) -> &'static str {
-    match o {
-        Orientation::N => "N",
-        Orientation::FS => "FS",
-    }
+    o.as_def_str()
 }
 
 impl FloorplanEditor {
@@ -765,7 +762,7 @@ impl FloorplanEditor {
         self.set_macro_state(name, "orient", |s| s.orientation = orientation)
     }
 
-    /// Flip macro `name` between `N` and `FS`.
+    /// Flip macro `name` vertically, preserving its horizontal reflection.
     ///
     /// # Errors
     /// Unknown macro or validation failure.
@@ -774,6 +771,8 @@ impl FloorplanEditor {
             s.orientation = match s.orientation {
                 Orientation::N => Orientation::FS,
                 Orientation::FS => Orientation::N,
+                Orientation::FN => Orientation::S,
+                Orientation::S => Orientation::FN,
             };
         })
     }

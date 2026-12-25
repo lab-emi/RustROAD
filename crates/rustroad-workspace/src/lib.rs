@@ -49,7 +49,8 @@ use rustroad_core::connectivity::{ConnectedDesign, PinOwner};
 /// netlist, connectivity and filler records of ~25k-instance blocks; route
 /// records of schema 6 live in routes.rbin (`routing::MAX_ROUTE_TABLE_BYTES`).
 pub const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
-const RECORD_BYTES: usize = 40;
+const LEGACY_RECORD_BYTES: usize = 40;
+const RECORD_BYTES: usize = 48;
 const MAX_ORPHAN_SLOTS: u64 = 128;
 
 #[derive(Debug, thiserror::Error)]
@@ -90,6 +91,11 @@ pub struct Metadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tables: Option<storage::Tables>,
     pub format_version: u32,
+    /// Schema 7 instance records wrap the existing logical payload (1..=6).
+    /// Older schema 7 side-table snapshots have only tables.logical_version
+    /// and still use 40-byte instances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_version: Option<u32>,
     pub revision: String,
     pub parent_revision: String,
     pub stage: Stage,
@@ -145,6 +151,14 @@ pub struct Summary {
     pub eco_prior: Option<routing::EcoPrior>,
 }
 impl Metadata {
+    fn record_bytes(&self) -> usize {
+        if self.payload_version.is_some() {
+            RECORD_BYTES
+        } else {
+            LEGACY_RECORD_BYTES
+        }
+    }
+
     pub fn summary(&self) -> Summary {
         Summary {
             revision: self.revision.clone(),
@@ -323,9 +337,7 @@ impl Snapshot {
     }
     pub fn records(&self) -> impl ExactSizeIterator<Item = Placed> + '_ {
         self.map
-            .as_chunks::<RECORD_BYTES>()
-            .0
-            .iter()
+            .chunks_exact(self.metadata.record_bytes())
             .map(decode_record)
     }
     pub fn summary(&self) -> Summary {
@@ -429,6 +441,7 @@ pub fn init(path: &Path, base_rev: &str, design: Design, limits: &Limits) -> Res
     let records = rustroad_core::snapshot_records(&design, limits)?;
     let metadata = Metadata {
         tables: None,
+        payload_version: None,
         format_version: 1,
         revision: String::new(),
         parent_revision: current,
@@ -1224,7 +1237,7 @@ fn load_revision_with(
         .design
         .cells
         .len()
-        .checked_mul(RECORD_BYTES)
+        .checked_mul(metadata.record_bytes())
         .ok_or_else(|| Error::Budget("table length overflow".into()))?;
     let map = match premapped.take("instances.rbin", expected) {
         Some(Some(map)) => map,
@@ -1242,6 +1255,17 @@ fn load_revision_with(
             map
         }
     };
+    if metadata.record_bytes() == RECORD_BYTES
+        && map
+            .as_chunks::<RECORD_BYTES>()
+            .0
+            .iter()
+            .any(|record| record[40] > 1 || record[41..] != [0; 7])
+    {
+        return Err(Error::Invalid(
+            "invalid instance mirror flag or reserved bytes".into(),
+        ));
+    }
     let snapshot = Snapshot {
         _lock: lock,
         metadata,
@@ -1540,7 +1564,7 @@ fn commit_with(
     write_new(&directory.join("design.json"), &bytes)?;
     let mut table = Vec::new();
     table
-        .try_reserve_exact(records.len().saturating_mul(40))
+        .try_reserve_exact(records.len().saturating_mul(RECORD_BYTES))
         .map_err(|_| Error::Budget("instance table allocation".into()))?;
     for record in records {
         table.extend_from_slice(&record.id.to_le_bytes());
@@ -1548,6 +1572,8 @@ fn commit_with(
         table.extend_from_slice(&record.y.to_le_bytes());
         table.extend_from_slice(&record.width.to_le_bytes());
         table.extend_from_slice(&record.height.to_le_bytes());
+        table.push(u8::from(record.mirrored_x));
+        table.extend_from_slice(&[0; 7]);
     }
     // Every table is an independent synced file (never a hard link to the
     // parent's identical table): an in-place edit of one revision can never
@@ -1789,11 +1815,12 @@ fn sync_directory(path: &Path) -> Result<()> {
     let _ = path;
     Ok(())
 }
-fn decode_record(bytes: &[u8; RECORD_BYTES]) -> Placed {
+fn decode_record(bytes: &[u8]) -> Placed {
     fn i64_at(b: &[u8], index: usize) -> i64 {
         i64::from_le_bytes(b[index..index + 8].try_into().expect("fixed record"))
     }
     Placed {
+        mirrored_x: bytes.get(40) == Some(&1),
         id: u64::from_le_bytes(bytes[..8].try_into().expect("fixed record")),
         x: i64_at(bytes, 8),
         y: i64_at(bytes, 16),
@@ -1854,6 +1881,44 @@ mod tests {
                 height: 20,
             }],
         }
+    }
+    #[test]
+    fn v7_mirror_roundtrip_rejects_noncanonical_bytes() {
+        let dir = dir();
+        let limits = Limits::default();
+        init(&dir, "rev0", fixture(), &limits).unwrap();
+        place(&dir, "rev1", &limits).unwrap();
+        let snap = read(&dir, &limits).unwrap();
+        let mut records: Vec<_> = snap.records().collect();
+        let mut meta = snap.metadata().clone();
+        drop(snap);
+        meta.parent_revision = "rev2".into();
+        assert!(!records[0].mirrored_x);
+        let json = serde_json::to_value(records[0]).unwrap();
+        assert!(json.get("mirrored_x").is_none());
+        assert_eq!(serde_json::from_value::<Placed>(json).unwrap(), records[0]);
+        records[0].mirrored_x = true;
+        commit(&dir, meta, &records).unwrap();
+        let snap = read(&dir, &limits).unwrap();
+        assert_eq!(snap.metadata().format_version, 7);
+        assert_eq!(snap.records().collect::<Vec<_>>(), records);
+        let mut def = Vec::new();
+        snap.export_def(&mut def).unwrap();
+        assert!(String::from_utf8(def).unwrap().contains(") FN ;"));
+        drop(snap);
+        let table = dir.join("revisions/rev3/instances.rbin");
+        let bytes = fs::read(&table).unwrap();
+        assert_eq!(bytes.len(), 48);
+        assert_eq!(&bytes[40..], &[1, 0, 0, 0, 0, 0, 0, 0]);
+        for at in [40, 41, 47] {
+            let mut bad = bytes.clone();
+            bad[at] = 2;
+            fs::write(&table, bad).unwrap();
+            assert!(matches!(read(&dir, &limits), Err(Error::Invalid(_))));
+        }
+        fs::write(&table, &bytes[..40]).unwrap();
+        assert!(read(&dir, &limits).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn revision_conflicts_and_binary_roundtrip() {

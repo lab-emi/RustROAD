@@ -5779,6 +5779,7 @@ mod tests {
             vec![
                 ObstacleTemplate::new(
                     20,
+                    20,
                     0,
                     vec![shape(
                         0,
@@ -5792,6 +5793,7 @@ mod tests {
                 )
                 .unwrap(),
                 ObstacleTemplate::new(
+                    40,
                     40,
                     0,
                     vec![
@@ -6212,6 +6214,7 @@ mod tests {
                 vec![
                     ObstacleTemplate::new(
                         100,
+                        100,
                         0,
                         vec![TemplateObstacle {
                             layer: 0,
@@ -6272,6 +6275,7 @@ mod tests {
                 vec![
                     ObstacleTemplate::new(
                         30,
+                        30,
                         1,
                         vec![TemplateObstacle {
                             layer: 0,
@@ -6328,6 +6332,7 @@ mod tests {
         };
         input.obstacles.clear();
         let template = ObstacleTemplate::new(
+            100,
             100,
             0,
             (0..102)

@@ -322,7 +322,7 @@ struct ParsedDefComponent {
     orient: Orientation,
 }
 
-fn parse_def_components(text: &str, max_instances: usize) -> Vec<ParsedDefComponent> {
+fn parse_def_components(text: &str, max_instances: usize) -> Result<Vec<ParsedDefComponent>> {
     let mut out = Vec::new();
     let mut in_components = false;
     let mut buf = String::new();
@@ -343,7 +343,7 @@ fn parse_def_components(text: &str, max_instances: usize) -> Vec<ParsedDefCompon
         }
         buf.push_str(trimmed);
         if trimmed.ends_with(';') {
-            if let Some(comp) = parse_one_def_component(&buf) {
+            if let Some(comp) = parse_one_def_component(&buf)? {
                 out.push(comp);
                 if out.len() >= max_instances {
                     break;
@@ -352,46 +352,34 @@ fn parse_def_components(text: &str, max_instances: usize) -> Vec<ParsedDefCompon
             buf.clear();
         }
     }
-    out
+    Ok(out)
 }
 
-fn parse_one_def_component(stmt: &str) -> Option<ParsedDefComponent> {
+fn parse_one_def_component(stmt: &str) -> Result<Option<ParsedDefComponent>> {
     let tokens: Vec<&str> = stmt.split_whitespace().collect();
-    if tokens.len() < 8 || tokens[0] != "-" {
-        return None;
+    if tokens.len() < 3 || tokens[0] != "-" {
+        return Ok(None);
     }
-    let name = tokens[1].replace('\\', "");
-    let master = tokens[2].replace('\\', "");
-    let mut idx = 3;
-    while idx + 5 < tokens.len() {
-        if tokens[idx] == "+" && matches!(tokens[idx + 1], "PLACED" | "FIXED" | "COVER") {
-            // Expect "(" x y ")" orient
-            if tokens.get(idx + 2).copied() == Some("(")
-                && let (Ok(x), Ok(y)) = (
-                    tokens.get(idx + 3)?.parse::<i64>(),
-                    tokens.get(idx + 4)?.parse::<i64>(),
-                )
-            {
-                let orient_tok = tokens
-                    .get(idx + 6)
-                    .copied()
-                    .unwrap_or("N")
-                    .trim_end_matches(';');
-                let orient = match orient_tok {
-                    "FS" => Orientation::FS,
-                    _ => Orientation::N,
-                };
-                return Some(ParsedDefComponent {
-                    name,
-                    master,
-                    at: [x, y],
-                    orient,
-                });
-            }
+    for (idx, pair) in tokens.windows(2).enumerate().skip(3) {
+        if !matches!(pair, ["+", "PLACED" | "FIXED" | "COVER"]) {
+            continue;
         }
-        idx += 1;
+        let ["(", x, y, ")", orient, ..] = &tokens[idx + 2..] else {
+            return Err(invalid("malformed DEF placement"));
+        };
+        let orient = orient.trim_end_matches(';');
+        return Ok(Some(ParsedDefComponent {
+            name: tokens[1].replace('\\', ""),
+            master: tokens[2].replace('\\', ""),
+            at: [
+                x.parse().map_err(|_| invalid("invalid DEF x"))?,
+                y.parse().map_err(|_| invalid("invalid DEF y"))?,
+            ],
+            orient: Orientation::parse_def(orient)
+                .ok_or_else(|| invalid(format!("unsupported DEF orientation {orient}")))?,
+        }));
     }
-    None
+    Ok(None)
 }
 
 #[derive(Clone, Debug)]
@@ -1068,6 +1056,7 @@ pub fn run_pdn_with_device(
     let def_comps = def_text
         .as_deref()
         .map(|t| parse_def_components(t, ir_limits.max_instances))
+        .transpose()?
         .unwrap_or_default();
 
     // Resolve placed hard macros from DEF + floorplan metadata.
@@ -1577,4 +1566,24 @@ pub fn run_pdn_with_device(
     }
 
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn def_preserves_the_four_axis_aligned_placements() {
+        for orient in Orientation::ALL {
+            let stmt = format!(
+                "- u sky130_fd_sc_hd__a21oi_1 + PLACED ( -12 34 ) {};",
+                orient.as_def_str()
+            );
+            let comp = parse_one_def_component(&stmt).unwrap().unwrap();
+            assert_eq!(comp.at, [-12, 34]);
+            assert_eq!(comp.orient, orient);
+        }
+        assert!(parse_one_def_component("- u inv + FIXED ( 0 0 ) E ;").is_err());
+        assert!(parse_one_def_component("- u inv + PLACED ( 0 0 )").is_err());
+    }
 }

@@ -1203,7 +1203,7 @@ fn draw_canvas_tab(ui: &mut Ui, state: &mut WorkbenchState, bridge: &mut Viewpor
         }
         if let Some((name, fixed)) = &selected_macro {
             ui.separator();
-            if ui.button(format!("Flip {name} (N/FS)")).clicked() {
+            if ui.button(format!("Flip {name} vertically")).clicked() {
                 intents.push(CanvasIntent::Flip(name.clone()));
                 ui.close_kind(egui::UiKind::Menu);
             }
@@ -1641,7 +1641,7 @@ fn draw_inspector_tab(ui: &mut Ui, state: &mut WorkbenchState) {
                         edit = Some((cell.name.clone(), MacroEdit::Nudge(dx, dy)));
                     }
                 }
-                if ui.button("Flip N/FS").clicked() {
+                if ui.button("Flip vertically").clicked() {
                     edit = Some((cell.name.clone(), MacroEdit::Flip));
                 }
                 if ui
@@ -2221,7 +2221,7 @@ fn draw_eco_tab(ui: &mut Ui, state: &mut WorkbenchState, bridge: &mut ViewportBr
                 }
             });
             ui.horizontal(|ui| {
-                for o in [Orientation::N, Orientation::FS] {
+                for o in Orientation::ALL {
                     if ui
                         .selectable_label(m.state.orientation == o, format!("{o:?}"))
                         .clicked()

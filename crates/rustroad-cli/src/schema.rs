@@ -50,7 +50,7 @@ Required fields:
   core_area         Rect     Standard-cell core box inside die_area.
   site              Site     Standard-cell site: { "name", "width", "height" } in DBU.
   rows              Row[]    Placement rows: [{ "x_start", "x_end", "y", "orientation" }].
-                             Valid orientations: "N", "FS" (omit orientation to default to "N").
+                             Valid orientations: "N", "FS", "FN", "S" (omit orientation to default to "N").
 
 Optional fields:
   macro_placements  map      Fixed hard macros: { "<inst>": { "x", "y", "orientation", "halo" } }.

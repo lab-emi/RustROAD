@@ -251,6 +251,7 @@ impl PinGeometry<'_> {
                             },
                             placed.x,
                             placed.y,
+                            placed.width,
                             placed.height,
                             orientation,
                         )

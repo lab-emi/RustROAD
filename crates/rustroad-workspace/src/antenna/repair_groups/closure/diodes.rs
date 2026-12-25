@@ -167,7 +167,7 @@ impl SiteSearch {
         let [width, height] = self.size;
         let mut best = None;
         for (index, slot) in slots.iter().enumerate() {
-            let flipped = slot.orientation == Orientation::FS;
+            let flipped = slot.orientation.is_flipped_y();
             if slot.hi - slot.lo < width || (flipped && !self.can_flip) {
                 continue;
             }
@@ -690,6 +690,7 @@ pub(super) fn try_insert(
             fixed: None,
         });
         placed.push(Placed {
+            mirrored_x: false,
             id: 0,
             x,
             y,

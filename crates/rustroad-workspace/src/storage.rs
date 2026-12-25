@@ -227,6 +227,8 @@ impl Held {
 /// Write large arrays separately and serialize only their immutable references.
 pub(crate) fn serialize(metadata: &mut Metadata, directory: &Path) -> Result<Vec<u8>> {
     metadata.tables = None;
+    metadata.payload_version = Some(metadata.format_version);
+    metadata.format_version = 7;
     if metadata.design.cells.len() <= 100_000 {
         return crate::serialize_bounded(metadata);
     }
@@ -282,7 +284,7 @@ fn spill(metadata: &mut Metadata, directory: &Path) -> Result<Vec<u8>> {
             file: FILE.into(),
             bytes: w.bytes,
             sha256: format!("{:x}", w.hash.finalize()),
-            logical_version: metadata.format_version,
+            logical_version: metadata.payload_version.unwrap_or(metadata.format_version),
         });
         metadata.format_version = 7;
         crate::serialize_bounded(metadata)
@@ -294,10 +296,24 @@ fn spill(metadata: &mut Metadata, directory: &Path) -> Result<Vec<u8>> {
 /// Restore vectors after validating the file identity and all framing bounds.
 pub(crate) fn restore(metadata: &mut Metadata, directory: &Path, limits: &Limits) -> Result<u32> {
     if metadata.format_version != 7 {
-        if metadata.tables.is_some() {
-            return Err(invalid("side tables require workspace schema 7"));
+        if metadata.tables.is_some() || metadata.payload_version.is_some() {
+            return Err(invalid(
+                "side tables and versioned payloads require workspace schema 7",
+            ));
         }
         return Ok(metadata.format_version);
+    }
+    if let Some(logical) = metadata.payload_version {
+        if !(1..=6).contains(&logical) {
+            return Err(invalid("invalid schema 7 payload version"));
+        }
+        match &metadata.tables {
+            None => return Ok(logical),
+            Some(table) if table.logical_version != logical => {
+                return Err(invalid("side-table payload version mismatch"));
+            }
+            _ => {}
+        }
     }
     let table = metadata
         .tables
@@ -457,6 +473,9 @@ pub(crate) fn restore(metadata: &mut Metadata, directory: &Path, limits: &Limits
 
 pub(crate) fn logical_version(metadata: &Metadata) -> Result<u32> {
     if metadata.format_version == 7 {
+        if let Some(logical) = metadata.payload_version {
+            return Ok(logical);
+        }
         metadata
             .tables
             .as_ref()
@@ -487,6 +506,7 @@ mod tests {
             dir,
             Metadata {
                 tables: None,
+                payload_version: None,
                 format_version: 1,
                 revision: "rev1".into(),
                 parent_revision: "rev0".into(),

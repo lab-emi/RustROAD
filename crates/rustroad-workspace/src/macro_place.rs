@@ -132,11 +132,11 @@ fn allowed_orientations(sym: &[String]) -> Vec<Orientation> {
         return vec![Orientation::N, Orientation::FS];
     }
     let has_x = sym.iter().any(|s| s.eq_ignore_ascii_case("X"));
-    if has_x {
-        vec![Orientation::N, Orientation::FS]
-    } else {
-        vec![Orientation::N]
-    }
+    let has_y = sym.iter().any(|s| s.eq_ignore_ascii_case("Y"));
+    Orientation::ALL
+        .into_iter()
+        .filter(|o| (!o.is_flipped_y() || has_x) && (!o.is_mirrored_x() || has_y))
+        .collect()
 }
 
 fn pin_center_offset(master: &Master, terminal: usize) -> [i64; 2] {

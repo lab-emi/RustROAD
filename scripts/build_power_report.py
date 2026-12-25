@@ -20,7 +20,7 @@ def drawing(layout):
     parts = [f'<svg viewBox="{x0} {y0} {x1-x0} {height}" role="img" aria-label="独立 OpenDB 读回的放置和供电布局"><g transform="translate(0 {y0+y1}) scale(1 -1)">']
     parts.append(f'<rect x="{x0}" y="{y0}" width="{x1-x0}" height="{height}" fill="#101a20"/>')
     for cell in layout["cells"]:
-        color = "#345159" if cell["role"] == "filler" else "#efbf70" if cell["role"] == "tie" else "#72cfbb" if cell["orientation"] in ("R0", "N") else "#81aee5"
+        color = "#345159" if cell["role"] == "filler" else "#efbf70" if cell["role"] == "tie" else "#72cfbb" if cell["orientation"] in ("R0", "N", "MY", "FN") else "#81aee5"
         x, y, w, h = (int(cell[k]) for k in ("x", "y", "width", "height"))
         parts.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="{color}" stroke="#101a20" stroke-width="{max(1,height//450)}"><title>{html.escape(cell["name"]+" / "+cell["orientation"])}</title></rect>')
     for wire in layout["wires"]:
@@ -55,10 +55,10 @@ def main():
 <p class="lead">在真实 Sky130、GF180 数据上完成边界 I/O 放置、常量 tie-cell 插入、filler 补齐、N/FS 行翻转，以及水平电源轨—固定 VIA—垂直供电主干的生成与独立校验。</p>
 <p class="notice">当前检查的是<strong>主金属供电网络和物理准备</strong>。体偏置引脚已逻辑连接，但井/衬底接触、tap cell、闩锁效应、DRC/LVS、IR/EM 仍未签核。CTS、信号布线和寄生提取仍是后续阶段。</p>
 <div class="stats"><div class="card"><div class="big">65 + 2</div>普通测试与真实 LEF 专测通过<br><span class="muted">另有双 PDK 外部语义/几何/时序 oracle</span></div><div class="card"><div class="big">每网 1 个连通分量</div>VDD 与 VSS 独立连通，无检测到的金属短接<br><span class="muted">连接按实际 OpenDB 线段与 VIA 几何检查</span></div></div>
-<h2>独立读回的真实布局</h2><p class="muted">绿色/蓝色表示 N/FS 逻辑单元，灰色为 filler，金色为 tie cell；红/蓝细线为 VDD/VSS，淡黄色为 I/O。图形由 OpenDB 读回数据生成，不是已完成的 GUI；多层投影中的交叉不等于电气连接。</p><div class="scenes">__SCENES__</div>
-<h2>双 PDK 结果</h2><div class="scroll"><table><thead><tr><th>工艺</th><th>物理单元</th><th>新增 tie</th><th>filler</th><th>FS 单元</th><th>PG 引脚</th><th>VDD 分量</th><th>VSS 分量</th></tr></thead><tbody>__ROWS__</tbody></table></div>
+<h2>独立读回的真实布局</h2><p class="muted">绿色/蓝色表示 N、FN 和 FS、S 两组逻辑单元，灰色为 filler，金色为 tie cell；红/蓝细线为 VDD/VSS，淡黄色为 I/O。图形由 OpenDB 读回数据生成，不是已完成的 GUI；多层投影中的交叉不等于电气连接。</p><div class="scenes">__SCENES__</div>
+<h2>双 PDK 结果</h2><div class="scroll"><table><thead><tr><th>工艺</th><th>物理单元</th><th>新增 tie</th><th>filler</th><th>FS、S 单元</th><th>PG 引脚</th><th>VDD 分量</th><th>VSS 分量</th></tr></thead><tbody>__ROWS__</tbody></table></div>
 <p>每套工艺均有 20 个信号 I/O 和 2 个供电端口，全部具有固定物理矩形。8 行主电源轨的原生 pin 矩形连续，邻行共享边界极性一致。供电系统含水平轨、分别属于 VDD/VSS 的两条垂直主干及固定 VIA，导出的带电源 Verilog 与 OpenDB 完整端点分区一致。</p>
-<details open><summary>哪些错误被验证器检出</summary><ul><li>相邻行电源极性错误。</li><li>删去 filler 后，原生单元电源轨形成缺口。</li><li>切断垂直主干，供电网络分裂。</li><li>引入 VDD/VSS 金属短接。</li><li>把 I/O 从芯片边界移入内部。</li></ul><p>验证器从独立的 OpenDB 矩形、实际 VIA 和 N/FS 坐标出发，使用有上限的几何连通检查；没有把 RustROAD 自己的通过标记当作 oracle。</p></details>
+<details open><summary>哪些错误被验证器检出</summary><ul><li>相邻行电源极性错误。</li><li>删去 filler 后，原生单元电源轨形成缺口。</li><li>切断垂直主干，供电网络分裂。</li><li>引入 VDD/VSS 金属短接。</li><li>把 I/O 从芯片边界移入内部。</li></ul><p>验证器从独立的 OpenDB 矩形、实际 VIA 和 N/FS/FN/S 坐标出发，使用有上限的几何连通检查；没有把 RustROAD 自己的通过标记当作 oracle。</p></details>
 <h2>逻辑和时序仍有独立校验</h2><p>原生与 Yosys CEC、每套工艺 512 组仿真向量均通过。tie 高低输出由真实 Liberty 的函数和反向错误控制确认。普通 Verilog 导出保留逻辑接口，供电版导出保留 filler、PG 端口和引脚。</p><ul>__TIMING__</ul>
 <p>时序采用理想线网、理想时钟，容差 <code>0.001 ns</code>；常量端点的覆盖限制没有被改写为零。增量检查为无修改更新，尚不代表完成实际 ECO 或寄生参数时序验证。</p>
 <details><summary>实现、资源和收据</summary><p>所有权威几何为 i64 DBU。I/O、常量展开、filler、轨道区间和生成线段都有硬上限。版本 3 快照在原有连接表之外增加 <code>physical.rbin</code>；重新打开时重建并核对物理状态。写入仍由锁与 <code>--base-rev</code> 保护。</p>

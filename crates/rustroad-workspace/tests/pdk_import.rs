@@ -137,7 +137,7 @@ fn import_place_and_export_preserve_mapped_connections() {
         "rev2"
     );
     let snapshot = read(&fixture.workspace, &placement_limits()).unwrap();
-    assert_eq!(snapshot.metadata().format_version, 2);
+    assert_eq!(snapshot.metadata().payload_version, Some(2));
     let physical = snapshot.metadata().physical.as_ref().unwrap();
     assert_eq!(physical.sources.len(), 4);
     assert!(physical.sources.iter().all(|s| s.sha256.len() == 64));

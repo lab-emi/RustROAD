@@ -123,10 +123,10 @@ impl<'a> Tokens<'a> {
     }
 }
 fn orientation(token: &str) -> Result<(Orientation, bool)> {
-    // Core supports N/FS. Preserve the vertical reflection and rotated footprint.
+    if let Some(o) = Orientation::parse_def(token) {
+        return Ok((o, false));
+    }
     match token {
-        "N" | "FN" => Ok((Orientation::N, false)),
-        "FS" | "S" => Ok((Orientation::FS, false)),
         "E" | "FE" => Ok((Orientation::N, true)),
         "W" | "FW" => Ok((Orientation::FS, true)),
         _ => Err(bad("invalid orientation")),

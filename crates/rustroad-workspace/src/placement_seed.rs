@@ -66,8 +66,18 @@ pub fn from_snapshot(snapshot: &Snapshot) -> Result<PlacementSeed> {
         }
     }
     let mut cells = BTreeMap::new();
+    let mut mirrored_x = std::collections::BTreeSet::new();
     for (cell, placed) in design.cells.iter().zip(snapshot.records()) {
         if !excluded.contains(cell.name.as_str()) {
+            if placed.mirrored_x && cell.fixed.is_none() {
+                encoded = encoded.saturating_add(cell.name.len().saturating_mul(6) + 16);
+                if encoded > MAX_OUTPUT_BYTES {
+                    return Err(Error::Budget(
+                        "placement seed mirrors exceed output limit".into(),
+                    ));
+                }
+                mirrored_x.insert(cell.name.clone());
+            }
             cells.insert(cell.name.clone(), [placed.x, placed.y]);
         }
     }
@@ -133,6 +143,7 @@ pub fn from_snapshot(snapshot: &Snapshot) -> Result<PlacementSeed> {
             "excluded_generated_cells": excluded.len(),
         }),
         cells,
+        mirrored_x,
         clock_sinks,
         regroup,
     };

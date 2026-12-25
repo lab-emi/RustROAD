@@ -968,7 +968,8 @@ fn obstacle_templates(
                     add(g, None)?;
                 }
             }
-            ObstacleTemplate::new(m.size[1], m.pins.len() as u32, shapes).map_err(Into::into)
+            ObstacleTemplate::new(m.size[0], m.size[1], m.pins.len() as u32, shapes)
+                .map_err(Into::into)
         })
         .collect()
 }
@@ -1066,7 +1067,7 @@ fn build_input_impl(
         Ok(())
     };
     let mut classes = Vec::<AccessClass>::new();
-    let mut class_ids = HashMap::<(u32, bool, usize), u32>::new();
+    let mut class_ids = HashMap::new();
     let cfg = bundle
         .config
         .as_ref()
@@ -1141,7 +1142,7 @@ fn build_input_impl(
                     continue;
                 };
                 let (_, r) = rectangle(geometry)?;
-                let r = rustroad_core::transform_rect(r, p.x, p.y, p.height, orientation)?;
+                let r = rustroad_core::transform_rect(r, p.x, p.y, p.width, p.height, orientation)?;
                 if !compact_instances {
                     push(li, r, net, ObstacleOwner::InstancePin(pin_id))?;
                 }
@@ -1156,23 +1157,12 @@ fn build_input_impl(
                 && selected_pin
             {
                 let class = if config.lef_rules && view != GeometryView::Extraction {
-                    let key = (
-                        model.instance_masters[i],
-                        orientation == rustroad_core::Orientation::FS,
-                        ti,
-                    );
+                    let key = (model.instance_masters[i], orientation, ti);
                     let id = match class_ids.get(&key) {
                         Some(id) => *id,
                         None => {
                             let id = classes.len() as u32;
-                            classes.push(access_class(
-                                master,
-                                orientation,
-                                p.height,
-                                ti,
-                                &indices,
-                                &layers,
-                            )?);
+                            classes.push(access_class(master, orientation, ti, &indices, &layers)?);
                             class_ids.insert(key, id);
                             id
                         }
@@ -1206,7 +1196,7 @@ fn build_input_impl(
                 let r = obstruction_rect(master, geometry, &layers[li as usize])?;
                 push(
                     li,
-                    rustroad_core::transform_rect(r, p.x, p.y, p.height, orientation)?,
+                    rustroad_core::transform_rect(r, p.x, p.y, p.width, p.height, orientation)?,
                     None,
                     ObstacleOwner::InstanceObstruction,
                 )?;
@@ -1228,7 +1218,8 @@ fn build_input_impl(
                     if name != cfg.rail_layer {
                         continue;
                     }
-                    let r = rustroad_core::transform_rect(r, p.x, p.y, p.height, orientation)?;
+                    let r =
+                        rustroad_core::transform_rect(r, p.x, p.y, p.width, p.height, orientation)?;
                     let area = |r: &Rect| i128::from(r.ux - r.lx) * i128::from(r.uy - r.ly);
                     if zone.is_none_or(|z| area(&r) > area(&z)) {
                         zone = Some(r);
@@ -1612,7 +1603,6 @@ fn route_qor(
 pub(crate) fn access_class(
     master: &rustroad_core::connectivity::Master,
     orientation: rustroad_core::Orientation,
-    height: i64,
     pin_index: usize,
     indices: &HashMap<&str, u32>,
     layers: &[RouteLayer],
@@ -1631,7 +1621,14 @@ pub(crate) fn access_class(
             } else {
                 rectangle(g)?.1
             };
-            let rect = rustroad_core::transform_rect(r, 0, 0, height, orientation)?;
+            let rect = rustroad_core::transform_rect(
+                r,
+                0,
+                0,
+                master.size[0],
+                master.size[1],
+                orientation,
+            )?;
             let shape = LayerRect { layer: li, rect };
             if own {
                 if layers[li as usize].vertical.is_some() {

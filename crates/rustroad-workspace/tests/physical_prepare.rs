@@ -1364,7 +1364,7 @@ fn constrained_clock_and_routed_snapshot_are_transactional() {
     .unwrap();
     assert_eq!(routed.routed_nets, Some(7));
     let snapshot = read(&f.workspace, &limits()).unwrap();
-    assert_eq!(snapshot.metadata().format_version, 5);
+    assert_eq!(snapshot.metadata().payload_version, Some(5));
     let mut def = Vec::new();
     snapshot.export_def(&mut def).unwrap();
     assert!(String::from_utf8(def).unwrap().contains("\n  NEW M"));
@@ -1403,8 +1403,8 @@ fn constrained_clock_and_routed_snapshot_are_transactional() {
         read(&f.workspace, &limits())
             .unwrap()
             .metadata()
-            .format_version,
-        4
+            .payload_version,
+        Some(4)
     );
 }
 
@@ -1430,7 +1430,7 @@ fn tap_reservations_are_persistent_and_logically_invisible() {
     let first = place(&f.workspace, "rev1", &limits()).unwrap();
     assert_eq!(first.tap_cells, Some(8));
     let s = read(&f.workspace, &limits()).unwrap();
-    assert_eq!(s.metadata().format_version, 4);
+    assert_eq!(s.metadata().payload_version, Some(4));
     assert_eq!(
         s.metadata()
             .physical
@@ -1652,7 +1652,7 @@ fn preparation_roundtrip_covers_ties_fillers_orientations_io_and_supplies() {
     assert_eq!(summary.drc_status, "unchecked");
     let snapshot = read(&f.workspace, &limits()).unwrap();
     let metadata = snapshot.metadata();
-    assert_eq!(metadata.format_version, 3);
+    assert_eq!(metadata.payload_version, Some(3));
     assert_eq!(metadata.design.rows[0].orientation, Orientation::N);
     assert_eq!(metadata.design.rows[1].orientation, Orientation::FS);
     let bundle = metadata.physical.as_ref().unwrap();

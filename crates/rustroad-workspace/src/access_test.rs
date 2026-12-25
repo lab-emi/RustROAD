@@ -4,7 +4,7 @@
 //! target pin on the access layer over an adjacent spacer row. The DEF is for
 //! external foundry-deck checks only; it is never written into the workspace.
 //!
-//! Resource preflight: tests <= masters x 2 orientations x pins (bounded by the
+//! Resource preflight: tests <= masters x 4 orientations x pins (bounded by the
 //! imported master set, here < 64); rows = 2 x tests; every row holds two taps,
 //! one test cell and largest-first fillers. Routing reuses `RouteLimits` from
 //! the routing profile, so its work and memory caps are unchanged.
@@ -119,12 +119,12 @@ pub fn export_access_test(
     let mut tests = Vec::new();
     for name in used {
         let (mi, m) = by_name[name];
-        let orientations: &[Orientation] = if m.symmetry.iter().any(|s| s == "X") {
-            &[Orientation::N, Orientation::FS]
-        } else {
-            &[Orientation::N]
-        };
-        for &o in orientations {
+        for o in Orientation::ALL {
+            if (o.is_flipped_y() && !m.symmetry.iter().any(|s| s == "X"))
+                || (o.is_mirrored_x() && !m.symmetry.iter().any(|s| s == "Y"))
+            {
+                continue;
+            }
             for (pi, pin) in m.pins.iter().enumerate() {
                 if !pin.use_.is_supply() && pin.ports.iter().flatten().any(routable) {
                     tests.push((mi, m, o, pi));
@@ -149,7 +149,7 @@ pub fn export_access_test(
     let mut test_rows = Vec::new();
     for (k, t) in tests.iter().enumerate() {
         let base = 2 * k as i64;
-        let (test_row, spacer_row) = if t.2 == Orientation::N {
+        let (test_row, spacer_row) = if !t.2.is_flipped_y() {
             (base, base + 1)
         } else {
             (base + 1, base)
@@ -177,7 +177,7 @@ pub fn export_access_test(
                     master: t.1,
                     x,
                     y,
-                    orientation: o,
+                    orientation: t.2,
                 });
                 x += t.1.size[0];
             }
@@ -240,7 +240,8 @@ pub fn export_access_test(
                     ux: rect[2],
                     uy: rect[3],
                 };
-                let r = transform_rect(r, cell.x, cell.y, sh, cell.orientation)?;
+                let r =
+                    transform_rect(r, cell.x, cell.y, cell.master.size[0], sh, cell.orientation)?;
                 obstacles.push(Blockage {
                     layer: li,
                     rect: r,
@@ -252,12 +253,12 @@ pub fn export_access_test(
             }
             if let Some(k) = own {
                 let (mi, _, o, _) = tests[k];
-                let key = (mi, o == Orientation::FS, pi);
+                let key = (mi, o, pi);
                 let id = match class_ids.get(&key) {
                     Some(id) => *id,
                     None => {
                         let id = classes.len() as u32;
-                        classes.push(access_class(cell.master, o, sh, pi, &indices, &layers)?);
+                        classes.push(access_class(cell.master, o, pi, &indices, &layers)?);
                         class_ids.insert(key, id);
                         id
                     }
@@ -316,7 +317,14 @@ pub fn export_access_test(
                 };
                 obstacles.push(Blockage {
                     layer: li,
-                    rect: transform_rect(r, cell.x, cell.y, sh, cell.orientation)?,
+                    rect: transform_rect(
+                        r,
+                        cell.x,
+                        cell.y,
+                        cell.master.size[0],
+                        sh,
+                        cell.orientation,
+                    )?,
                     net: None,
                 });
             }
@@ -353,7 +361,7 @@ pub fn export_access_test(
     let names: Vec<String> = input.layers.iter().map(|l| l.name.clone()).collect();
     let via_names: Vec<String> = input.vias.iter().map(|v| v.name.clone()).collect();
     let via_layers: Vec<_> = input.vias.iter().map(|v| (v.lower, v.upper)).collect();
-    let o = |o: Orientation| if o == Orientation::N { "N" } else { "FS" };
+    let o = Orientation::as_def_str;
     writeln!(output, "VERSION 5.8 ;")?;
     writeln!(output, "DIVIDERCHAR \"/\" ;")?;
     writeln!(output, "BUSBITCHARS \"[]\" ;")?;

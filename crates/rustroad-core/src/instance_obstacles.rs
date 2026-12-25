@@ -20,6 +20,7 @@ pub struct TemplateObstacle {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ObstacleTemplate {
+    width: i64,
     height: i64,
     pin_count: u32,
     bounds: Option<Rect>,
@@ -30,8 +31,13 @@ pub struct ObstacleTemplate {
     shape_count: usize,
 }
 impl ObstacleTemplate {
-    pub fn new(height: i64, pin_count: u32, shapes: Vec<TemplateObstacle>) -> Result<Self> {
-        if height <= 0 || shapes.len() > 4_000_000 {
+    pub fn new(
+        width: i64,
+        height: i64,
+        pin_count: u32,
+        shapes: Vec<TemplateObstacle>,
+    ) -> Result<Self> {
+        if width <= 0 || height <= 0 || shapes.len() > 4_000_000 {
             return Err(budget("cell obstacle template size"));
         }
         let shape_count = shapes.len();
@@ -68,6 +74,7 @@ impl ObstacleTemplate {
             }
         }
         Ok(Self {
+            width,
             height,
             pin_count,
             bounds,
@@ -180,46 +187,27 @@ impl InstanceObstacles {
             .get(ordinal)
             .ok_or_else(|| invalid("instance shape ordinal"))?;
         let shape = &master.layers[&layer][local].1;
-        self.placed_shape(cell, master.height, shape)
+        self.placed_shape(cell, master, shape)
     }
 
     #[inline]
     fn placed_shape(
         &self,
         cell: &ObstacleInstance,
-        height: i64,
+        master: &ObstacleTemplate,
         shape: &TemplateObstacle,
     ) -> Result<(Blockage, Option<u32>)> {
         let pin = shape.pin.map(|p| (cell.pin_start + p) as usize);
         let net = pin.map(|p| self.pin_nets[p]).filter(|&n| n != NO_NET);
         let owner = pin.and_then(|p| self.pin_ids.as_ref().map(|ids| ids[p]));
-        let r = shape.rect;
-        let rect = match cell.orientation {
-            Orientation::N => {
-                if let (Some(lx), Some(ly), Some(ux), Some(uy)) = (
-                    r.lx.checked_add(cell.at[0]),
-                    r.ly.checked_add(cell.at[1]),
-                    r.ux.checked_add(cell.at[0]),
-                    r.uy.checked_add(cell.at[1]),
-                ) {
-                    Rect { lx, ly, ux, uy }
-                } else {
-                    transform_rect(r, cell.at[0], cell.at[1], height, cell.orientation)?
-                }
-            }
-            Orientation::FS => {
-                if let (Some(lx), Some(ux), Some(top)) = (
-                    r.lx.checked_add(cell.at[0]),
-                    r.ux.checked_add(cell.at[0]),
-                    cell.at[1].checked_add(height),
-                ) && let (Some(ly), Some(uy)) = (top.checked_sub(r.uy), top.checked_sub(r.ly))
-                {
-                    Rect { lx, ly, ux, uy }
-                } else {
-                    transform_rect(r, cell.at[0], cell.at[1], height, cell.orientation)?
-                }
-            }
-        };
+        let rect = transform_rect(
+            shape.rect,
+            cell.at[0],
+            cell.at[1],
+            master.width,
+            master.height,
+            cell.orientation,
+        )?;
         Ok((
             Blockage {
                 layer: shape.layer,
@@ -244,7 +232,7 @@ impl InstanceObstacles {
         let master = &self.templates[cell.template as usize];
         if let Some(shapes) = master.layer_shapes(layer) {
             for (ordinal, template) in shapes {
-                let (shape, pin) = self.placed_shape(cell, master.height, template)?;
+                let (shape, pin) = self.placed_shape(cell, master, template)?;
                 if !visitor(*ordinal, shape, pin)? {
                     return Ok(false);
                 }
@@ -274,48 +262,31 @@ impl InstanceObstacles {
         let Some(shapes) = master.layer_shapes(layer) else {
             return Ok(true);
         };
-        let local_i64 = (|| -> Option<(i64, i64, i64, i64)> {
-            let lx = query.lx.checked_sub(cell.at[0])?;
-            let ux = query.ux.checked_sub(cell.at[0])?;
-            let (ly, uy) = match cell.orientation {
-                Orientation::N => (
-                    query.ly.checked_sub(cell.at[1])?,
-                    query.uy.checked_sub(cell.at[1])?,
-                ),
-                Orientation::FS => {
-                    let top = cell.at[1].checked_add(master.height)?;
-                    (top.checked_sub(query.uy)?, top.checked_sub(query.ly)?)
-                }
-            };
-            Some((lx, ux, ly, uy))
-        })();
-        if let Some((lx, ux, ly, uy)) = local_i64 {
-            for &(ordinal, ref shape) in shapes {
-                probe()?;
-                let r = shape.rect;
-                if r.lx < ux && lx < r.ux && r.ly < uy && ly < r.uy {
-                    let (shape, pin) = self.placed_shape(cell, master.height, shape)?;
-                    if !visitor(ordinal, shape, pin)? {
-                        return Ok(false);
-                    }
-                }
+        // A reflected axis reverses the query endpoints. Keep the unbounded
+        // inverse in i128 even if the world query spans the entire DBU range.
+        let inverse = |lo: i64, hi: i64, origin: i64, size: i64, flip: bool| {
+            let start = i128::from(origin);
+            if flip {
+                let end = start + i128::from(size);
+                (end - i128::from(hi), end - i128::from(lo))
+            } else {
+                (i128::from(lo) - start, i128::from(hi) - start)
             }
-            return Ok(true);
-        }
-        let (lx, ux) = (
-            i128::from(query.lx) - i128::from(cell.at[0]),
-            i128::from(query.ux) - i128::from(cell.at[0]),
-        );
-        let (ly, uy) = match cell.orientation {
-            Orientation::N => (
-                i128::from(query.ly) - i128::from(cell.at[1]),
-                i128::from(query.uy) - i128::from(cell.at[1]),
-            ),
-            Orientation::FS => (
-                i128::from(master.height) + i128::from(cell.at[1]) - i128::from(query.uy),
-                i128::from(master.height) + i128::from(cell.at[1]) - i128::from(query.ly),
-            ),
         };
+        let (lx, ux) = inverse(
+            query.lx,
+            query.ux,
+            cell.at[0],
+            master.width,
+            cell.orientation.is_mirrored_x(),
+        );
+        let (ly, uy) = inverse(
+            query.ly,
+            query.uy,
+            cell.at[1],
+            master.height,
+            cell.orientation.is_flipped_y(),
+        );
         for &(ordinal, ref shape) in shapes {
             probe()?;
             let r = shape.rect;
@@ -324,7 +295,7 @@ impl InstanceObstacles {
                 && i128::from(r.ly) < uy
                 && ly < i128::from(r.uy)
             {
-                let (shape, pin) = self.placed_shape(cell, master.height, shape)?;
+                let (shape, pin) = self.placed_shape(cell, master, shape)?;
                 if !visitor(ordinal, shape, pin)? {
                     return Ok(false);
                 }
@@ -383,7 +354,16 @@ impl InstanceObstacles {
         let cell = self.instances[index];
         let t = &self.templates[cell.template as usize];
         t.bounds
-            .map(|b| transform_rect(b, cell.at[0], cell.at[1], t.height, cell.orientation))
+            .map(|b| {
+                transform_rect(
+                    b,
+                    cell.at[0],
+                    cell.at[1],
+                    t.width,
+                    t.height,
+                    cell.orientation,
+                )
+            })
             .transpose()
     }
 }
@@ -396,6 +376,7 @@ mod tests {
         let source = InstanceObstacles::new(
             vec![
                 ObstacleTemplate::new(
+                    4,
                     6,
                     1,
                     vec![
@@ -534,6 +515,124 @@ mod tests {
                         .unwrap();
                     assert_eq!(actual, expected);
                     assert_eq!(work, 1);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod orientation_tests {
+    use super::*;
+
+    fn rect(lx: i64, ly: i64, ux: i64, uy: i64) -> Rect {
+        Rect { lx, ly, ux, uy }
+    }
+
+    #[test]
+    fn asymmetric_sky130_a21oi_a2_and_transform_bounds() {
+        // sky130_fd_sc_hd__a21oi_1 A2 li1, 1000 DBU/um.
+        let pin = rect(1445, 995, 1740, 1325);
+        for (i, (token, expected)) in [
+            ("N", rect(1445, 995, 1740, 1325)),
+            ("FS", rect(1445, 1395, 1740, 1725)),
+            ("FN", rect(100, 995, 395, 1325)),
+            ("S", rect(100, 1395, 395, 1725)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let o = Orientation::parse_def(token).unwrap();
+            assert_eq!(o.index(), i);
+            assert_eq!(o.as_def_str(), token);
+            assert_eq!(o.with_mirrored_x(true), Orientation::ALL[i | 2]);
+            assert_eq!(o.with_mirrored_x(false), Orientation::ALL[i & 1]);
+            assert_eq!(transform_rect(pin, 0, 0, 1840, 2720, o).unwrap(), expected);
+        }
+        assert!(Orientation::parse_def("FE").is_none());
+        assert!(transform_rect(pin, 0, 0, 0, 1, Orientation::N).is_err());
+        assert!(transform_rect(pin, 0, 0, 1, -1, Orientation::N).is_err());
+        assert!(transform_rect(rect(3, 0, 1, 2), 0, 0, 1, 1, Orientation::N).is_err());
+        assert!(transform_rect(pin, i64::MAX, 0, 1840, 2720, Orientation::FN).is_err());
+        assert!(transform_rect(rect(8, 0, 10, 2), i64::MAX - 2, 0, 10, 2, Orientation::S).is_ok());
+    }
+
+    #[test]
+    fn visit_near_matches_brute_force_for_both_reflections() {
+        assert!(ObstacleTemplate::new(0, 7, 0, vec![]).is_err());
+        assert!(ObstacleTemplate::new(11, 0, 0, vec![]).is_err());
+        let template = ObstacleTemplate::new(
+            11,
+            7,
+            1,
+            vec![
+                TemplateObstacle {
+                    layer: 0,
+                    rect: rect(1, 2, 4, 3),
+                    pin: Some(0),
+                },
+                TemplateObstacle {
+                    layer: 0,
+                    rect: rect(5, -1, 12, 2),
+                    pin: None,
+                },
+                TemplateObstacle {
+                    layer: 66,
+                    rect: rect(0, 5, 2, 7),
+                    pin: Some(0),
+                },
+            ],
+        )
+        .unwrap();
+        let cells = Orientation::ALL
+            .into_iter()
+            .map(|orientation| ObstacleInstance {
+                template: 0,
+                pin_start: 0,
+                at: [-7, 13],
+                orientation,
+            })
+            .collect();
+        let source = InstanceObstacles::new(vec![template], cells, vec![42])
+            .unwrap()
+            .with_pin_ids(vec![8])
+            .unwrap();
+        for instance in 0..4 {
+            for layer in [0, 66, 2] {
+                for query in (-10..8)
+                    .flat_map(|x| (10..24).map(move |y| rect(x, y, x + 1, y + 1)))
+                    .chain([
+                        rect(i64::MIN, i64::MIN, i64::MAX, i64::MAX),
+                        rect(i64::MAX - 1, 12, i64::MAX, 20),
+                    ])
+                {
+                    let mut expected = Vec::new();
+                    for i in 0..source.shape_count(instance).unwrap() {
+                        let (s, p) = source.shape(instance, i).unwrap();
+                        let r = s.rect;
+                        if s.layer == layer
+                            && r.lx < query.ux
+                            && query.lx < r.ux
+                            && r.ly < query.uy
+                            && query.ly < r.uy
+                        {
+                            expected.push((i, r, s.net, p));
+                        }
+                    }
+                    let mut actual = Vec::new();
+                    source
+                        .visit_near(
+                            instance,
+                            layer,
+                            query,
+                            || Ok(()),
+                            |i, s, p| {
+                                actual.push((i, s.rect, s.net, p));
+                                Ok(true)
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(actual, expected, "{instance} {layer} {query:?}");
                 }
             }
         }

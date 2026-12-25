@@ -8,7 +8,7 @@
 //! Hierarchy: the used PDK cell structures and their reference closure are
 //! copied verbatim (byte-identical) from the PDK cell GDS; each used fixed LEF
 //! VIA becomes one structure `VIA_<name>`; the top structure holds one SREF per
-//! instance (N: none, FS: STRANS x-reflection at y + height), routed wires with
+//! instance (FS/FN reflect, FN/S rotate 180 degrees), routed wires with
 //! DEF semantics (layer default width, half-width end extensions) merged into
 //! maximal collinear runs exactly as `export-def` writes them, routed and
 //! supply via SREFs, same-net routing patches (the DEF routing `RECT`s) on
@@ -904,19 +904,29 @@ pub fn export_snapshot(
     for (i, p) in placed.iter().enumerate() {
         let master = &model.masters[model.instance_masters[i] as usize];
         let what = || format!("instance {}", design.cells[i].name);
-        match rustroad_core::placed_orientation_for(design, &design.cells[i], p)? {
-            Orientation::N => w.sref(&master.name, None, scale.point_lazy([p.x, p.y], what)?)?,
-            Orientation::FS => {
-                let y =
-                    p.y.checked_add(p.height)
-                        .ok_or_else(|| fail("GDS_COORDINATE_RANGE", what()))?;
-                w.sref(
-                    &master.name,
-                    Some(&Strans::reflect_x()),
-                    scale.point_lazy([p.x, y], what)?,
-                )?
-            }
-        }
+        let orientation = rustroad_core::placed_orientation_for(design, &design.cells[i], p)?;
+        let (at, _) = orientation
+            .reference_transform(p)
+            .map_err(|_| fail("GDS_COORDINATE_RANGE", what()))?;
+        let transform = match orientation {
+            Orientation::N => None,
+            Orientation::FS => Some(Strans::reflect_x()),
+            // GDS reflects across X before rotation.
+            Orientation::FN | Orientation::S => Some(Strans {
+                flags: if orientation == Orientation::FN {
+                    Strans::REFLECT_X
+                } else {
+                    0
+                },
+                mag: None,
+                angle: Some(gds::Real8::from_f64(180.0)?),
+            }),
+        };
+        w.sref(
+            &master.name,
+            transform.as_ref(),
+            scale.point_lazy(at, what)?,
+        )?;
         counts.instances += 1;
     }
 

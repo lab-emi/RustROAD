@@ -202,6 +202,10 @@ impl Legalizer {
         let x_max = ax.saturating_add(x_radius);
         let mut best: Option<(u64, i64, i64, Orientation)> = None;
         let mut sites = Vec::new();
+        let mirrored_x = old.is_some_and(|p| p.placed.mirrored_x);
+        if mirrored_x && !master.symmetry.iter().any(|s| s == "Y") {
+            return Ok(None);
+        }
         let flex = master.symmetry.iter().any(|s| s == "X");
         let removed = old.map(|p| self.covered_bins(p.placed));
         for (&y, row) in self
@@ -209,7 +213,7 @@ impl Legalizer {
             .range(ay.saturating_sub(y_radius)..=ay.saturating_add(y_radius))
         {
             let dy = ay.abs_diff(y);
-            if (row.orientation == Orientation::FS && !flex) || best.is_some_and(|b| dy > b.0) {
+            if (row.orientation.is_flipped_y() && !flex) || best.is_some_and(|b| dy > b.0) {
                 continue;
             }
             for &(start, end) in &row.segments {
@@ -229,6 +233,7 @@ impl Legalizer {
                     let score = ax.abs_diff(x1).saturating_add(dy);
                     if best.is_none_or(|b| (score, y, x1) < (b.0, b.1, b.2)) {
                         let p = Placed {
+                            mirrored_x,
                             id: 0,
                             x: x1,
                             y,
@@ -246,9 +251,19 @@ impl Legalizer {
                         }
                         if self.density_fits(p, removed.as_ref()) {
                             if old.is_some() {
-                                best = Some((score, y, x1, row.orientation));
+                                best = Some((
+                                    score,
+                                    y,
+                                    x1,
+                                    row.orientation.with_mirrored_x(mirrored_x),
+                                ));
                             } else {
-                                sites.push((score, y, x1, row.orientation));
+                                sites.push((
+                                    score,
+                                    y,
+                                    x1,
+                                    row.orientation.with_mirrored_x(mirrored_x),
+                                ));
                             }
                         }
                     }
@@ -267,6 +282,7 @@ impl Legalizer {
         }
         Ok(best.map(|(displacement, y, x, orientation)| PlacementEdit {
             placed: Placed {
+                mirrored_x,
                 id: 0,
                 x,
                 y,
@@ -501,6 +517,7 @@ pub(crate) mod tests {
             symmetry: vec!["X".to_owned()],
         };
         let occupied = Placed {
+            mirrored_x: false,
             id: 1,
             x: -3_000,
             y: 0,
@@ -516,6 +533,31 @@ pub(crate) mod tests {
             },
         );
         (legal, master)
+    }
+
+    #[test]
+    fn mirrored_replacement_keeps_x_polarity_on_a_different_row() {
+        let (mut legal, mut master) = fixture();
+        let (mut placed, _) = legal.position("existing").unwrap();
+        placed.mirrored_x = true;
+        legal.apply(
+            "existing",
+            PlacementEdit {
+                placed,
+                orientation: Orientation::FN,
+                displacement: 0,
+            },
+        );
+        let plan = |m: &Master| {
+            legal
+                .plan("existing", m, [-3_000, 2_000], &|_, _, _| Ok(true))
+                .unwrap()
+        };
+        assert!(plan(&master).is_none());
+        master.symmetry.push("Y".into());
+        let change = plan(&master).unwrap();
+        assert_eq!(change.orientation, Orientation::S);
+        assert!(change.placed.mirrored_x);
     }
 
     #[test]

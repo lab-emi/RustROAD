@@ -530,6 +530,7 @@ impl<'a, 'l> Collector<'a, 'l> {
                     crate::gds::rect_of(rect),
                     p.x,
                     p.y,
+                    p.width,
                     p.height,
                     orientation,
                 )?;
