@@ -1047,6 +1047,21 @@ fn committed_tie_fanout_copies_refine_the_mapped_netlist() {
          MACRO FILL CLASS CORE SPACER ; SIZE 1 BY 2 ; SITE s ; END FILL
          END LIBRARY",
         );
+    let cells = cells
+        .replace(
+            "SITE s ;",
+            "SITE s ;
+           PIN VSS DIRECTION INOUT ; USE GROUND ; PORT LAYER M1 ; RECT 0 -0.1 1 0.1 ; END END VSS
+           PIN VDD DIRECTION INOUT ; USE POWER ; PORT LAYER M1 ; RECT 0 1.9 1 2.1 ; END END VDD",
+        )
+        .replace(
+            "USE SIGNAL ; END",
+            "USE SIGNAL ; PORT LAYER M1 ; RECT 0.3 0.4 0.5 0.6 ; END END",
+        )
+        .replace(
+            "USE CLOCK ; END",
+            "USE CLOCK ; PORT LAYER M1 ; RECT 0.6 0.8 0.8 1 ; END END",
+        );
     fs::write(&cell_lef, &cells).unwrap();
     let mut profile = default_profile();
     profile["sources"] = json!([{"role": "cell_lef", "path": cell_lef,
@@ -1056,10 +1071,15 @@ fn committed_tie_fanout_copies_refine_the_mapped_netlist() {
     fs::write(
         &technology_lef,
         "VERSION 5.8 ; UNITS DATABASE MICRONS 1000 ; END UNITS
-         SITE s CLASS CORE ; SIZE 1 BY 2 ; END s
-         LAYER M1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.4 ; WIDTH 0.2 ; END M1
-         LAYER M2 TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 0.4 ; WIDTH 0.2 ; END M2
-         LAYER M3 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.4 ; WIDTH 0.2 ; END M3
+         MANUFACTURINGGRID 0.01 ; SITE s CLASS CORE ; SIZE 1 BY 2 ; END s
+         LAYER M1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.4 ; WIDTH 0.2 ; SPACING 0.2 ; END M1
+         LAYER V1 TYPE CUT ; WIDTH 0.06 ; SPACING 0.06 ; END V1
+         LAYER M2 TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 0.4 ; WIDTH 0.2 ; SPACING 0.2 ; END M2
+         LAYER M3 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.4 ; WIDTH 0.2 ; SPACING 0.2 ; END M3
+         VIA V12 DEFAULT
+           LAYER M1 ; RECT -0.05 -0.05 0.05 0.05 ;
+           LAYER V1 ; RECT -0.03 -0.03 0.03 0.03 ;
+           LAYER M2 ; RECT -0.05 -0.05 0.05 0.05 ; END V12
          END LIBRARY",
     )
     .unwrap();
@@ -1101,6 +1121,7 @@ fn committed_tie_fanout_copies_refine_the_mapped_netlist() {
         Some(&config),
     )
     .unwrap();
+    rustroad_workspace::place(&workspace, "rev1", &limits).unwrap();
     let mut timed = Vec::new();
     rustroad_workspace::read(&workspace, &limits)
         .unwrap()

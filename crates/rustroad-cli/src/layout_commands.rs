@@ -56,6 +56,9 @@ pub(crate) struct FillArgs {
     macro_lefs: Vec<PathBuf>,
     #[arg(long)]
     out_def_fills: Option<PathBuf>,
+    /// Also merge the fill section into a new copy of the input DEF.
+    #[arg(long, requires = "input_def")]
+    out_filled_def: Option<PathBuf>,
     #[arg(long)]
     top: Option<String>,
     #[arg(long, value_enum, default_value_t = TargetMode::Refuse)]
@@ -216,6 +219,7 @@ impl LayoutCommand {
                         input_def: args.input_def,
                         macro_lefs: args.macro_lefs,
                         out_def_fills: args.out_def_fills,
+                        out_filled_def: args.out_filled_def,
                         top: args.top,
                         below_target: match args.below_target {
                             TargetMode::Refuse => BelowTarget::Refuse,

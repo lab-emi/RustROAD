@@ -1854,6 +1854,7 @@ fn shared_constant_sources_are_replicated_with_bounded_fanout() {
     let logic = "module chip(input a,output y,output h,output l); wire k; assign k=1'b1; BUF b0(.A(k),.Y(y)); BUF b1(.A(k),.Y(h)); BUF b2(.A(a),.Y(l)); endmodule";
     let f = Fixture::new(logic, &cfg);
     f.import().expect("shared constant should be replicated");
+    place(&f.workspace, "rev1", &limits()).unwrap();
     let snapshot = read(&f.workspace, &limits()).unwrap();
     let bundle = snapshot.metadata().physical.as_ref().unwrap();
     assert_eq!(bundle.ties.as_ref().unwrap().new_cells, 2);
@@ -1890,6 +1891,7 @@ fn in_place_constant_sources_are_included_in_fanout_repair() {
         &cfg,
     );
     f.import().expect("existing source must be replicated");
+    place(&f.workspace, "rev1", &limits()).unwrap();
     let snapshot = read(&f.workspace, &limits()).unwrap();
     let bundle = snapshot.metadata().physical.as_ref().unwrap();
     assert_eq!(bundle.ties.as_ref().unwrap().new_cells, 1);
@@ -2964,4 +2966,32 @@ fn automatic_io_replays_as_one_fixed_pass_after_instance_shuffle() {
     assert_eq!(report.work, single.work + report.io_pass.unwrap().work);
     assert_eq!(report.hpwl_dbu, single.hpwl_dbu);
     assert_eq!(replay, definition);
+}
+
+#[test]
+fn legal_tie_copies_and_their_sink_groups_survive_reversed_instance_order() {
+    let mut cfg = config();
+    cfg.placer = Some(Default::default());
+    cfg.max_tie_fanout = 2;
+    let solve = |order: [usize; 4]| {
+        let mut verilog = String::from(
+            "module chip(output a,output b,output c,output d); wire k; HI source(.Y(k)); ",
+        );
+        for i in order {
+            let output = ["a", "b", "c", "d"][i];
+            verilog.push_str(&format!("BUF b{i}(.A(k),.Y({output})); "));
+        }
+        verilog.push_str("endmodule");
+        let f = Fixture::new(&verilog, &cfg);
+        f.import().unwrap();
+        place(&f.workspace, "rev1", &limits()).unwrap();
+        let snapshot = read(&f.workspace, &limits()).unwrap();
+        let bundle = snapshot.metadata().physical.as_ref().unwrap();
+        assert_eq!(bundle.ties.as_ref().unwrap().new_cells, 1);
+        let mut bytes = Vec::new();
+        snapshot.export_def(&mut bytes).unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("rr_tie_copy_"));
+        bytes
+    };
+    assert_eq!(solve([0, 1, 2, 3]), solve([3, 2, 1, 0]));
 }

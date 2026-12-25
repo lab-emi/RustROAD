@@ -44,6 +44,33 @@ impl Planner<'_> {
         }
     }
 
+    fn isolate_output(
+        &self,
+        net: NetId,
+        at: [i64; 2],
+        v: &Variant,
+        (inst, wire): (String, String),
+        target: Target,
+    ) -> Proposal {
+        let label = self.view.nl.net_label(net);
+        Proposal {
+            edit: Edit::InsertBuffer {
+                net: label.clone(),
+                cell: v.name.clone(),
+                instance: inst.clone(),
+                net_out: wire,
+                sinks: vec![Sink::Port { port: label }],
+            },
+            place: Some(PlaceAt {
+                instance: inst,
+                master: v.name.clone(),
+                anchor: cell_origin(at, &self.model.masters[&v.name]),
+            }),
+            kind: Kind::Buffer,
+            target,
+        }
+    }
+
     fn buffer_input_pin(&self, master_name: &str) -> Option<&str> {
         self.model
             .masters
@@ -273,8 +300,44 @@ impl Planner<'_> {
                 }
             }
         }
+        let drives = self.drives(&all_buffers);
         for (_, net) in nets {
             let sinks = self.sinks(net);
+            // Sink pins exclude the boundary contact. Buffering only the
+            // internal loads of a long output leaves the entire external
+            // branch and its load on the original gate.
+            if self.allow_new_cell
+                && budget > 0
+                && !saturated.contains(&net)
+                && !sinks.is_empty()
+                && let Some(ports) = self.model.ports.get(&net)
+                && let Some(driver) = self.driver(net)
+                && self.model.can_rewire(driver)
+                && self.editable(pin_info(self.view.nl, driver).instance)
+                && let Some(at) = self.driver_location(net)
+                && let Some(index) = output_drive(ports, at, self.wire_rate(), &drives)
+                && ports[0].at.is_some_and(|p| {
+                    let span = distance(p, at) as f64;
+                    let max_cap = self
+                        .families
+                        .family(pin_info(self.view.nl, driver).cell)
+                        .and_then(|(f, rank)| f.variants[rank].max_cap)
+                        .unwrap_or(nom_cap);
+                    span * inv_dbu >= 145.0 && span * self.wire_rate() > 0.50 * max_cap
+                })
+                && slew.get(&net).copied().unwrap_or_default() > 0.75 * self.limits.slew_derate
+            {
+                let names = self.fresh_name_pair(&mut existing_nets, sequence);
+                budget -= 1;
+                proposals.push(self.isolate_output(
+                    net,
+                    at,
+                    all_buffers[index],
+                    names,
+                    Target::LongWire,
+                ));
+                continue;
+            }
             if sinks.is_empty() {
                 continue;
             }
@@ -364,7 +427,10 @@ impl Planner<'_> {
                 .unwrap_or(nom_cap);
             // Short low-fanout wires have negligible post-route coupling overhead
             // relative to pre-route STA, which already verified exact Liberty cap/slew.
-            let slew_ratio = slew.get(&net).copied().unwrap_or_default() / 0.75;
+            // Reserve margin for the routed detour and floating fill only
+            // when sizing the guard, never by relaxing a reported limit.
+            let slew_ratio =
+                slew.get(&net).copied().unwrap_or_default() / (0.75 * self.limits.slew_derate);
             let flat_cap_lib = cur_cap >= 0.20;
             if slew_ratio <= 1.0
                 && sinks.len() < 4
@@ -397,12 +463,22 @@ impl Planner<'_> {
             } else {
                 0.62
             };
-            if slew_ratio <= 1.0 && est_cap_pf <= safe_fraction * cur_cap {
+            // Long point-to-point routes from stacked gates have little
+            // margin for a detour or an antenna diode. When the estimated
+            // load consumes half the driver's capacitance budget, splitting
+            // the wire also protects a driver with no stronger variant.
+            let isolate = est_cap_pf >= 0.50 * cur_cap
+                && input_count >= 3
+                && sinks.len() == 1
+                && span_um >= 145.0
+                && family_info.is_some_and(|(f, _)| !f.sequential);
+            if !isolate && slew_ratio <= 1.0 && est_cap_pf <= safe_fraction * cur_cap {
                 continue;
             }
             let needed_cap = est_cap_pf / safe_fraction;
 
-            if let Some((family, rank)) = family_info
+            if !isolate
+                && let Some((family, rank)) = family_info
                 && let Some(up_v) = family.variants[rank + 1..].iter().find(|v| {
                     v.max_cap.is_some_and(|c| c >= needed_cap)
                         && v.drive
@@ -481,8 +557,15 @@ impl Planner<'_> {
         })
     }
 
-    fn drv_entries(&self) -> Option<Vec<DrvEntry>> {
-        let mut list: Vec<_> = self.checks.drvs.iter().collect();
+    fn drv_entries(&self, reserve: f64) -> Option<Vec<DrvEntry>> {
+        // Margin is a sizing objective. Compute it from the propagated
+        // transition at each corner without changing the SDC, Liberty
+        // limits or the hard violations used in acceptance and reporting.
+        let mut demand = self.checks.drvs.clone();
+        if reserve < 1.0 {
+            demand.extend(&self.checks.slew_goals);
+        }
+        let mut list: Vec<_> = demand.iter().collect();
         if list.is_empty() {
             return None;
         }
@@ -508,6 +591,8 @@ impl Planner<'_> {
                 }
             }
         }
+        // If a non-editable upstream transition stays slow, its downstream
+        // drivers must still be considered on the next repair pass.
         for (&key, _) in list {
             let Some(net) = self.net_of(key.1) else {
                 continue;
@@ -522,9 +607,13 @@ impl Planner<'_> {
                 && let Ok(inst) = self.view.nl.instance(pin.inst)
                 && inst.connected.iter().any(|&p| {
                     pin_info(self.view.nl, p).direction == PinDir::Input
-                        && self
-                            .net_of(SessionNodeKey::Pin(p))
-                            .is_some_and(|n| slow.contains(&(key.0, n)))
+                        && self.net_of(SessionNodeKey::Pin(p)).is_some_and(|n| {
+                            slow.contains(&(key.0, n))
+                                && self.data_net(n)
+                                && self.driver(n).is_some_and(|pin| {
+                                    self.editable(pin_info(self.view.nl, pin).instance)
+                                })
+                        })
                 })
             {
                 continue;
@@ -544,7 +633,14 @@ impl Planner<'_> {
         max_new_cells: usize,
         guarded: bool,
     ) -> Vec<ProposalBatch> {
-        let Some(net_entries) = self.drv_entries() else {
+        // Resolve remaining hard violations after the wire pass before
+        // consuming legal sites for purely preventive sizing.
+        let reserve = if guarded && !self.checks.drvs.is_empty() {
+            1.0
+        } else {
+            self.limits.slew_derate
+        };
+        let Some(net_entries) = self.drv_entries(reserve) else {
             return Vec::new();
         };
         let variants = self.buffer_variants(Target::Drv(net_entries[0].0), 0.);
@@ -564,14 +660,18 @@ impl Planner<'_> {
         let mut loads: FxHashMap<NetId, Demand> = Default::default();
         for corner in self.view.corners {
             for row in &corner.limits.rows {
-                if row.slack >= 0.0 || !row.kind.is_drv() {
+                let slew_limit = row.limit * reserve;
+                if !row.kind.is_drv()
+                    || (row.slack >= 0.0
+                        && (row.kind != LimitKind::MaxTransition || row.value <= slew_limit))
+                {
                     continue;
                 }
                 if let Some(net) = self.net_of(self.view.keys[row.node.index()]) {
                     let demand = loads.entry(net).or_default();
                     match row.kind {
                         LimitKind::MaxTransition if row.limit > 0.0 => {
-                            demand.slew_ratio = demand.slew_ratio.max(row.value / row.limit)
+                            demand.slew_ratio = demand.slew_ratio.max(row.value / slew_limit)
                         }
                         LimitKind::MaxCapacitance => demand.cap_pf = demand.cap_pf.max(row.value),
                         LimitKind::MaxFanout => demand.fanout = demand.fanout.max(row.value),
@@ -631,26 +731,9 @@ impl Planner<'_> {
                 && let Some(index) =
                     output_drive(ports, at, self.wire_rate(), &self.drives(&variants))
             {
-                let v = variants[index];
-                let (inst, wire) = self.fresh_name_pair(&mut existing_nets, sequence);
+                let names = self.fresh_name_pair(&mut existing_nets, sequence);
                 budget -= 1;
-                let label = self.view.nl.net_label(net);
-                combined.push(Proposal {
-                    edit: Edit::InsertBuffer {
-                        net: label.clone(),
-                        cell: v.name.clone(),
-                        instance: inst.clone(),
-                        net_out: wire,
-                        sinks: vec![Sink::Port { port: label }],
-                    },
-                    place: Some(PlaceAt {
-                        instance: inst,
-                        master: v.name.clone(),
-                        anchor: cell_origin(at, &self.model.masters[&v.name]),
-                    }),
-                    kind: Kind::Buffer,
-                    target,
-                });
+                combined.push(self.isolate_output(net, at, variants[index], names, target));
                 continue;
             }
             // Buffer a low-fanout primary-port or already-max-size cap/slew net only
@@ -703,7 +786,7 @@ impl Planner<'_> {
         sequence: &mut usize,
         max_new_cells: usize,
     ) -> Vec<ProposalBatch> {
-        let Some(net_entries) = self.drv_entries() else {
+        let Some(net_entries) = self.drv_entries(1.0) else {
             return Vec::new();
         };
         let variants = self.buffer_variants(Target::Drv(net_entries[0].0), 0.);

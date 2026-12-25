@@ -29,6 +29,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
+/// Order sinks on a common Hilbert grid. The last two keys are logical
+/// names, never indices into an imported instance or pin table.
+pub(crate) fn spatial_order(points: &[[i64; 2]], names: &[(&str, &str)]) -> Vec<usize> {
+    let keys = crate::clock::hilbert_keys(points);
+    let mut order: Vec<_> = (0..points.len()).collect();
+    order.sort_unstable_by_key(|&i| (keys[i], points[i], names[i]));
+    order
+}
+
 pub(crate) const TIE_COPY_PREFIX: &str = "rr_tie_copy_";
 pub(crate) const TIE_COPY_NET_PREFIX: &str = "rr_tie_copy_net_";
 
@@ -944,6 +953,34 @@ pub fn materialize_constants_owned_with_buses(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spatial_clusters_and_centroids_are_independent_of_input_order() {
+        let points = [[90, 10], [2, 1], [90, 11], [3, 1], [90, 10], [2, 1]];
+        let pins = [
+            ("a", "D"),
+            ("b", "D"),
+            ("c", "D"),
+            ("d", "D"),
+            ("a", "A"),
+            ("b", "A"),
+        ];
+        let clusters = |indices: &[usize]| {
+            let xy = indices.iter().map(|&i| points[i]).collect::<Vec<_>>();
+            let names = indices.iter().map(|&i| pins[i]).collect::<Vec<_>>();
+            super::spatial_order(&xy, &names)
+                .chunks(3)
+                .map(|g| {
+                    let centre = [0, 1].map(|d| g.iter().map(|&i| xy[i][d]).sum::<i64>() / 3);
+                    (centre, g.iter().map(|&i| names[i]).collect::<Vec<_>>())
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = clusters(&[0, 1, 2, 3, 4, 5]);
+        assert_eq!(expected, clusters(&[5, 4, 3, 2, 1, 0]));
+        assert_eq!(expected, clusters(&[2, 5, 3, 0, 1, 4]));
+        assert!(expected.iter().all(|(p, _)| p[0] == 2 || p[0] == 90));
+    }
+
     use super::*;
     fn parse(s: &str) -> verilog::Netlist {
         verilog::parse_verilog(s, &verilog::VerilogLimits::default()).unwrap()

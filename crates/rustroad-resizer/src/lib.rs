@@ -99,6 +99,8 @@ pub struct ResizerLimits {
     pub long_wire_sites: u32,
     /// Conservative routed wire load used by the DRV guard, in fF/um.
     pub long_wire_cap_ff_per_um: f64,
+    /// Fraction of the SDC transition limit used only for pre-route repair.
+    pub slew_derate: f64,
     pub max_row_work: usize,
     pub max_drv_rows: usize,
     pub max_timing_bytes: u64,
@@ -123,6 +125,7 @@ impl Default for ResizerLimits {
             max_displacement_rows: 36,
             long_wire_sites: 32,
             long_wire_cap_ff_per_um: 0.50,
+            slew_derate: 1.0,
             max_row_work: 64_000_000,
             max_drv_rows: 1_000_000,
             max_timing_bytes: 16 << 30,
@@ -138,6 +141,7 @@ impl ResizerLimits {
             || !(1..=65_536).contains(&self.max_path_depth)
             || self.max_new_cells > 250_000
             || self.max_depth > 64
+            || !(0.0 < self.slew_derate && self.slew_derate <= 1.0)
             || self.post_resize_detail_passes > 16
             || !(0.0..=100.0).contains(&self.max_density_pct)
             || self.max_density_pct == 0.0
@@ -302,7 +306,14 @@ pub fn resize_with_device(
             _ => None,
         })
         .fold(f64::INFINITY, f64::min);
-    let families = family::Families::with_slew(&libs, &masters, dont_use, slew_ns);
+    // Keep the signoff limits intact. A pre-route margin changes buffer
+    // load estimates, never which endpoints fail the timing checks.
+    let families = family::Families::with_slew(
+        &libs,
+        &masters,
+        dont_use,
+        slew_ns * request.limits.slew_derate,
+    );
     let design = &metadata.design;
     let legal = legalize::Legalizer::new(design, bundle, snapshot.records(), &request.limits)?;
     let rates = rc::WireModel::new(
@@ -408,7 +419,8 @@ pub fn resize_with_device(
                 )?;
                 let view = timing.view();
                 Ok((
-                    session::Checks::new(view.keys, view.corners)?.corners,
+                    session::Checks::new(view.keys, view.corners, request.limits.slew_derate)?
+                        .corners,
                     timing.forward_nodes(),
                 ))
             };

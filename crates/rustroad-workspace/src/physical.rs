@@ -831,19 +831,29 @@ fn known_tie_bindings(bundle: &PhysicalBundle) -> Result<Vec<crate::ties::TieBin
     Ok(bindings)
 }
 
-/// Clone only the constant sources already identified by the tie pass. Each
-/// scalar sink moves to an identical source once the physical fanout is full.
-pub(super) fn distribute_ties(
+/// External ports need separate identities at import. Defer the physical
+/// fanout split until sink coordinates have been legalized.
+pub(super) fn separate_tie_ports(
     design: &mut Design,
     bundle: &mut PhysicalBundle,
     limits: &Limits,
 ) -> Result<()> {
-    let all_bindings = known_tie_bindings(bundle)?;
+    split_ties(design, bundle, limits, None).map(|_| ())
+}
+
+fn split_ties(
+    design: &mut Design,
+    bundle: &mut PhysicalBundle,
+    limits: &Limits,
+    placed: Option<&[Placed]>,
+) -> Result<Vec<[i64; 2]>> {
+    let mut all_bindings = known_tie_bindings(bundle)?;
+    all_bindings.sort_unstable_by(|a, b| (&a.instance, &a.pin).cmp(&(&b.instance, &b.pin)));
     let (Some(cfg), Some(report)) = (&bundle.config, &mut bundle.ties) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     if all_bindings.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let model = &bundle.connectivity;
     if model.pins.len() > limits.max_cells.saturating_mul(16) {
@@ -1016,6 +1026,7 @@ pub(super) fn distribute_ties(
             }
         }
     }
+    let mut centroids = HashMap::<String, [i128; 3]>::new();
     let mut loads = model
         .pins
         .iter()
@@ -1026,26 +1037,29 @@ pub(super) fn distribute_ties(
             Some((instance, terminal, *net_groups.get(&pin.net?)?))
         })
         .collect::<Vec<_>>();
-    if cfg.placer.is_some() {
-        // Before splitting constants, use data-path distance. Traversing
-        // the unsplit ties or the clock would collapse unrelated registers
-        // into one group. The placer later traverses all signal nets.
-        let clock = cfg.clock.as_ref().and_then(|clock| {
-            model.pins.iter().find_map(|pin| match pin.owner {
-                PinOwner::Port { port, .. } if model.ports[port as usize].name == clock.port => {
-                    pin.net
-                }
-                _ => None,
+    if let Some(placed) = placed {
+        let points: Vec<_> = loads
+            .iter()
+            .map(|&(i, _, _)| {
+                let p = placed[i as usize];
+                [p.x + p.width / 2, p.y + p.height / 2]
             })
-        });
-        let depth = canonical::signal_depth(model, |net| {
-            Some(net) == clock || net_groups.contains_key(&net)
-        })?;
-        loads.sort_unstable_by_key(|&(instance, terminal, _)| {
-            let i = instance as usize;
-            (depth[i], design.cells[i].name.as_str(), terminal)
-        });
+            .collect();
+        let names: Vec<_> = loads
+            .iter()
+            .map(|&(i, t, _)| {
+                let m = &model.masters[model.instance_masters[i as usize] as usize];
+                (
+                    design.cells[i as usize].name.as_str(),
+                    m.pins[t as usize].name.as_str(),
+                )
+            })
+            .collect();
+        let mut order = crate::ties::spatial_order(&points, &names);
+        order.sort_by_key(|&i| loads[i].2);
+        loads = order.into_iter().map(|i| loads[i]).collect();
     }
+    let mut pending = 0usize;
     for (instance, terminal, group) in loads {
         let spec = &model.masters[model.instance_masters[instance as usize] as usize].pins
             [terminal as usize];
@@ -1053,8 +1067,21 @@ pub(super) fn distribute_ties(
             continue;
         }
         let group = &mut groups[group];
+        let Some(placed) = placed else {
+            if group.used == cfg.max_tie_fanout {
+                pending += 1;
+                group.used = 0;
+            }
+            group.used += 1;
+            continue;
+        };
         advance(group)?;
         if group.active != group.binding.net {
+            let p = placed[instance as usize];
+            let sum = centroids.entry(group.active.clone()).or_default();
+            sum[0] += i128::from(p.x + p.width / 2);
+            sum[1] += i128::from(p.y + p.height / 2);
+            sum[2] += 1;
             declarations.insert(group.active.clone(), None);
             crate::connections::replace_pin(
                 &mut bundle.netlist.instances[instance as usize],
@@ -1067,8 +1094,22 @@ pub(super) fn distribute_ties(
         group.used += 1;
     }
     let added = additions.len();
+    if existing_added + added + pending > cfg.max_added_cells
+        || existing_cells + added + pending > limits.max_cells
+    {
+        return Err(Error::Budget(
+            "tie fanout distribution added-cell limit".into(),
+        ));
+    }
+    let mut targets = Vec::with_capacity(added);
     for (cell, binding, master) in additions {
         let size = model.masters[master as usize].size;
+        if let Some([x, y, count]) = centroids.get(&binding.net).copied() {
+            targets.push([
+                (x / count) as i64 - size[0] / 2,
+                (y / count) as i64 - size[1] / 2,
+            ]);
+        }
         design.cells.push(Cell {
             fixed: None,
             name: cell.name.clone(),
@@ -1100,7 +1141,91 @@ pub(super) fn distribute_ties(
     if added != 0 {
         relink(bundle)?;
     }
-    Ok(())
+    Ok(targets)
+}
+
+/// Search every free row interval for the nearest site to the cluster
+/// centroid. The intervals already exclude fixed macros, reserved taps,
+/// supply keepouts and user blockages. Subtract the actual legalized cells
+/// once and split the winning interval on each insertion.
+fn distribute_ties(
+    design: &mut Design,
+    bundle: &mut PhysicalBundle,
+    placed: &mut Vec<Placed>,
+    limits: &Limits,
+    supply: &SupplyGrid,
+    gap: i64,
+) -> Result<usize> {
+    let start = placed.len();
+    let targets = split_ties(design, bundle, limits, Some(placed))?;
+    if design.cells.len() != start + targets.len() {
+        return Err(Error::Invalid("missing spatial tie target".into()));
+    }
+    if targets.is_empty() {
+        return Ok(0);
+    }
+    let mut by_row: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
+    for (p, c) in placed.iter().zip(&design.cells) {
+        if c.fixed.is_none() {
+            by_row
+                .entry(p.y)
+                .or_default()
+                .push((p.x - gap, p.x + p.width + gap));
+        }
+    }
+    for row in by_row.values_mut() {
+        row.sort_unstable();
+    }
+    let mut free = Vec::new();
+    for iv in exclude_supply(design, bundle, supply, free_intervals(design, bundle)?)? {
+        let mut x = iv.lx;
+        if let Some(row) = by_row.get(&iv.y) {
+            let first = row.partition_point(|&(_, end)| end <= iv.lx);
+            for &(a, b) in row[first..].iter().take_while(|&&(a, _)| a < iv.ux) {
+                if x < a {
+                    free.push((iv.y, x, a));
+                }
+                x = x.max(b);
+            }
+        }
+        if x < iv.ux {
+            free.push((iv.y, x, iv.ux));
+        }
+    }
+    let site = design.site.width;
+    let mut work = 0usize;
+    for ([tx, ty], cell) in targets.into_iter().zip(&design.cells[start..]) {
+        work = work.saturating_add(free.len());
+        if work > limits.max_expansions {
+            return Err(Error::Budget("tie site search".into()));
+        }
+        let width = cell.width;
+        let (_, y, x, index) = free
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, a, b))| b - a >= width)
+            .map(|(i, &(y, a, b))| {
+                let x = (a + (tx - a + site / 2).div_euclid(site) * site).clamp(a, b - width);
+                ((x - tx).abs() + (y - ty).abs(), y, x, i)
+            })
+            .min()
+            .ok_or_else(|| Error::Invalid(format!("no legal row site for {}", cell.name)))?;
+        let (_, a, b) = free.swap_remove(index);
+        if a < x - gap {
+            free.push((y, a, x - gap));
+        }
+        if x + width + gap < b {
+            free.push((y, x + width + gap, b));
+        }
+        placed.push(Placed {
+            id: 0,
+            x,
+            y,
+            width,
+            height: cell.height,
+        });
+    }
+    Ok(work)
 }
 
 /// Separate aliased external outputs without scanning or copying full logic
@@ -1374,7 +1499,7 @@ pub(super) fn validate_ties(bundle: &PhysicalBundle) -> Result<()> {
             .net
             .ok_or_else(|| Error::Invalid("tie output unconnected".into()))?;
         if !model.nets[net as usize].aliases.contains(&binding.net)
-            || net_sinks[net as usize] > cfg.max_tie_fanout
+            || (bundle.state.is_some() && net_sinks[net as usize] > cfg.max_tie_fanout)
         {
             return Err(Error::Budget("tie net identity/fanout limit".into()));
         }
@@ -1542,6 +1667,7 @@ pub(super) fn prepare_with_device(
     } else {
         None
     };
+    let tie_work = distribute_ties(design, bundle, &mut placed, limits, &supply, gap)?;
     if let Some(tap) = &cfg.tap {
         let m = bundle
             .connectivity
@@ -1616,7 +1742,7 @@ pub(super) fn prepare_with_device(
         placed,
         limits,
         &row_segments,
-        tap_work,
+        tap_work.saturating_add(tie_work),
         supply,
     )
 }
@@ -1759,6 +1885,7 @@ pub(super) fn finish_placement(
         .and_then(|v| v.checked_add(tap_work))
         .ok_or_else(|| Error::Budget("physical work overflow".into()))?;
     bundle.state = Some(state);
+    validate_ties(bundle)?;
     bundle.diagnostics.retain(|d| {
         !matches!(
             d.code.as_str(),

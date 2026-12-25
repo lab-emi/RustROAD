@@ -125,6 +125,7 @@ impl RcProfile {
 #[derive(Clone, Debug)]
 pub struct ExtractRequest {
     pub profile: PathBuf,
+    pub fills: Option<PathBuf>,
     pub corner: String,
     pub out: PathBuf,
     pub max_spef_bytes: u64,
@@ -173,6 +174,9 @@ pub struct ExtractReport {
     pub design: String,
     pub output: ArtifactPin,
     pub rc_profile: ArtifactPin,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fills: Option<ArtifactPin>,
+    pub fill_rectangles: usize,
     pub scope: ExtractScope,
     pub stats: ExtractStats,
     /// Sum of signal SPEF D_NET totals divided by routed centerline length.
@@ -650,6 +654,46 @@ fn extract_impl(
         .collect();
     // Records and owners only serve the passive list.
     drop((owners, placed));
+    let mut fill_rectangles = 0;
+    let fill_pin = if let Some(path) = &request.fills {
+        let bytes = (request.limits.memory_mib.saturating_mul(1 << 20) / 4).min(256 << 20);
+        let (text, pin) = read_input(path, bytes, "DEF fills")?;
+        let routing: HashMap<_, _> = input
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.vertical.is_some())
+            .map(|(i, l)| (l.name.as_str(), i as u32))
+            .collect();
+        fill_rectangles = crate::layout_input::visit_def_fills(
+            &text,
+            &design.name,
+            design.units_per_micron,
+            request
+                .limits
+                .max_shapes
+                .saturating_sub(passive.len())
+                .min(bytes as usize / std::mem::size_of::<PassiveShape>()),
+            |name, [lx, ly, ux, uy]| {
+                let layer = *routing
+                    .get(name)
+                    .ok_or_else(|| fail(format!("unknown fill routing layer {name}")))?;
+                passive.push(PassiveShape {
+                    layer,
+                    rect: Rect { lx, ly, ux, uy },
+                    owner: PassiveOwner::Ground,
+                });
+                Ok(())
+            },
+        )?;
+        Some(ArtifactPin {
+            path: pin.path,
+            sha256: pin.sha256,
+            bytes: pin.bytes as u64,
+        })
+    } else {
+        None
+    };
     let has_ties = state.routes.nets.iter().any(|&n| !signal(n));
     if has_ties {
         // Rail-tie metal is grounded passive metal; the extractor skips
@@ -1046,6 +1090,8 @@ fn extract_impl(
             bytes,
         },
         rc_profile: profile_pin,
+        fills: fill_pin,
+        fill_rectangles,
         scope: ExtractScope {
             corner: profile.corner.clone(),
             pdk: profile.pdk.clone(),

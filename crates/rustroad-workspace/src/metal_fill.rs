@@ -24,6 +24,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
+mod infill;
+
 const SCHEMA: &str = "rustroad.metal-fill-rules.v1";
 
 #[derive(Deserialize)]
@@ -39,16 +41,25 @@ struct Rules {
     #[serde(default)]
     macro_cells: BTreeSet<String>,
     layers: Vec<LayerRule>,
+    #[serde(default)]
+    field_fill: Option<FieldFill>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FieldFill {
+    device_layers: BTreeSet<GdsLayer>,
+    rule: LayerRule,
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Clearance {
     layer: GdsLayer,
     halo: i64,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LayerRule {
     name: String,
@@ -56,6 +67,12 @@ struct LayerRule {
     #[serde(default)]
     drawing_datatype: i16,
     dummy_datatype: i16,
+    #[serde(default)]
+    allow_same_drawing_purpose: bool,
+    #[serde(default)]
+    edge_halo: i64,
+    #[serde(default)]
+    infill: Option<infill::Infill>,
     tile_width: i64,
     tile_height: i64,
     pitch_x: i64,
@@ -99,6 +116,7 @@ impl LayerRule {
             &mut self.row_stagger,
             &mut self.same_layer_halo,
             &mut self.exclusion_halo,
+            &mut self.edge_halo,
         ]
         .into_iter()
         .chain(self.adjacent_layers.iter_mut().map(|a| &mut a.halo))
@@ -112,9 +130,23 @@ impl LayerRule {
                 )));
             }
         }
-        self.phase_offsets.sort_unstable_by_key(|&[x, y]| (y, x));
+        if let Some(infill) = &mut self.infill {
+            infill.validate(
+                from,
+                to,
+                [
+                    self.tile_width,
+                    self.pitch_x,
+                    self.tile_height,
+                    self.pitch_y,
+                ],
+                limits,
+            )?;
+        } else {
+            self.phase_offsets.sort_unstable_by_key(|&[x, y]| (y, x));
+        }
         let bad_phase = self.phase_offsets.is_empty()
-            || self.phase_offsets.windows(2).any(|p| p[0] == p[1])
+            || self.phase_offsets.iter().collect::<BTreeSet<_>>().len() != self.phase_offsets.len()
             || self
                 .phase_offsets
                 .iter()
@@ -123,9 +155,10 @@ impl LayerRule {
             || self.layer < 0
             || self.drawing_datatype < 0
             || self.dummy_datatype < 0
-            || self.drawing_datatype == self.dummy_datatype
+            || (self.drawing_datatype == self.dummy_datatype && !self.allow_same_drawing_purpose)
             || self.tile_width == 0
             || self.tile_height == 0
+            || self.tile_height % 2 != 0
             || self.pitch_x < self.tile_width
             || self.pitch_y < self.tile_height
             || self.row_stagger >= self.pitch_x
@@ -153,6 +186,7 @@ pub struct FillRequest {
     pub input_def: Option<PathBuf>,
     pub macro_lefs: Vec<PathBuf>,
     pub out_def_fills: Option<PathBuf>,
+    pub out_filled_def: Option<PathBuf>,
     pub top: Option<String>,
     pub below_target: BelowTarget,
 }
@@ -168,10 +202,13 @@ pub struct FillReport {
     pub input: FileIdentity,
     pub output: FileIdentity,
     pub def_fills: Option<FileIdentity>,
+    pub filled_def: Option<FileIdentity>,
     pub def_dbu_per_micron: Option<u32>,
     pub macro_keepouts: usize,
     pub below_target: BelowTarget,
     pub layers: BTreeMap<String, LayerReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field_fill: Option<LayerReport>,
 }
 
 #[derive(Debug, Serialize)]
@@ -195,7 +232,18 @@ pub fn metal_fill(request: &FillRequest, limits: &ResourceLimits) -> Result<Fill
         .as_deref()
         .map(StagedOutput::new_target)
         .transpose()?;
-    if fill_def.as_ref() == Some(&output) {
+    let merged = request
+        .out_filled_def
+        .as_deref()
+        .map(StagedOutput::new_target)
+        .transpose()?;
+    if merged.is_some() && request.input_def.is_none() {
+        return Err(invalid("filled DEF requires an input DEF"));
+    }
+    if fill_def.as_ref() == Some(&output)
+        || merged.as_ref() == Some(&output)
+        || (merged.is_some() && merged == fill_def)
+    {
         return Err(invalid("GDS and DEF fills need distinct outputs"));
     }
     admit(
@@ -206,6 +254,19 @@ pub fn metal_fill(request: &FillRequest, limits: &ResourceLimits) -> Result<Fill
     let mut rules: Rules = read_json(&request.rules, limits)?;
     if rules.schema != SCHEMA || rules.layers.is_empty() || rules.dbu_per_micron == Some(0) {
         return Err(invalid("invalid metal fill rule schema or DBU"));
+    }
+    let mut device_layers = BTreeSet::new();
+    let mut field_layer = None;
+    if let Some(field) = rules.field_fill {
+        if field.device_layers.is_empty() || field.rule.dummy() == field.rule.drawing() {
+            return Err(invalid(
+                "field fill requires device layers and a separate purpose",
+            ));
+        }
+        device_layers = field.device_layers;
+        device_layers.insert(field.rule.drawing());
+        field_layer = Some(field.rule.layer);
+        rules.layers.push(field.rule);
     }
     admit(rules.layers.len(), 256, "metal fill layers")?;
     let def = request
@@ -224,16 +285,17 @@ pub fn metal_fill(request: &FillRequest, limits: &ResourceLimits) -> Result<Fill
         })
         .chain(rules.boundary_layer)
         .collect::<BTreeSet<_>>();
-    if purposes.iter().any(|&GdsLayer(n, d)| n < 0 || d < 0) {
+    let scanned: BTreeSet<_> = purposes.union(&device_layers).copied().collect();
+    if scanned.iter().any(|&GdsLayer(n, d)| n < 0 || d < 0) {
         return Err(invalid("negative metal fill GDS layer or datatype"));
     }
-    admit(purposes.len(), 1024, "metal fill GDS purposes")?;
+    admit(scanned.len(), 1024, "metal fill GDS purposes")?;
     let top = request
         .top
         .as_deref()
         .or(rules.top.as_deref())
         .or(def.as_ref().map(|d| d.top.as_str()));
-    let layout = Layout::read(&request.input_gds, top, &purposes, limits)?;
+    let mut layout = Layout::read(&request.input_gds, top, &scanned, limits)?;
     let die = if let Some(def) = &def {
         if def.top != layout.top_name() {
             return Err(invalid("DEF and GDS top names differ"));
@@ -289,6 +351,16 @@ pub fn metal_fill(request: &FillRequest, limits: &ResourceLimits) -> Result<Fill
                 .collect::<Result<_>>()?;
         }
     }
+    let envelope = if field_layer.is_some() {
+        // With no recognizable device footprint there is no proven margin.
+        Some(Shape::Rect(
+            layout
+                .field_envelope(&device_layers, &purposes)?
+                .unwrap_or(die),
+        ))
+    } else {
+        None
+    };
     let mut flat = layout.flatten(
         &FlattenOptions {
             macro_cells: &macro_cells,
@@ -305,7 +377,7 @@ pub fn metal_fill(request: &FillRequest, limits: &ResourceLimits) -> Result<Fill
     let keepouts: Vec<_> = flat.keepouts.iter().copied().map(Shape::Rect).collect();
 
     for rule in &rules.layers {
-        if !flat.layer(rule.dummy()).is_empty() {
+        if rule.dummy() != rule.drawing() && !flat.layer(rule.dummy()).is_empty() {
             return Err(invalid(format!(
                 "GDS already contains dummy fill on {}",
                 rule.name
@@ -315,6 +387,7 @@ pub fn metal_fill(request: &FillRequest, limits: &ResourceLimits) -> Result<Fill
     let mut results = Vec::new();
     let mut layers = BTreeMap::new();
     let mut tile_count = 0;
+    let mut field_fill = None;
     for rule in &rules.layers {
         let mut obstacles: Vec<_> = flat
             .layer(rule.drawing())
@@ -334,6 +407,11 @@ pub fn metal_fill(request: &FillRequest, limits: &ResourceLimits) -> Result<Fill
         if rule.respect_macro_keepout {
             obstacles.extend(keepouts.iter().map(|s| (s, 0)));
         }
+        if Some(rule.layer) == field_layer
+            && let Some(boundary) = &envelope
+        {
+            obstacles.push((boundary, rule.same_layer_halo));
+        }
         let (tiles, report) = fill_layer(
             rule,
             die,
@@ -348,12 +426,20 @@ pub fn metal_fill(request: &FillRequest, limits: &ResourceLimits) -> Result<Fill
             limits.max_output_tiles,
             "total metal fill tiles",
         )?;
-        layers.insert(format!("{}/{}", rule.layer, rule.dummy_datatype), report);
+        if Some(rule.layer) == field_layer {
+            field_fill = Some(report);
+        } else {
+            layers.insert(format!("{}/{}", rule.layer, rule.dummy_datatype), report);
+        }
         results.push((rule, tiles));
     }
 
     let (staged_gds, gds) = StagedOutput::stage(output)?;
     let identity_out = write_gds(gds, &staged_gds.target, &layout, &results, limits)?;
+    // Field diffusion has no routing-layer counterpart. Keep it in GDS
+    // and out of both DEF conductors and the RC extraction matrix.
+    results.retain(|(rule, _)| Some(rule.layer) != field_layer);
+    let tile_count = tile_count - field_fill.as_ref().map_or(0, |f| f.added_boxes);
     let fill_units = def.as_ref().map_or(layout.units, |d| d.units);
     let staged_def = if let Some(path) = fill_def {
         let (staged, file) = StagedOutput::stage(path)?;
@@ -362,15 +448,42 @@ pub fn metal_fill(request: &FillRequest, limits: &ResourceLimits) -> Result<Fill
             &staged.target,
             &results,
             tile_count,
-            layout.units,
-            fill_units,
+            [layout.units, fill_units],
+            None,
             limits,
         )?;
         Some((staged, identity))
     } else {
         None
     };
-    publish(&staged_gds, staged_def.as_ref().map(|(staged, _)| staged))?;
+    let staged_merged = if let Some(path) = merged {
+        let (source, _) = crate::pdk::read_input(
+            request.input_def.as_deref().expect("checked above"),
+            limits.max_text_bytes,
+            "DEF",
+        )?;
+        let parts = design_parts(&source)?;
+        let (staged, file) = StagedOutput::stage(path)?;
+        let identity = write_def_fills(
+            file,
+            &staged.target,
+            &results,
+            tile_count,
+            [layout.units, fill_units],
+            Some(parts),
+            limits,
+        )?;
+        Some((staged, identity))
+    } else {
+        None
+    };
+    let files: Vec<_> = staged_def
+        .iter()
+        .chain(&staged_merged)
+        .map(|(file, _)| file)
+        .chain([&staged_gds])
+        .collect();
+    publish(&files)?;
 
     Ok(FillReport {
         schema: "rusteda.v1",
@@ -381,11 +494,33 @@ pub fn metal_fill(request: &FillRequest, limits: &ResourceLimits) -> Result<Fill
         die_dbu: die,
         input: layout.input,
         output: identity_out,
-        def_dbu_per_micron: staged_def.as_ref().map(|_| fill_units),
+        def_dbu_per_micron: staged_def
+            .as_ref()
+            .or(staged_merged.as_ref())
+            .map(|_| fill_units),
+        filled_def: staged_merged.map(|(_, identity)| identity),
         def_fills: staged_def.map(|(_, identity)| identity),
         macro_keepouts: keepouts.len(),
         below_target: request.below_target,
+        field_fill,
         layers,
+    })
+}
+
+fn drawn_area(
+    drawing: &[Shape],
+    die: BoxDbu,
+    limits: &ResourceLimits,
+    work: &mut usize,
+) -> Result<BigRational> {
+    Ok(if drawing.iter().all(|s| matches!(s, Shape::Rect(_))) {
+        let rects: Vec<_> = drawing
+            .iter()
+            .filter_map(|s| crate::geometry::intersection(s.bounding_box(), die))
+            .collect();
+        BigRational::from_integer(crate::geometry::Region::union_area(&rects, limits, work)?.into())
+    } else {
+        AreaIndex::new(drawing, limits, work)?.area_in(die, limits, work)?
     })
 }
 
@@ -399,8 +534,7 @@ fn fill_layer(
 ) -> Result<(Vec<BoxDbu>, LayerReport)> {
     let die_area = area(die);
     let mut work = 0;
-    let index = AreaIndex::new(drawing, limits, &mut work)?;
-    let drawing_area = index.area_in(die, limits, &mut work)?;
+    let drawing_area = drawn_area(drawing, die, limits, &mut work)?;
     if rule
         .max_density_pct
         .compare_area(&drawing_area, die_area)
@@ -411,13 +545,26 @@ fn fill_layer(
             message: rule.name.clone(),
         });
     }
+    let bounds = expanded(die, -rule.edge_halo);
     let tile_area = i128::from(rule.tile_width) * i128::from(rule.tile_height);
     let mut tiles = Vec::new();
     let mut phase = None;
-    if !rule
-        .min_density_pct
-        .compare_area(&drawing_area, die_area)
-        .is_gt()
+    if rule.infill.is_some() {
+        tiles = infill::generate(
+            rule,
+            drawing,
+            die,
+            obstacles,
+            &drawing_area,
+            limits,
+            &mut work,
+        )?;
+        // A multi-pitch result has no single phase.
+    } else if crate::geometry::valid(bounds)
+        && !rule
+            .min_density_pct
+            .compare_area(&drawing_area, die_area)
+            .is_gt()
     {
         let cap_area = rule.max_density_pct.area_at(die_area) - &drawing_area;
         let capacity = (cap_area / BigRational::from_integer(tile_area.into()))
@@ -434,7 +581,11 @@ fn fill_layer(
                 .phase_offsets
                 .par_iter()
                 .map(|&offset| -> Result<_> {
-                    let mut grid = Grid::new(die, rule, offset, limits)?;
+                    let offset = [
+                        (offset[0] - rule.edge_halo).rem_euclid(rule.pitch_x),
+                        (offset[1] - rule.edge_halo).rem_euclid(rule.pitch_y),
+                    ];
+                    let mut grid = Grid::new(bounds, rule, offset, limits)?;
                     let mut phase_work = 0;
                     for &(s, h) in obstacles {
                         grid.block(s, h, limits, &mut phase_work)?;
@@ -465,9 +616,9 @@ fn fill_layer(
             }
         }
     }
-    let fill_area = tile_area * tiles.len() as i128;
+    let fill_area = tiles.iter().copied().map(area).sum::<i128>();
     let total = &drawing_area + BigRational::from_integer(fill_area.into());
-    let below = !rule.min_density_pct.compare_area(&total, die_area).is_gt();
+    let below = rule.min_density_pct.compare_area(&total, die_area).is_lt();
     if below && below_target == BelowTarget::Refuse {
         return Err(Error::Input {
             code: "METAL_FILL_BELOW_GEOMETRIC_TARGET",
@@ -750,8 +901,8 @@ fn write_def_fills(
     path: &Path,
     results: &[LayerTiles<'_>],
     count: usize,
-    gds_units: u32,
-    def_units: u32,
+    [gds_units, def_units]: [u32; 2],
+    design: Option<(&str, &str)>,
     limits: &ResourceLimits,
 ) -> Result<FileIdentity> {
     let mut out = BufWriter::new(Hashing {
@@ -769,17 +920,31 @@ fn write_def_fills(
         out.write_all(line.as_bytes())?;
         Ok(())
     };
+    if let Some((before, _)) = design {
+        write(before)?;
+        if !before.ends_with('\n') {
+            write("\n")?;
+        }
+    }
     write(&format!("FILLS {count} ;\n"))?;
     for (rule, tiles) in results {
         let name = rustroad_core::def_name(&rule.name);
         for tile in tiles {
             let [lx, ly, ux, uy] = rescale_box(*tile, gds_units, def_units)?;
+            if uy <= ly || (uy - ly) % 2 != 0 {
+                return Err(invalid(
+                    "fill height must be positive and even in DEF units",
+                ));
+            }
             write(&format!(
                 "- LAYER {name} RECT ( {lx} {ly} ) ( {ux} {uy} ) ;\n"
             ))?;
         }
     }
     write("END FILLS\n")?;
+    if let Some((_, after)) = design {
+        write(after)?;
+    }
     let hashing = out.into_inner().map_err(|e| e.into_error())?;
     hashing.inner.sync_all()?;
     Ok(FileIdentity {
@@ -789,18 +954,135 @@ fn write_def_fills(
     })
 }
 
-fn publish(gds: &StagedOutput, def: Option<&StagedOutput>) -> Result<()> {
-    if let Some(def) = def {
-        def.publish()?;
-    }
-    if let Err(error) = gds.publish() {
-        if let Some(def) = def {
-            def.unpublish()?;
+use crate::layout_input::design_parts;
+
+fn publish(files: &[&StagedOutput]) -> Result<()> {
+    for (i, file) in files.iter().enumerate() {
+        if let Err(e) = file.publish() {
+            for prior in files[..i].iter().rev() {
+                prior.unpublish()?;
+            }
+            return Err(e);
         }
-        return Err(error);
     }
-    if let Some(def) = def {
-        StagedOutput::sync_parent(&def.target)?;
+    for file in files {
+        StagedOutput::sync_parent(&file.target)?;
     }
-    StagedOutput::sync_parent(&gds.target)
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::intersection;
+
+    fn rule(text: &str) -> LayerRule {
+        let mut layer = serde_json::from_str::<Rules>(text)
+            .unwrap()
+            .layers
+            .remove(0);
+        layer
+            .validate(1000, 1000, &ResourceLimits::default())
+            .unwrap();
+        layer
+    }
+
+    #[test]
+    fn drawing_purpose_is_opt_in_and_original_metal_blocks_sky_fill() {
+        let mut r = rule(include_str!(
+            "../../../fixtures/pdk/sky130-metal-fill-rules.json"
+        ));
+        assert_eq!(r.drawing(), r.dummy());
+        let obstacle = Shape::Rect([2000, 2000, 9000, 9000]);
+        let halo = r.same_layer_halo;
+        let (boxes, _) = fill_layer(
+            &r,
+            [0, 0, 20000, 20000],
+            std::slice::from_ref(&obstacle),
+            &[(&obstacle, halo)],
+            BelowTarget::Emit,
+            &ResourceLimits::default(),
+        )
+        .unwrap();
+        assert!(!boxes.is_empty());
+        assert!(
+            boxes
+                .iter()
+                .all(|&b| intersection(expanded(b, halo), obstacle.bounding_box()).is_none())
+        );
+        r.allow_same_drawing_purpose = false;
+        assert!(r.validate(1000, 1000, &ResourceLimits::default()).is_err());
+    }
+
+    #[test]
+    fn secondary_and_edge_growth_fill_narrow_channels_without_crossing_halos() {
+        let r = rule(include_str!(
+            "../../../fixtures/pdk/ihp-metal-fill-rules.json"
+        ));
+        let die = [0, 0, 28400, 28400];
+        // Periodic obstructions leave alternating full and partial tracks.
+        let shapes: Vec<_> = (0..10)
+            .map(|i| Shape::Rect([i * 2840, 0, i * 2840 + 180, 28400]))
+            .collect();
+        let obs: Vec<_> = shapes.iter().map(|s| (s, 450)).collect();
+        let (boxes, report) = fill_layer(
+            &r,
+            die,
+            &shapes,
+            &obs,
+            BelowTarget::Emit,
+            &ResourceLimits::default(),
+        )
+        .unwrap();
+        assert!(report.geometric_coverage_pct >= 35.0, "{report:?}");
+        assert!(
+            boxes
+                .iter()
+                .any(|b| b[2] - b[0] == 1000 || b[3] - b[1] == 1000)
+        );
+        assert!(boxes.iter().any(|b| b[2] - b[0] != b[3] - b[1]));
+        for (i, &b) in boxes.iter().enumerate() {
+            assert!(b[3] > b[1] && (b[3] - b[1]) % 2 == 0);
+            assert!(
+                shapes
+                    .iter()
+                    .all(|s| intersection(expanded(b, 450), s.bounding_box()).is_none())
+            );
+            assert!(
+                boxes[..i]
+                    .iter()
+                    .all(|&old| intersection(expanded(b, 420), old).is_none())
+            );
+        }
+    }
+
+    #[test]
+    fn filled_def_round_trip_and_duplicate_section_rejection() {
+        let source = "DESIGN chip ;\nUNITS DISTANCE MICRONS 1000 ;\nEND DESIGN\n";
+        let (before, after) = design_parts(source).unwrap();
+        let merged =
+            format!("{before}FILLS 1 ;\n- LAYER M1 RECT ( 1 2 ) ( 3 6 ) ;\nEND FILLS\n{after}");
+        let mut seen = Vec::new();
+        assert_eq!(
+            crate::layout_input::visit_def_fills(&merged, "chip", 2000, 2, |name, b| {
+                seen.push((name.to_owned(), b));
+                Ok(())
+            })
+            .unwrap(),
+            1
+        );
+        assert_eq!(seen, vec![("M1".to_owned(), [2, 4, 6, 12])]);
+        assert!(design_parts(&merged).is_err());
+        assert!(design_parts(before).is_err());
+        assert!(design_parts(&format!("{source}END DESIGN\n")).is_err());
+        assert!(
+            crate::layout_input::visit_def_fills(
+                "FILLS 1 ; END FILLS",
+                "chip",
+                1000,
+                2,
+                |_, _| Ok(())
+            )
+            .is_err()
+        );
+    }
 }

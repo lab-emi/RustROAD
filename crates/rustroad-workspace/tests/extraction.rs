@@ -273,6 +273,7 @@ fn tree(root: &Path) -> Vec<(PathBuf, String)> {
 fn request(profile: PathBuf, corner: &str, out: PathBuf, cap: u64) -> ExtractRequest {
     ExtractRequest {
         profile,
+        fills: None,
         corner: corner.into(),
         out,
         max_spef_bytes: cap,
@@ -459,4 +460,58 @@ fn extraction_refuses_unsafe_or_mismatched_requests_without_output() {
             .contains(".tmp-"))
     );
     assert_eq!(before, tree(&f.workspace));
+}
+
+#[test]
+fn floating_fill_grounds_capacitance_and_rescales_deterministically() {
+    let f = routed();
+    let tech = read(&f.workspace, &limits())
+        .unwrap()
+        .metadata()
+        .physical
+        .as_ref()
+        .unwrap()
+        .sources
+        .iter()
+        .find(|s| s.role == "technology_lef")
+        .unwrap()
+        .sha256
+        .clone();
+    let p = profile(&f, "nom", &tech, None);
+    let mut req = request(p, "nom", f.root.join("plain.spef"), 1 << 20);
+    let baseline = extract(&f.workspace, &req, &limits()).unwrap();
+    let mut expected = None;
+    for scale in [1, 2] {
+        let path = f.root.join(format!("fill-{scale}.def"));
+        let mut text = if scale == 1 {
+            String::new()
+        } else {
+            "DESIGN chip ; UNITS DISTANCE MICRONS 2000 ;\n".into()
+        };
+        text += &format!(
+            "FILLS 1 ;\n- LAYER M2 RECT ( {} {} ) ( {} {} ) ;\nEND FILLS\n",
+            5000 * scale,
+            5000 * scale,
+            9000 * scale,
+            5700 * scale
+        );
+        if scale == 2 {
+            text += "END DESIGN\n";
+        }
+        fs::write(&path, text).unwrap();
+        req.fills = Some(path);
+        req.out = f.root.join(format!("filled-{scale}.spef"));
+        let report = extract(&f.workspace, &req, &limits()).unwrap();
+        assert_eq!(report.fill_rectangles, 1);
+        assert!(
+            report.stats.ground_pf > baseline.stats.ground_pf,
+            "{} vs {}",
+            report.stats.ground_pf,
+            baseline.stats.ground_pf
+        );
+        if let Some(old) = expected {
+            assert_eq!(report.output.sha256, old);
+        }
+        expected = Some(report.output.sha256);
+    }
 }

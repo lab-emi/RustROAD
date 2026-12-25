@@ -29,6 +29,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub(crate) struct Timing {
+    slew_derate: f64,
     corner_libs: Vec<(String, Vec<Library>)>,
     current: Candidate,
     sdc: Sdc,
@@ -63,6 +64,9 @@ pub(crate) struct TimingView<'a> {
 #[derive(Default)]
 pub(crate) struct Checks {
     pub corners: Vec<CornerMetrics>,
+    // Soft transition goals drive sizing only. Preserve unmodified hard
+    // limits and counts in drvs and in the published corner summaries.
+    pub slew_goals: FxHashMap<(usize, SessionNodeKey, LimitKind), f64>,
     pub drvs: FxHashMap<(usize, SessionNodeKey, LimitKind), f64>,
     pub setup: FxHashMap<(usize, SessionNodeKey), f64>,
     pub hold: FxHashMap<(usize, SessionNodeKey), f64>,
@@ -165,7 +169,7 @@ impl Timing {
         } else {
             Vec::new()
         };
-        let checks = Checks::new(&keys, &analysis.corners)?;
+        let checks = Checks::new(&keys, &analysis.corners, limits.slew_derate)?;
         let current = Candidate {
             netlist,
             state: CandidateState {
@@ -180,6 +184,7 @@ impl Timing {
         };
         Ok(Self {
             corner_libs: libs,
+            slew_derate: limits.slew_derate,
             current,
             sdc,
             options,
@@ -375,7 +380,7 @@ impl Timing {
         } else {
             Vec::new()
         };
-        let checks = Checks::new(&keys, &analysis.corners)?;
+        let checks = Checks::new(&keys, &analysis.corners, self.slew_derate)?;
         let state = CandidateState {
             graph: analysis.graph,
             corners: analysis.corners,
@@ -508,13 +513,24 @@ const DRV_KINDS: [LimitKind; 3] = [
 ];
 
 impl Checks {
-    pub fn new(keys: &[SessionNodeKey], corners: &[CornerAnalysis]) -> Result<Self> {
+    pub fn new(
+        keys: &[SessionNodeKey],
+        corners: &[CornerAnalysis],
+        slew_derate: f64,
+    ) -> Result<Self> {
         let mut out = Self::default();
         for (i, c) in corners.iter().enumerate() {
             let s = c.summary();
             let counts = DRV_KINDS.map(|k| c.limits.kind(k).violating);
             let mut retained = 0u64;
             for row in &c.limits.rows {
+                if row.kind == LimitKind::MaxTransition && slew_derate < 1.0 && row.limit > 0.0 {
+                    let slack = row.limit * slew_derate - row.value;
+                    if slack < 0.0 {
+                        out.slew_goals
+                            .insert((i, keys[row.node.index()], row.kind), slack);
+                    }
+                }
                 if row.kind.is_drv() && row.slack < 0.0 {
                     out.drvs
                         .insert((i, keys[row.node.index()], row.kind), row.slack);
@@ -528,10 +544,22 @@ impl Checks {
                 )));
             }
             for endpoint in c.endpoints.endpoints.values() {
-                if let Some(rec) = &endpoint.hold {
+                // Async controls have distinct recovery/removal records.
+                // Keep the tightest applicable check at each pin and corner.
+                if let Some(rec) = endpoint
+                    .hold
+                    .iter()
+                    .chain(&endpoint.removal)
+                    .min_by(|a, b| a.slack.total_cmp(&b.slack))
+                {
                     out.hold.insert((i, keys[endpoint.node.index()]), rec.slack);
                 }
-                if let Some(rec) = &endpoint.setup {
+                if let Some(rec) = endpoint
+                    .setup
+                    .iter()
+                    .chain(&endpoint.recovery)
+                    .min_by(|a, b| a.slack.total_cmp(&b.slack))
+                {
                     out.setup
                         .insert((i, keys[endpoint.node.index()]), rec.slack);
                 }

@@ -31,6 +31,9 @@ pub(crate) struct Args {
     /// Long-wire guard capacitance in fF per micron.
     #[arg(long, default_value_t = ResizerLimits::default().long_wire_cap_ff_per_um)]
     long_wire_cap_ff_per_um: f64,
+    /// Fraction of the SDC max transition to target before routing (0,1].
+    #[arg(long, default_value_t = 1.0)]
+    slew_derate: f64,
     /// Maximum number of inserted stages on a source-to-sink path.
     #[arg(long, default_value_t = ResizerLimits::default().max_depth)]
     max_depth: usize,
@@ -147,6 +150,7 @@ impl Args {
                         .map(|p| rustroad_workspace::resize::read_routing_config(&p))
                         .transpose()?,
                     long_wire_cap_ff_per_um: self.long_wire_cap_ff_per_um,
+                    slew_derate: self.slew_derate,
                     max_density_pct: self.max_density_pct,
                     hold_margin_ns: self.hold_margin_ns,
                     ..ResizerLimits::default()

@@ -401,6 +401,9 @@ enum Command {
         /// rustroad.rc-profile.v1 JSON (scripts/build_rc_profile.py).
         #[arg(long)]
         rc_profile: PathBuf,
+        /// Floating metal rectangles in a DEF FILLS section or full DEF.
+        #[arg(long)]
+        fills: Option<PathBuf>,
         /// Must equal the profile corner (min, nom or max).
         #[arg(long)]
         corner: String,
@@ -1588,6 +1591,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Extract {
             rc_profile,
+            fills,
             corner,
             out,
             max_spef_mib,
@@ -1633,6 +1637,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 &workspace,
                 &rustroad_workspace::extract::ExtractRequest {
                     profile: rc_profile,
+                    fills,
                     corner,
                     out,
                     max_spef_bytes: max_spef_mib * 1024 * 1024,

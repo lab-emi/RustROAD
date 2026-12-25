@@ -44,7 +44,8 @@
         [500, 1000],
         [1000, 1000],
         [1500, 1000]
-      ]
+      ],
+      "allow_same_drawing_purpose": false
     },
     {
       "name": "Metal3",
@@ -88,7 +89,8 @@
         [500, 1000],
         [1000, 1000],
         [1500, 1000]
-      ]
+      ],
+      "allow_same_drawing_purpose": false
     },
     {
       "name": "Metal4",
@@ -132,7 +134,8 @@
         [500, 1000],
         [1000, 1000],
         [1500, 1000]
-      ]
+      ],
+      "allow_same_drawing_purpose": false
     },
     {
       "name": "Metal5",
@@ -176,7 +179,8 @@
         [500, 1000],
         [1000, 1000],
         [1500, 1000]
-      ]
+      ],
+      "allow_same_drawing_purpose": false
     },
     {
       "name": "MetalTop",
@@ -216,7 +220,8 @@
         [500, 1000],
         [1000, 1000],
         [1500, 1000]
-      ]
+      ],
+      "allow_same_drawing_purpose": false
     }
   ]
 }

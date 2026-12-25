@@ -89,6 +89,18 @@ impl ClockClustering {
         *self == ClockClustering::Raster
     }
 }
+/// Keep the spatial order, distributing the remainder among the first
+/// groups so the smallest sibling never trails the largest by more than one.
+fn balanced_groups<T>(items: &[T], limit: usize) -> impl Iterator<Item = &[T]> {
+    let count = items.len().div_ceil(limit).max(1);
+    let base = items.len() / count;
+    let extra = items.len() % count;
+    (0..count.min(items.len())).map(move |i| {
+        let start = i * base + i.min(extra);
+        &items[start..start + base + usize::from(i < extra)]
+    })
+}
+
 /// Hilbert-curve index of a point on a 2^16 x 2^16 lattice (O(16) integer work).
 fn hilbert_index(mut x: u32, mut y: u32) -> u64 {
     const N: u32 = 1 << 16;
@@ -1258,7 +1270,7 @@ pub fn synthesize_with_dont_use(
         let cell = cfg.cell_for_level(levels - 1).to_string();
         let size = sizes[&cell];
         let mut next = Vec::new();
-        for group in current.chunks(cfg.fanout_for_level(levels - 1, fanout)) {
+        for group in balanced_groups(&current, cfg.fanout_for_level(levels - 1, fanout)) {
             work = work
                 .checked_add(group.len() + 1)
                 .ok_or_else(|| budget("clock work overflow"))?;
@@ -1408,6 +1420,25 @@ pub fn synthesize_with_dont_use(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spatial_siblings_are_balanced_at_every_level() {
+        let sizes = |n| {
+            super::balanced_groups(&vec![(); n], 16)
+                .map(<[_]>::len)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sizes(17), [9, 8]);
+        assert_eq!(sizes(33), [11, 11, 11]);
+        for mut n in [2, 16, 17, 33, 257, 4097] {
+            while n > 1 {
+                let s = sizes(n);
+                assert_eq!(s.iter().sum::<usize>(), n);
+                assert!(s[0] <= 16 && s[0] - s[s.len() - 1] <= 1);
+                n = s.len();
+            }
+        }
+    }
+
     use super::*;
 
     #[test]

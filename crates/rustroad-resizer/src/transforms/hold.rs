@@ -4,14 +4,13 @@ use super::*;
 impl Planner<'_> {
     pub(super) fn hold(&self) -> Vec<Proposal> {
         let mut out = Vec::new();
-        let mut seen = BTreeSet::new();
         if !self.allow_new_cell {
             return out;
         }
+        // The global ranking includes removal on async control pins.
+        // Consume each endpoint once at its worst corner so that a fast
+        // removal path cannot be masked by a less restrictive hold check.
         for (_, key, slack) in self.ranked(true) {
-            if !seen.insert(key_order(key)) {
-                continue;
-            }
             let Some(n) = self.net_of(key).filter(|&n| self.data_net(n)) else {
                 continue;
             };

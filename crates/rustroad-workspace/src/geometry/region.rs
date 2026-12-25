@@ -30,23 +30,38 @@ struct Event {
 #[derive(Clone, Copy, Default)]
 struct Coverage {
     count: i32,
+    length: i64,
     any: bool,
     full: bool,
 }
 
-fn update(tree: &mut [Coverage], node: usize, span: [usize; 2], query: [usize; 2], delta: i32) {
+fn update(
+    tree: &mut [Coverage],
+    node: usize,
+    span: [usize; 2],
+    query: [usize; 2],
+    delta: i32,
+    xs: &[i64],
+) {
     if query[0] <= span[0] && span[1] <= query[1] {
         tree[node].count += delta;
     } else {
         let mid = span[0].midpoint(span[1]);
         if query[0] < mid {
-            update(tree, node * 2, [span[0], mid], query, delta);
+            update(tree, node * 2, [span[0], mid], query, delta, xs);
         }
         if query[1] > mid {
-            update(tree, node * 2 + 1, [mid, span[1]], query, delta);
+            update(tree, node * 2 + 1, [mid, span[1]], query, delta, xs);
         }
     }
     let branch = span[1] - span[0] > 1;
+    tree[node].length = if tree[node].count > 0 {
+        xs[span[1]] - xs[span[0]]
+    } else if branch {
+        tree[node * 2].length + tree[node * 2 + 1].length
+    } else {
+        0
+    };
     tree[node].any =
         tree[node].count > 0 || (branch && (tree[node * 2].any || tree[node * 2 + 1].any));
     tree[node].full =
@@ -86,13 +101,32 @@ impl Region {
         limits: &ResourceLimits,
         work: &mut usize,
     ) -> Result<Self> {
+        Ok(Self::sweep(rects, limits, work, true)?.0)
+    }
+
+    /// The area of a single query needs only the length at the root of
+    /// the coverage tree, not the potentially quadratic strip decomposition.
+    pub(crate) fn union_area(
+        rects: &[BoxDbu],
+        limits: &ResourceLimits,
+        work: &mut usize,
+    ) -> Result<i128> {
+        Ok(Self::sweep(rects, limits, work, false)?.1)
+    }
+
+    fn sweep(
+        rects: &[BoxDbu],
+        limits: &ResourceLimits,
+        work: &mut usize,
+        materialize: bool,
+    ) -> Result<(Self, i128)> {
         admit(
             rects.len(),
             limits.max_region_items,
             "region input rectangles",
         )?;
         if rects.is_empty() {
-            return Ok(Self::default());
+            return Ok((Self::default(), 0));
         }
         let mut xs = Vec::with_capacity(rects.len() * 2);
         let mut events = Vec::with_capacity(rects.len() * 2);
@@ -116,6 +150,7 @@ impl Region {
         let count = xs.len() - 1;
         let mut tree = vec![Coverage::default(); 4 * count];
         let mut result = Self::default();
+        let mut total = 0i128;
         let mut items = 0;
         let mut events = events.chunk_by(|a, b| a.y == b.y).peekable();
         while let Some(group) = events.next() {
@@ -124,16 +159,20 @@ impl Region {
                 let query = e
                     .span
                     .map(|x| xs.binary_search(&x).expect("compressed coordinate"));
-                update(&mut tree, 1, [0, count], query, e.delta);
+                update(&mut tree, 1, [0, count], query, e.delta, &xs);
             }
             if let Some(next) = events.peek() {
+                total += i128::from(tree[1].length) * i128::from(next[0].y - group[0].y);
+                if !materialize {
+                    continue;
+                }
                 let mut x = Vec::new();
                 collect(&tree, 1, [0, count], &xs, &mut x);
                 charge(work, x.len(), limits.max_work, "rectangle sweep")?;
                 result.push([group[0].y, next[0].y], x, &mut items, limits)?;
             }
         }
-        Ok(result)
+        Ok((result, total))
     }
 
     fn push(

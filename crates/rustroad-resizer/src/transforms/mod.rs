@@ -157,7 +157,7 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
     )?;
     let mut checks = {
         let v = timing.view();
-        Checks::new(v.keys, v.corners)?
+        Checks::new(v.keys, v.corners, limits.slew_derate)?
     };
     let before = checks.corners.clone();
     let mut transforms = TransformCounts::default();
@@ -242,6 +242,7 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                         &mut legalization,
                         access,
                         &families,
+                        (pass == Pass::Drv && checks.drvs.is_empty()).then_some(long_wire_dbu),
                     )?;
                     if kept.is_empty() {
                         continue;
@@ -302,7 +303,13 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                         }
                         continue;
                     }
-                    if !accept(&checks, &candidate.checks, batch.target, limits) {
+                    if !accept(
+                        &checks,
+                        &candidate.checks,
+                        batch.target,
+                        limits,
+                        operations.repair_hold,
+                    ) {
                         legal.rollback_apply(batch_undo);
                         transforms.rollbacks += 1;
                         rc.rollback(undo);
@@ -433,9 +440,16 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                     };
                 forward_nodes = forward_nodes.saturating_add(candidate.forward_nodes());
                 if !depth::allowed(&candidate.netlist, &model, &families, limits.max_depth)
-                    || !accept(&checks, &candidate.checks, proposal.target, limits)
+                    || !accept(
+                        &checks,
+                        &candidate.checks,
+                        proposal.target,
+                        limits,
+                        operations.repair_hold,
+                    )
                 {
                     transforms.rollbacks += 1;
+                    transforms.slew_rollbacks += usize::from(proposal.target.is_slew());
                     rc.rollback(undo);
                     consecutive_fail += 1;
                     continue;
@@ -518,6 +532,7 @@ fn legalize_batch(
     stats: &mut LegalizationStats,
     access: &crate::legalize::Access<'_>,
     families: &Families,
+    max_detour: Option<u64>,
 ) -> Result<BatchPlacement> {
     let mut batch = BatchPlacement::default();
     let mut iter = proposals.into_iter().peekable();
@@ -537,7 +552,7 @@ fn legalize_batch(
                 continue;
             };
             // Avoid adding a long detour for a purely preventive wire edit.
-            let expand = matches!(proposal.target, Target::Drv(_));
+            let expand = max_detour.is_none() && matches!(proposal.target, Target::Drv(_));
             let mut selected = legal.plan_with_retry(
                 &at.instance,
                 &masters[&at.master],
@@ -574,7 +589,10 @@ fn legalize_batch(
                     }
                 }
             }
-            let Some(pos) = selected else {
+            // A preventive resize is counterproductive if it creates another
+            // long wire. Keep soft repairs local even on a congested row.
+            let Some(pos) = selected.filter(|p| max_detour.is_none_or(|d| p.displacement <= d))
+            else {
                 complete = false;
                 break;
             };
@@ -597,10 +615,10 @@ fn legalize_batch(
 
 fn has_work(pass: Pass, checks: &Checks) -> bool {
     match pass {
-        Pass::Drv => !checks.drvs.is_empty(),
+        Pass::Drv => !checks.drvs.is_empty() || !checks.slew_goals.is_empty(),
         Pass::LongWire => true,
         Pass::Setup | Pass::Skew => checks.corners.iter().any(|c| c.setup_violations > 0),
-        Pass::Hold => checks.corners.iter().any(|c| c.hold_violations > 0),
+        Pass::Hold => checks.hold.values().any(|&s| s < 0.0),
         Pass::Area => {
             checks.drvs.is_empty() && checks.corners.iter().all(|c| c.hold_violations == 0)
         }
@@ -651,15 +669,33 @@ struct ProposalBatch {
     target: Target,
 }
 
-fn accept(before: &Checks, after: &Checks, target: Target, limits: &ResizerLimits) -> bool {
+fn accept(
+    before: &Checks,
+    after: &Checks,
+    target: Target,
+    limits: &ResizerLimits,
+    repair_hold: bool,
+) -> bool {
     if matches!(target, Target::Drv(_) | Target::LongWire) {
         // Electrical repair precedes timing optimization. Preserve coverage,
-        // but do not veto a slew repair over temporary setup/hold slack changes.
+        // guarding setup at every propagated corner. The later hold pass
+        // handles removal and hold. Preserve the hold floor when that pass
+        // is disabled, including in stand-alone electrical repairs.
         let (sum0, worst0) = drv_severity(&before.drvs);
         let (sum1, worst1) = drv_severity(&after.drvs);
         return before.corners.len() == after.corners.len()
             && before.setup.keys().all(|k| after.setup.contains_key(k))
             && before.hold.keys().all(|k| after.hold.contains_key(k))
+            && before.corners.iter().zip(&after.corners).all(|(a, b)| {
+                let safe = |old: Option<f64>, new: Option<f64>| match (old, new) {
+                    (Some(x), Some(y)) => y + EPSILON >= x.min(0.0),
+                    (Some(_), None) => false,
+                    (None, new) => new.is_none_or(|y| y >= 0.0),
+                };
+                a.corner == b.corner
+                    && safe(a.worst_setup_slack_ns, b.worst_setup_slack_ns)
+                    && (repair_hold || safe(a.worst_hold_slack_ns, b.worst_hold_slack_ns))
+            })
             && sum1 <= sum0 + EPSILON
             && worst1 <= worst0 + EPSILON;
     }
@@ -1178,6 +1214,12 @@ impl<'a> Planner<'a> {
                 .then_with(|| self.node_name(a.1).cmp(&self.node_name(b.1)))
                 .then(a.0.cmp(&b.0))
         });
+        // One repair covers the pin at every corner. Keep its worst
+        // hold/removal check before applying the endpoint budget.
+        if hold {
+            let mut seen = BTreeSet::new();
+            list.retain(|&(_, key, _)| seen.insert(key_order(key)));
+        }
         list.truncate(self.limits.max_critical_paths);
         list
     }
@@ -1460,11 +1502,72 @@ mod tests {
         let before = checks(-2.0, -1.0);
         for target in [Target::LongWire, Target::Drv(a)] {
             let limits = ResizerLimits::default();
-            assert!(accept(&before, &checks(-1.5, -1.0), target, &limits));
-            assert!(accept(&before, &checks(-2.0, -1.0), target, &limits));
-            assert!(!accept(&before, &checks(-2.2, -0.5), target, &limits));
-            assert!(!accept(&before, &checks(-1.9, -1.2), target, &limits));
+            assert!(accept(&before, &checks(-1.5, -1.0), target, &limits, false));
+            assert!(accept(&before, &checks(-2.0, -1.0), target, &limits, false));
+            assert!(!accept(
+                &before,
+                &checks(-2.2, -0.5),
+                target,
+                &limits,
+                false
+            ));
+            assert!(!accept(
+                &before,
+                &checks(-1.9, -1.2),
+                target,
+                &limits,
+                false
+            ));
         }
+    }
+
+    #[test]
+    fn drv_acceptance_guards_each_timing_floor_without_a_tns_veto() {
+        let checks = |setup: f64, hold: f64, tns| Checks {
+            corners: vec![crate::CornerMetrics {
+                corner: "ss".into(),
+                wns_ns: Some(setup.min(0.0)),
+                tns_ns: tns,
+                worst_setup_slack_ns: Some(setup),
+                worst_hold_slack_ns: Some(hold),
+                setup_violations: 0,
+                hold_violations: 0,
+                drvs: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let before = checks(-0.2, 0.2, -0.5);
+        let ok = |s, h| {
+            accept(
+                &before,
+                &checks(s, h, -0.51),
+                Target::LongWire,
+                &ResizerLimits::default(),
+                false,
+            )
+        };
+        assert!(ok(-0.2, 0.01));
+        assert!(!ok(-0.21, 0.1));
+        assert!(!ok(-0.1, -0.01));
+        assert!(accept(
+            &checks(-0.2, -0.3, -0.5),
+            &checks(-0.1, -0.31, -0.51),
+            Target::LongWire,
+            &ResizerLimits::default(),
+            true
+        ));
+    }
+
+    #[test]
+    fn sizing_continues_when_only_a_transition_margin_is_missing() {
+        let mut checks = Checks::default();
+        assert!(!has_work(Pass::Drv, &checks));
+        checks.slew_goals.insert(
+            (0, SessionNodeKey::PortBit(0), LimitKind::MaxTransition),
+            -0.01,
+        );
+        assert!(has_work(Pass::Drv, &checks));
+        assert!(checks.drvs.is_empty());
     }
 
     #[test]
@@ -1524,6 +1627,7 @@ mod tests {
             &mut stats,
             &|_, _, _| Ok(true),
             &Families::default(),
+            None,
         )
         .unwrap();
         assert_eq!(stats.rejected, 2);

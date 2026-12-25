@@ -214,11 +214,42 @@ impl Layout {
         checked_box(frame)
     }
 
+    /// Conservative device envelope for field diffusion. Reduce each
+    /// cell before visiting the hierarchy, so an array of devices never
+    /// requires flattening all contacts or wells into individual polygons.
+    pub fn field_envelope(
+        &mut self,
+        devices: &BTreeSet<GdsLayer>,
+        retain: &BTreeSet<GdsLayer>,
+    ) -> Result<Option<BoxDbu>> {
+        let mut local = vec![LocalBounds::default(); self.library.structures.len()];
+        for (cell, frame) in self.library.structures.iter_mut().zip(&mut local) {
+            for e in &cell.elements {
+                if purpose(e).is_some_and(|p| devices.contains(&p)) {
+                    frame.add(element_bounds(e).ok_or_else(|| invalid("unknown device bounds"))?);
+                }
+            }
+            cell.elements
+                .retain(|e| e.sname.is_some() || purpose(e).is_some_and(|p| retain.contains(&p)));
+        }
+        let mut memo = vec![None; local.len()];
+        self.bounds_from(self.top, &local, &mut memo)
+    }
+
     fn cell_bounds(&self, i: usize, memo: &mut [Option<LocalBounds>]) -> Result<Option<BoxDbu>> {
+        self.bounds_from(i, &self.local_bounds, memo)
+    }
+
+    fn bounds_from(
+        &self,
+        i: usize,
+        local: &[LocalBounds],
+        memo: &mut [Option<LocalBounds>],
+    ) -> Result<Option<BoxDbu>> {
         if let Some(b) = memo[i] {
             return Ok(b.frame);
         }
-        let mut b = self.local_bounds[i];
+        let mut b = local[i];
         if b.unsupported_path {
             return Err(invalid(format!(
                 "GDS cell {} contains a path without exact DBU bounds; supply a die boundary",
@@ -231,7 +262,7 @@ impl Layout {
             .filter(|e| e.sname.is_some())
         {
             let reference = Reference::new(element)?;
-            if let Some(child) = self.cell_bounds(self.index[reference.name], memo)? {
+            if let Some(child) = self.bounds_from(self.index[reference.name], local, memo)? {
                 for col in [0, reference.columns - 1] {
                     for row in [0, reference.rows - 1] {
                         b.add(reference.at(col, row).apply_box(child)?);
@@ -657,6 +688,91 @@ fn def_identifier(word: &str) -> String {
         });
     }
     out
+}
+
+/// Parse the rectangular subset emitted by metal-fill, without retaining
+/// tokens or cloning the component/net tables of a full DEF. A section
+/// without a UNITS declaration inherits the workspace DBU.
+pub(crate) fn visit_def_fills(
+    text: &str,
+    design: &str,
+    dbu: u32,
+    max_shapes: usize,
+    mut visit: impl FnMut(&str, BoxDbu) -> Result<()>,
+) -> Result<usize> {
+    let mut t = DefTokens(text);
+    let mut units = None;
+    let mut count = None;
+    let mut previous = "";
+    while let Some(word) = t.next()? {
+        match word {
+            "DESIGN" if previous != "END" && count.is_none() => {
+                if def_identifier(t.take()?) != design {
+                    return Err(invalid("filled DEF design mismatch"));
+                }
+                t.expect(";")?;
+            }
+            "UNITS" => {
+                if units.is_some() || count.is_some() {
+                    return Err(invalid("duplicated or late DEF units"));
+                }
+                t.expect("DISTANCE")?;
+                t.expect("MICRONS")?;
+                let n = t.number::<u32>()?;
+                if n == 0 {
+                    return Err(invalid("zero DEF units"));
+                }
+                units = Some(n);
+                t.expect(";")?;
+            }
+            "FILLS" => {
+                if count.is_some() || previous == "END" {
+                    return Err(invalid("duplicate or unmatched DEF FILLS"));
+                }
+                let n = t.number::<usize>()?;
+                admit(n, max_shapes, "DEF fill rectangles")?;
+                count = Some(n);
+                t.expect(";")?;
+                for _ in 0..n {
+                    t.expect("-")?;
+                    t.expect("LAYER")?;
+                    let name = t.take()?;
+                    t.expect("RECT")?;
+                    let [lx, ly] = t.point()?;
+                    let [ux, uy] = t.point()?;
+                    t.expect(";")?;
+                    let b = rescale_box([lx, ly, ux, uy], units.unwrap_or(dbu), dbu)?;
+                    visit(&def_identifier(name), b)?;
+                }
+                t.expect("END")?;
+                t.expect("FILLS")?;
+            }
+            _ => {}
+        }
+        previous = word;
+    }
+    count.ok_or_else(|| invalid("missing DEF FILLS"))
+}
+
+/// Keep the original bytes intact around the insertion point. The
+/// terminator can be indented or share a line with the previous section.
+pub(super) fn design_parts(text: &str) -> Result<(&str, &str)> {
+    let mut t = DefTokens(text);
+    let mut end = None;
+    let mut offset = None;
+    while let Some(word) = t.next()? {
+        if word == "FILLS" {
+            return Err(invalid("input DEF already contains FILLS"));
+        }
+        if word == "DESIGN"
+            && let Some(start) = offset
+            && end.replace(start).is_some()
+        {
+            return Err(invalid("repeated END DESIGN"));
+        }
+        offset = (word == "END").then(|| text.len() - t.0.len() - word.len());
+    }
+    Ok(text.split_at(end.ok_or_else(|| invalid("missing END DESIGN"))?))
 }
 
 struct DefTokens<'a>(&'a str);

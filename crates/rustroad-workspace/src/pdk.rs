@@ -769,7 +769,7 @@ pub fn import_pdk_bounded(
         net_weights: None,
         placement_seed: None,
     };
-    crate::physical::distribute_ties(&mut design, &mut physical, limits)?;
+    crate::physical::separate_tie_ports(&mut design, &mut physical, limits)?;
     crate::physical::isolate_output_ports(&mut design, &mut physical, limits)?;
     crate::input_buffer::insert(&mut design, &mut physical, limits)?;
     validate_bundle(&physical, &design, connection_limits)?;
