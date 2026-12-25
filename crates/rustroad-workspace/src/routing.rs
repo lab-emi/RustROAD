@@ -831,6 +831,25 @@ pub(crate) fn build_input(
         .map(|(input, _)| input)
 }
 
+/// Fillers are replaced during ECO placement. They cannot obstruct a
+/// candidate replacing them, but the rails and fixed geometry still can.
+pub(crate) fn buffer_input(
+    design: &Design,
+    bundle: &PhysicalBundle,
+    placed: &[Placed],
+    config: &RoutingConfig,
+) -> Result<RouteInput> {
+    build_input_impl(
+        design,
+        bundle,
+        placed,
+        config,
+        RouteScope::All,
+        GeometryView::BufferSites,
+    )
+    .map(|p| p.0)
+}
+
 /// Same routing input plus one owner per obstacle (parallel vector).
 pub(crate) fn build_input_with_owners(
     design: &Design,
@@ -869,6 +888,7 @@ pub(crate) fn build_compact_input_with_owners(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GeometryView {
+    BufferSites,
     Routing,
     Explicit,
     Extraction,
@@ -961,6 +981,15 @@ fn build_input_impl(
     scope: RouteScope,
     view: GeometryView,
 ) -> Result<(RouteInput, Vec<ObstacleOwner>)> {
+    let fillers: HashSet<_> = if view == GeometryView::BufferSites {
+        bundle
+            .generated_fillers
+            .iter()
+            .map(String::as_str)
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let compact_instances = view != GeometryView::Explicit;
     let instance_owners = view == GeometryView::Extraction;
     let trace = std::env::var_os("RUSTROAD_ROUTE_TRACE").is_some();
@@ -1057,6 +1086,9 @@ fn build_input_impl(
     let mut ties = Vec::new();
     let mut tie_terminals = Vec::new();
     for (i, p) in placed.iter().enumerate() {
+        if fillers.contains(design.cells[i].name.as_str()) {
+            continue;
+        }
         if trace && i.is_multiple_of(1_000_000) {
             eprintln!(
                 "[route] bridge instances {i}/{} terminals {}",

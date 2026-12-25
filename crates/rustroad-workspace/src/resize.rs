@@ -1,11 +1,88 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Workspace boundaries for in-memory physical ECOs.
+use crate::pdk::PhysicalBundle;
+use crate::routing::{self, RoutingConfig};
 use crate::{Error, Result, Snapshot, Stage, pdk, physical};
 use rustroad_core::connectivity::{ConnectivityLimits, Master};
+use rustroad_core::routing::{CandidatePin, RouteInput};
 use rustroad_core::{Cell, Limits, Placed};
+use rustroad_core::{Design, Orientation};
 use rustroad_formats::{lef, verilog};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+pub fn read_routing_config(path: &Path) -> Result<RoutingConfig> {
+    let (text, _) = pdk::read_input(path, 1024 * 1024, "routing_config")?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// Immutable local escape model. New buffers have no geometry in this
+/// snapshot. Distinct synthetic nets disallow sharing either pin's escape.
+pub struct BufferAccess {
+    pub input: RouteInput,
+    pub pins: BTreeMap<String, [Vec<CandidatePin>; 2]>,
+}
+
+pub fn buffer_access<'a>(
+    snapshot: &Snapshot,
+    config: &RoutingConfig,
+    buffers: impl Iterator<Item = &'a Master>,
+) -> Result<BufferAccess> {
+    let design = &snapshot.metadata.design;
+    let bundle = snapshot
+        .metadata
+        .physical
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("missing physical design".into()))?;
+    let mut input = routing::buffer_input(
+        design,
+        bundle,
+        &snapshot.records().collect::<Vec<_>>(),
+        config,
+    )?;
+    let (_, _, indices) = routing::route_technology(bundle, config)?;
+    let mut pins = BTreeMap::new();
+    for m in buffers {
+        let mut classes = [Vec::new(), Vec::new()];
+        for (row, orientation) in [Orientation::N, Orientation::FS].into_iter().enumerate() {
+            for (i, pin) in m
+                .pins
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| !p.use_.is_supply())
+            {
+                let class =
+                    routing::access_class(m, orientation, m.size[1], i, &indices, &input.layers)?;
+                if class.shapes.is_empty() {
+                    return Err(Error::Invalid(format!(
+                        "no routing geometry for {}.{}",
+                        m.name, pin.name
+                    )));
+                }
+                let id = u32::try_from(input.access_classes.len())
+                    .map_err(|_| Error::Budget("access class count".into()))?;
+                input.access_classes.push(class);
+                classes[row].push(CandidatePin {
+                    class: id,
+                    net: u32::MAX - 1 - i as u32,
+                });
+            }
+        }
+        pins.insert(m.name.clone(), classes);
+    }
+    Ok(BufferAccess { input, pins })
+}
+
+/// Use exactly the placement keepouts produced by the supply planner.
+pub fn supply_keepouts(
+    design: &Design,
+    bundle: &PhysicalBundle,
+) -> Result<Vec<rustroad_core::Rect>> {
+    match &bundle.state {
+        Some(state) => crate::segmented_supply::placement_keepouts(design, bundle, &state.supply),
+        None => Ok(Vec::new()),
+    }
+}
 
 pub fn read_base(path: &Path, base: &str, limits: &Limits) -> Result<Snapshot> {
     let lock = crate::lock(path, false, false)?;
@@ -106,6 +183,28 @@ pub fn commit(
     changes: Option<Changes>,
     limits: &Limits,
     connection_limits: &ConnectivityLimits,
+) -> Result<crate::Summary> {
+    commit_with_detail(
+        path,
+        base,
+        changes,
+        limits,
+        connection_limits,
+        0,
+        |_, _, _| Ok(()),
+    )
+}
+
+/// Run the final timing check on the rebuilt connectivity and actual
+/// coordinates under the same lock, before publishing any revision.
+pub fn commit_with_detail(
+    path: &Path,
+    base: &str,
+    changes: Option<Changes>,
+    limits: &Limits,
+    connection_limits: &ConnectivityLimits,
+    passes: usize,
+    retime: impl FnOnce(&Design, &PhysicalBundle, &[Placed]) -> Result<()>,
 ) -> Result<crate::Summary> {
     let lock = crate::lock(path, false, true)?;
     crate::check_base(base, &crate::head(path)?)?;
@@ -209,15 +308,33 @@ pub fn commit(
                 .ok_or_else(|| Error::Invalid("clock ECO requires a clock tree".into()))?;
             tree.leaf_masters.extend(changes.clock_leaf_masters);
         }
+        if passes > 0 && bundle.config.is_none() {
+            return Err(Error::Invalid(
+                "post-resize detail requires physical configuration".into(),
+            ));
+        }
         if bundle.config.is_some() {
             let rows = rustroad_core::fixed::row_segments(design, limits.max_expansions)?;
+            let detail_work = if passes > 0 {
+                physical::relink(bundle)?;
+                physical::post_resize_detail(design, bundle, &mut placed, limits, passes)?
+            } else {
+                0
+            };
             let supply = bundle
                 .state
                 .take()
                 .ok_or_else(|| Error::Invalid("missing pre-placement supply".into()))?
                 .supply;
-            (records, metadata.expansions) =
-                physical::finish_placement(design, bundle, placed, limits, &rows, 0, supply)?;
+            (records, metadata.expansions) = physical::finish_placement(
+                design,
+                bundle,
+                placed,
+                limits,
+                &rows,
+                detail_work,
+                supply,
+            )?;
             if metadata.expansions > limits.max_expansions {
                 return Err(Error::Budget("physical ECO placement work exceeded".into()));
             }
@@ -232,6 +349,9 @@ pub fn commit(
         design.validate(limits)?;
         rustroad_core::validate_placement(design, &records, limits)?;
         pdk::validate_bundle(bundle, design, connection_limits)?;
+        if passes > 0 {
+            retime(design, bundle, &records)?;
+        }
     }
     metadata.parent_revision = base.to_owned();
     crate::commit(path, metadata, &records)

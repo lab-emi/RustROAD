@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Liberty Boolean equivalence and LEF footprint compatibility.
-use rusteda_core::liberty::{Cell, Direction, Func, Library, Table};
+use rusteda_core::liberty::{Cell, Direction, Func, Library, Table, TimingType};
 use rustroad_core::connectivity::{Direction as PhysicalDirection, Master};
 use rustroad_core::dont_use::DontUse;
 use std::collections::BTreeMap;
@@ -37,6 +37,8 @@ pub enum CellKind {
 pub struct Families {
     families: Vec<Family>,
     index: BTreeMap<String, (usize, usize)>,
+    inputs: BTreeMap<String, BTreeMap<String, Input>>,
+    capacity: BTreeMap<String, f64>,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -275,6 +277,27 @@ impl Families {
         masters: &BTreeMap<String, Master>,
         dont_use: DontUse<'_>,
     ) -> Self {
+        Self::with_slew(corners, masters, dont_use, f64::INFINITY)
+    }
+
+    pub(crate) fn input(&self, cell: &str, pin: &str) -> Input {
+        self.inputs
+            .get(cell)
+            .and_then(|pins| pins.get(pin))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn capacity(&self, variant: &Variant) -> f64 {
+        self.capacity.get(&variant.name).copied().unwrap_or(0.0)
+    }
+
+    pub(crate) fn with_slew(
+        corners: &[(String, Vec<Library>)],
+        masters: &BTreeMap<String, Master>,
+        dont_use: DontUse<'_>,
+        slew_ns: f64,
+    ) -> Self {
         let mut grouped: BTreeMap<_, Vec<_>> = BTreeMap::new();
         let indices: Vec<BTreeMap<_, _>> = corners
             .iter()
@@ -336,6 +359,27 @@ impl Families {
             }
         }
         let mut out = Self::default();
+        // Loads can be sequential, protected, or excluded for new use.
+        // Characterize them independently of replacement eligibility.
+        for index in &indices {
+            for (&name, &(cell, lib)) in index {
+                if !masters.contains_key(name) {
+                    continue;
+                }
+                let inputs = out.inputs.entry(name.to_owned()).or_default();
+                for pin in cell.inputs() {
+                    let entry = inputs.entry(pin.name.clone()).or_default();
+                    let cap = pin
+                        .rise_capacitance
+                        .into_iter()
+                        .chain(pin.fall_capacitance)
+                        .fold(lib.pin_capacitance(pin), f64::max)
+                        * lib.cap_unit_pf;
+                    entry.cap_pf = entry.cap_pf.max(cap);
+                    entry.asynchronous |= async_pin(cell, &pin.name);
+                }
+            }
+        }
         for (sig, variants) in grouped {
             let sequential = sig.state != "[]";
             let kind = if is_identity(&sig) {
@@ -389,6 +433,16 @@ impl Families {
                     outputs: sig.outputs.len(),
                 };
                 for (rank, v) in family.variants.iter().enumerate() {
+                    if family.kind == CellKind::Buffer {
+                        let cap = indices
+                            .iter()
+                            .map(|idx| {
+                                let (cell, lib) = idx[v.name.as_str()];
+                                load_limit(cell, lib, slew_ns)
+                            })
+                            .fold(f64::INFINITY, f64::min);
+                        out.capacity.insert(v.name.clone(), cap);
+                    }
                     out.index.insert(v.name.clone(), (out.families.len(), rank));
                 }
                 out.families.push(family);
@@ -413,4 +467,97 @@ impl Families {
 
 fn is_identity(sig: &Signature) -> bool {
     sig.state == "[]" && sig.inputs.len() == 1 && sig.outputs.len() == 1 && sig.outputs[0].1 == [2]
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub(crate) struct Input {
+    pub cap_pf: f64,
+    pub asynchronous: bool,
+}
+
+fn async_pin(cell: &Cell, name: &str) -> bool {
+    // Recovery/removal checks reside on the asynchronous input. Clear
+    // and preset propagation arcs reside on the output instead.
+    cell.pin(name).is_some_and(|p| {
+        p.arcs.iter().any(|a| {
+            matches!(
+                a.kind(),
+                TimingType::RecoveryRising
+                    | TimingType::RecoveryFalling
+                    | TimingType::RemovalRising
+                    | TimingType::RemovalFalling
+            )
+        })
+    }) || cell.outputs().flat_map(|p| &p.arcs).any(|a| {
+        matches!(a.kind(), TimingType::Clear | TimingType::Preset)
+            && a.related_pin.split_whitespace().any(|s| s == name)
+    }) || cell
+        .sequentials
+        .iter()
+        .flat_map(|s| [&s.clear, &s.preset])
+        .flatten()
+        .any(|func| func.vars().iter().any(|v| v == name))
+}
+
+/// Bound the routed load by the worst transition and delay slopes of
+/// both polarities. R is in ns/pF, a first-order 10-90% rise takes 2.2 RC.
+fn load_limit(cell: &Cell, lib: &Library, slew_ns: f64) -> f64 {
+    let mut limit = f64::INFINITY;
+    for pin in cell.outputs() {
+        let slew =
+            slew_ns.min(lib.pin_max_transition(pin).unwrap_or(f64::INFINITY) * lib.time_unit_ns);
+        if let Some(cap) = lib.pin_max_capacitance(pin) {
+            limit = limit.min(cap * lib.cap_unit_pf);
+        }
+        for a in &pin.arcs {
+            for t in [a.rise_transition.as_ref(), a.fall_transition.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                if let Some((base, Some(r))) = table_drive(t) {
+                    limit = limit
+                        .min(((slew / lib.time_unit_ns - base) / r).max(0.0) * lib.cap_unit_pf);
+                }
+            }
+            for t in [a.cell_rise.as_ref(), a.cell_fall.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                if let Some((_, Some(r))) = table_drive(t) {
+                    limit = limit.min(slew * lib.cap_unit_pf / (2.2 * r * lib.time_unit_ns));
+                }
+            }
+        }
+    }
+    limit * 0.80
+}
+
+#[test]
+fn async_classification_uses_liberty_arcs_and_state_functions() {
+    let source = r#"library (test) {
+        time_unit : "1ns"; capacitive_load_unit (1,pf);
+        cell (seq) {
+            ff (IQ, IQN) {clocked_on:"CK"; next_state:"RESET_B"; clear:"!kill"; preset:"force";}
+            pin (CK) { direction : input; }
+            pin (kill) { direction : input; }
+            pin (force) { direction : input; }
+            pin (low) { direction : input; }
+            pin (hi) { direction : input; }
+            pin (unusual) { direction : input;
+                timing () {related_pin:"CK"; timing_type:removal_rising;}
+            }
+            pin (RESET_B) { direction : input; }
+            pin (output) { direction : output; function : "IQ";
+                timing () {related_pin:"low";timing_type:clear;}
+                timing () {related_pin:"hi";timing_type:preset;}
+            }
+        }
+    }"#;
+    let lib = rusteda_formats::liberty::read_text(source, "test").unwrap();
+    let cell = lib.cell("seq").unwrap();
+    for pin in ["low", "hi", "kill", "force", "unusual"] {
+        assert!(async_pin(cell, pin), "{pin}");
+    }
+    assert!(!async_pin(cell, "RESET_B"));
+    assert!(!async_pin(cell, "CK"));
 }

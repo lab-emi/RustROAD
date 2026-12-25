@@ -3398,7 +3398,10 @@ fn repair_prepared<'a>(
                         )?);
                         break;
                     }
-                    if planner.upper_of(layer).is_none() {
+                    let expanded = request.jumper.max_gap_pitches
+                        > rustroad_core::jumper::JumperLimits::default().max_gap_pitches;
+                    let cumulative = row.kind.starts_with("cumulative_");
+                    if planner.upper_of(layer).is_none() && !(expanded && cumulative) {
                         unrepaired.push(stop("no routing layer above the violating layer")?);
                         break;
                     }
@@ -3550,21 +3553,52 @@ fn repair_prepared<'a>(
                     // only, keep cutting the longest run of the worst remaining
                     // island in a private trial. Only a fully judged set of cuts
                     // can enter the planner or change the published route.
-                    if request.jumper.max_gap_pitches
-                        > rustroad_core::jumper::JumperLimits::default().max_gap_pitches
-                        && !best.as_ref().is_some_and(|b| b.1)
-                    {
+                    if expanded && !best.as_ref().is_some_and(|b| b.1) {
                         // Prefer the short, low-capacitance edit. Only if it
                         // stalls, try a wider span on later layers, then on all.
-                        for (wide_upper, wide_base) in [(false, false), (true, false), (true, true)]
+                        // A cumulative row includes damage incurred before this
+                        // metal was deposited. If its own runs cannot clear it,
+                        // restart on successively lower routing layers of the
+                        // same gate island. Each attempt starts from the original
+                        // routes and shares the planner and evaluation budgets.
+                        let earlier = if cumulative {
+                            &prep.order[..rank[&layer]]
+                        } else {
+                            &[]
+                        };
+                        let lower = earlier
+                            .iter()
+                            .rev()
+                            .copied()
+                            .filter(|&l| input.layers[l as usize].vertical.is_some())
+                            .flat_map(|l| [(l, false, false), (l, true, true)]);
+                        for (base, wide_upper, wide_base) in [
+                            (layer, false, false),
+                            (layer, true, false),
+                            (layer, true, true),
+                        ]
+                        .into_iter()
+                        .chain(lower)
                         {
                             if best.as_ref().is_some_and(|b| b.1) {
                                 break;
                             }
+                            if planner.upper_of(base).is_none() {
+                                continue;
+                            }
                             let mut trial = routes_net.clone();
                             let mut chosen = Vec::new();
-                            let mut island = seeds.clone();
-                            let mut target_layer = layer;
+                            let mut island = if base == layer {
+                                seeds.clone()
+                            } else {
+                                let gates: BTreeSet<_> = row.gates.iter().collect();
+                                gate_names
+                                    .iter()
+                                    .filter(|(name, _)| gates.contains(name))
+                                    .map(|(_, pin)| *pin)
+                                    .collect()
+                            };
+                            let mut target_layer = base;
                             let longest = rustroad_core::jumper::JumperLimits {
                                 nearest_first: false,
                                 per_run: 1,
@@ -3574,7 +3608,7 @@ fn repair_prepared<'a>(
                             while inserted + chosen.len() < request.max_jumpers_per_net
                                 && jumpers.len() + chosen.len() < request.max_jumpers
                             {
-                                let wide = if target_layer == layer {
+                                let wide = if target_layer == base {
                                     wide_base
                                 } else {
                                     wide_upper
@@ -3594,8 +3628,8 @@ fn repair_prepared<'a>(
                                 let Some(cut) = cuts.into_iter().next() else {
                                     // A short upper run may leave no legal landing pair.
                                     // Reduce the gate's earlier contribution instead.
-                                    if target_layer != layer && wide_base {
-                                        target_layer = layer;
+                                    if rank[&target_layer] > rank[&base] && wide_base {
+                                        target_layer = base;
                                         continue;
                                     }
                                     break;
@@ -3649,12 +3683,18 @@ fn repair_prepared<'a>(
                                     }
                                     break;
                                 }
-                                if input.layers[next_layer as usize].vertical.is_none()
-                                    || planner.upper_of(next_layer).is_none()
+                                target_layer = if next_layer == layer
+                                    && worst.kind.starts_with("cumulative_")
+                                {
+                                    base
+                                } else {
+                                    next_layer
+                                };
+                                if input.layers[target_layer as usize].vertical.is_none()
+                                    || planner.upper_of(target_layer).is_none()
                                 {
                                     break;
                                 }
-                                target_layer = next_layer;
                                 let gates: BTreeSet<_> = worst.gates.iter().collect();
                                 island = gate_names
                                     .iter()

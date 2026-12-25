@@ -85,11 +85,16 @@ pub struct ResizerLimits {
     pub max_critical_paths: usize,
     pub max_path_depth: usize,
     pub max_new_cells: usize,
+    pub max_depth: usize,
+    pub post_resize_detail_passes: usize,
+    pub routing_config: Option<rustroad_workspace::routing::RoutingConfig>,
     pub max_density_pct: f64,
     pub hold_margin_ns: f64,
     pub max_skew_delta_ns: f64,
     pub area_margin_ns: f64,
+    /// Horizontal bound on DRV retries. Other edits stay within 128 sites.
     pub max_displacement_sites: u32,
+    /// Vertical bound on DRV retries. Other edits stay within 12 rows.
     pub max_displacement_rows: u32,
     pub long_wire_sites: u32,
     /// Conservative routed wire load used by the DRV guard, in fF/um.
@@ -107,12 +112,15 @@ impl Default for ResizerLimits {
             max_critical_paths: 32,
             max_path_depth: 512,
             max_new_cells: 8192,
+            max_depth: 6,
+            post_resize_detail_passes: 0,
+            routing_config: None,
             max_density_pct: 85.0,
             hold_margin_ns: 0.05,
             max_skew_delta_ns: 0.10,
             area_margin_ns: 0.10,
-            max_displacement_sites: 128,
-            max_displacement_rows: 12,
+            max_displacement_sites: 384,
+            max_displacement_rows: 36,
             long_wire_sites: 32,
             long_wire_cap_ff_per_um: 0.50,
             max_row_work: 64_000_000,
@@ -129,6 +137,8 @@ impl ResizerLimits {
             || !(1..=1024).contains(&self.max_critical_paths)
             || !(1..=65_536).contains(&self.max_path_depth)
             || self.max_new_cells > 250_000
+            || self.max_depth > 64
+            || self.post_resize_detail_passes > 16
             || !(0.0..=100.0).contains(&self.max_density_pct)
             || self.max_density_pct == 0.0
             || !self.hold_margin_ns.is_finite()
@@ -225,6 +235,7 @@ pub struct Report {
     pub legalization: LegalizationStats,
     pub iterations: usize,
     pub forward_nodes_evaluated: u64,
+    pub post_detail_retimed: bool,
     pub routed_nets_used: usize,
     pub routing_invalidated: bool,
     pub wall_ms: f64,
@@ -279,7 +290,19 @@ pub fn resize_with_device(
         request.rc_profile.is_none() && request.wire_rates.is_none(),
     )?;
     let masters = catalog.masters;
-    let families = family::Families::classify_with_dont_use(&libs, &masters, dont_use);
+    let slew_ns = sdc
+        .cmds
+        .iter()
+        .filter_map(|c| match &c.kind {
+            sdc::CmdKind::SetMaxTransition {
+                value,
+                objects: sdc::Obj::CurrentDesign,
+                ..
+            } => Some(*value),
+            _ => None,
+        })
+        .fold(f64::INFINITY, f64::min);
+    let families = family::Families::with_slew(&libs, &masters, dont_use, slew_ns);
     let design = &metadata.design;
     let legal = legalize::Legalizer::new(design, bundle, snapshot.records(), &request.limits)?;
     let rates = rc::WireModel::new(
@@ -288,6 +311,37 @@ pub fn resize_with_device(
         request.wire_rates,
         &catalog.layer_rc,
     )?;
+    let access_model = request
+        .limits
+        .routing_config
+        .as_ref()
+        .filter(|cfg| cfg.track_router.is_some())
+        .map(|cfg| {
+            rustroad_workspace::resize::buffer_access(
+                &snapshot,
+                cfg,
+                families.buffers().map(|v| &masters[&v.name]),
+            )
+        })
+        .transpose()?;
+    let checker = access_model
+        .as_ref()
+        .zip(request.limits.routing_config.as_ref())
+        .map(|(model, cfg)| {
+            rustroad_core::routing::PinAccessChecker::new(&model.input, &cfg.limits)
+        })
+        .transpose()?;
+    let access = |master: &rustroad_core::connectivity::Master, orientation, origin| {
+        if let Some((model, checker)) = access_model.as_ref().zip(checker.as_ref())
+            && let Some(pins) = model.pins.get(&master.name)
+        {
+            return Ok(checker.pins_accessible_at(
+                &pins[usize::from(orientation == rustroad_core::Orientation::FS)],
+                origin,
+            )?);
+        }
+        Ok(true)
+    };
     let (model, netlist) = model::Model::from_bundle(bundle, masters)?;
     let rc = rc::RcTable::new(&model, &netlist, &legal, request.phase, &rates)?;
     let routed_nets_used = rc.routed_nets;
@@ -309,8 +363,9 @@ pub fn resize_with_device(
         .width
         .unsigned_abs()
         .saturating_mul(u64::from(limits.long_wire_sites));
-    let out = transforms::optimize(transforms::Problem {
+    let mut out = transforms::optimize(transforms::Problem {
         model,
+        access: &access,
         netlist,
         legal,
         rc,
@@ -324,13 +379,47 @@ pub fn resize_with_device(
         device,
     })?;
     let routing_invalidated = out.changes.is_some() && has_routes;
+    drop(checker);
+    drop(access_model);
     drop(snapshot);
-    let summary = rustroad_workspace::resize::commit(
+    let mut retimed = false;
+    let summary = rustroad_workspace::resize::commit_with_detail(
         path,
         &request.base_rev,
         out.changes,
         placement,
         connectivity,
+        limits.post_resize_detail_passes,
+        |design, bundle, records| {
+            let update = || -> Result<_> {
+                let legal =
+                    legalize::Legalizer::new(design, bundle, records.iter().copied(), &limits)?;
+                let masters = bundle
+                    .connectivity
+                    .masters
+                    .iter()
+                    .map(|m| (m.name.clone(), m.clone()))
+                    .collect();
+                let (model, nl) = model::Model::from_bundle(bundle, masters)?;
+                let mut rc = rc::RcTable::new(&model, &nl, &legal, Phase::PostPlace, &out.rates)?;
+                let (libs, sdc) = out.inputs;
+                let timing = session::Timing::new_with_device(
+                    nl, libs, sdc, &mut rc, &limits, device, false,
+                )?;
+                let view = timing.view();
+                Ok((
+                    session::Checks::new(view.keys, view.corners)?.corners,
+                    timing.forward_nodes(),
+                ))
+            };
+            let (after, nodes) = update().map_err(|e| {
+                rustroad_workspace::Error::Invalid(format!("post-detail timing: {e}"))
+            })?;
+            out.after = after;
+            out.forward_nodes = out.forward_nodes.saturating_add(nodes);
+            retimed = true;
+            Ok(())
+        },
     )?;
     let compute_device =
         (device != rusteda_compute::device::DeviceChoice::Cpu).then(|| device.name().to_owned());
@@ -348,6 +437,7 @@ pub fn resize_with_device(
         legalization: out.legalization,
         iterations: out.iterations,
         forward_nodes_evaluated: out.forward_nodes,
+        post_detail_retimed: retimed,
         routed_nets_used,
         routing_invalidated,
         wall_ms: start.elapsed().as_secs_f64() * 1000.0,

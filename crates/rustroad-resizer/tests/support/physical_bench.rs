@@ -161,7 +161,10 @@ endmodule
             (edit, name, master, [current.x, current.y])
         };
         let placement = legal
-            .plan(&instance, &model.masters[master], anchor)
+            .plan(&instance, &model.masters[master], anchor, &|_, _, _| {
+                Ok(true)
+            })
+            .unwrap()
             .unwrap();
         let start = Instant::now();
         let (candidate, _) = timing

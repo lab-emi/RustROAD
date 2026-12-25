@@ -612,6 +612,114 @@ fn gf180mcud_tight_clock_closes() {
 }
 
 #[test]
+fn drv_only_repairs_coupled_wire_before_timing_optimization() {
+    let Some(pdk) = pdk(Process::Sky) else {
+        eprintln!("SKY130A unavailable, skipping long-wire fixture");
+        return;
+    };
+    let scratch = Scratch::new("long_wire");
+    let constraints = fs::read_to_string(timing_sdc(&scratch, 10., 0.)).unwrap();
+    let sdc = scratch.file(
+        "wire.sdc",
+        constraints.replace("set_max_fanout 5", "set_max_fanout 16"),
+    );
+    let run = |rate: &str| {
+        let ws = placed(&scratch, &pdk, rate);
+        let text = execute(
+            cli(&ws)
+                .args([
+                    "resize",
+                    "--base-rev",
+                    "rev3",
+                    "--repair-drv",
+                    "--max-iterations",
+                    "1",
+                    "--long-wire-cap-ff-per-um",
+                    rate,
+                    "--wire-r-per-um",
+                    "0.2",
+                    "--wire-c-per-um",
+                    "0.000002",
+                    "--json",
+                    "--lib",
+                ])
+                .arg(format!("tt={}", pdk.library[0].display()))
+                .arg("--sdc")
+                .arg(&sdc),
+        );
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    let low = run("0.01");
+    let high = run("3.0");
+    assert_eq!(low["before"], high["before"]);
+    assert_ne!(low["transforms"], high["transforms"]);
+    assert_eq!(high["transforms"]["hold_buffers"], 0);
+}
+
+#[test]
+fn post_resize_detail_retimes_the_published_placement() {
+    let Some(pdk) = pdk(Process::Sky) else {
+        eprintln!("SKY130A unavailable, skipping detailed resize fixture");
+        return;
+    };
+    let scratch = Scratch::new("detail");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdk");
+    let mut config: Value =
+        serde_json::from_slice(&fs::read(fixtures.join("sky130-power-io.json")).unwrap()).unwrap();
+    config["placer"] = json!({"detailed_passes":0});
+    let config = scratch.file("detail.json", config.to_string());
+    let mut rtl = format!(
+        "module chip(input a,output [7:0] y);\nwire n;\n{} drv (.A(a),.X(n));\n",
+        pdk.buf
+    );
+    for i in 0..8 {
+        rtl.push_str(&format!("{} u{i} (.A(n),.X(y[{i}]));\n", pdk.buf));
+    }
+    rtl.push_str("endmodule\n");
+    let workspace = import_and_place(&scratch, &pdk, "detail", rtl, Some(&config));
+    let sdc = scratch.file(
+        "detail.sdc",
+        concat!(
+            "create_clock -name core -period 3\n",
+            "set_input_delay -clock core 0.02 [get_ports a]\n",
+            "set_output_delay -clock core 0.02 [get_ports y*]\n",
+            "set_max_fanout 3 [current_design]\n",
+        ),
+    );
+    let run = |rev: &str, passes: &str| {
+        let out = execute(
+            cli(&workspace)
+                .args([
+                    "resize",
+                    "--base-rev",
+                    rev,
+                    "--repair-drv",
+                    "--max-depth",
+                    "2",
+                    "--post-resize-detail-passes",
+                    passes,
+                    "--wire-r-per-um",
+                    "0.2",
+                    "--wire-c-per-um",
+                    "0.000002",
+                    "--json",
+                    "--lib",
+                ])
+                .arg(format!("tt={}", pdk.library[0].display()))
+                .arg("--sdc")
+                .arg(&sdc),
+        );
+        serde_json::from_str::<Value>(&out).unwrap()
+    };
+    let report = run("rev2", "1");
+    assert_eq!(report["post_detail_retimed"], true);
+    assert!(report["transforms"]["buffers_inserted"].as_u64().unwrap() > 0);
+    let refreshed = run("rev3", "0");
+    assert_eq!(refreshed["post_detail_retimed"], false);
+    assert_eq!(report["after"], refreshed["before"]);
+}
+
+#[test]
 fn post_route_uses_wire_geometry_and_rolls_back_density_failures() {
     let Some(pdk) = pdk(Process::Sky) else {
         eprintln!("SKY130A unavailable, skipping routed resizer test");

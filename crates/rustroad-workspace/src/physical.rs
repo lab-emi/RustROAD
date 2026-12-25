@@ -2695,7 +2695,13 @@ fn analytic_problem<'config>(
     limits: &Limits,
     mut diagnostic: Option<&mut DiagnosticPreparation>,
 ) -> Result<AnalyticProblem<'config>> {
-    let (moving, net_order) = canonical::order(design, &bundle.connectivity)?;
+    let (mut moving, net_order) = canonical::order(design, &bundle.connectivity)?;
+    // Tap sites are already reserved in free_intervals. An ECO starts with
+    // taps installed, unlike initial placement.
+    if !bundle.generated_taps.is_empty() {
+        let taps: HashSet<_> = bundle.generated_taps.iter().map(String::as_str).collect();
+        moving.retain(|&i| !taps.contains(design.cells[i].name.as_str()));
+    }
     let mut variable = vec![None; placed.len()];
     for (j, &i) in moving.iter().enumerate() {
         variable[i] = Some(j as u32);
@@ -2851,6 +2857,49 @@ fn exclude_supply(
         return Err(Error::Budget("supply placement intervals".into()));
     }
     block_intervals(open, &blocked, design.site.width, design.site.height)
+}
+
+/// Re-use the canonical, obstacle-filtered problem, including the live
+/// supply grid. All seeds are the legalized ECO coordinates.
+pub(super) fn post_resize_detail(
+    design: &Design,
+    bundle: &PhysicalBundle,
+    placed: &mut [Placed],
+    limits: &Limits,
+    passes: usize,
+) -> Result<usize> {
+    let cfg = bundle
+        .config
+        .as_ref()
+        .filter(|c| c.placer.is_some())
+        .ok_or_else(|| Error::Invalid("post-resize detail requires a placer".into()))?;
+    let gap = i64::from(cfg.cell_spacing_sites)
+        .checked_mul(design.site.width)
+        .ok_or_else(|| Error::Budget("post-resize cell spacing".into()))?;
+    let AnalyticProblem {
+        moving,
+        mut problem,
+        limits: place_limits,
+        config,
+        ..
+    } = analytic_problem(design, bundle, placed, gap, limits, None)?;
+    let state = bundle
+        .state
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("missing pre-placement supply".into()))?;
+    problem.intervals = exclude_supply(design, bundle, &state.supply, problem.intervals)?;
+    let mut config = config.clone();
+    config.detailed_passes = passes;
+    let seeds = moving
+        .iter()
+        .map(|&i| Some([placed[i].x, placed[i].y]))
+        .collect::<Vec<_>>();
+    let result = rustroad_core::place::place_seeded(&problem, &seeds, &config, &place_limits)?;
+    for (&i, &[x, y]) in moving.iter().zip(&result.positions) {
+        placed[i].x = x;
+        placed[i].y = y;
+    }
+    usize::try_from(result.work).map_err(|_| Error::Budget("post-resize work".into()))
 }
 
 /// Analytic placement precedes physical tap/filler insertion, as before.

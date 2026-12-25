@@ -2107,3 +2107,61 @@ fn whole_net_rows_see_metal_that_no_process_stage_reaches() {
         serde_json::to_string(&again).unwrap()
     );
 }
+
+#[test]
+fn cumulative_upper_metal_can_be_repaired_on_its_lower_gate_island() {
+    // M3 is the top routing layer. Its area alone is harmless, but the
+    // earlier M2 contribution puts the gate over its cumulative limit.
+    let tech = TECHNOLOGY
+        .replace("END M2\n", "ANTENNAAREARATIO 100000 ; END M2\n")
+        .replace(" ; END M3\n", " ; ANTENNACUMAREARATIO 28 ; END M3\n");
+    let f = routed_with_technology(PLAIN, &tech);
+    let before = check_antenna(&f.workspace, &request(None), &limits()).unwrap();
+    let mut bad = before.checks.iter().filter(|r| r.violated);
+    let row = bad.next().unwrap();
+    assert!(bad.next().is_none());
+    assert_eq!(
+        (row.layer.as_str(), row.kind.as_str()),
+        ("M3", "cumulative_area")
+    );
+    assert!(row.metal_um2 / row.denominator_um2 < row.effective_limit);
+    assert!(!row.exceeds_lef_limit);
+
+    let verilog = || {
+        let mut bytes = Vec::new();
+        read(&f.workspace, &limits())
+            .unwrap()
+            .export_verilog_with_power(true, &mut bytes)
+            .unwrap();
+        bytes
+    };
+    let original = verilog();
+    let base = fs::read_to_string(f.workspace.join("HEAD")).unwrap();
+    let req = RepairRequest {
+        jumper: rustroad_core::jumper::JumperLimits {
+            max_gap_pitches: 8,
+            ..Default::default()
+        },
+        max_jumpers_per_net: 1,
+        max_jumpers: 1,
+        ..Default::default()
+    };
+    let repaired = repair_antenna(&f.workspace, base.trim(), &req, &limits()).unwrap();
+    assert_eq!(
+        (repaired.status, repaired.after.violations),
+        ("repaired", 0)
+    );
+    assert_eq!(repaired.jumpers.len(), 1);
+    let cut = &repaired.jumpers[0];
+    assert_eq!(
+        (&cut.net, cut.layer.as_str(), cut.upper.as_str()),
+        (&row.net, "M2", "M3")
+    );
+    assert_eq!(original, verilog(), "no extra diode or change in fanout");
+    let after = check_antenna(&f.workspace, &request(None), &limits()).unwrap();
+    assert_eq!(after.status, "passed");
+    assert!(after.checks.iter().any(|r| r.kind == row.kind
+        && r.layer == row.layer
+        && r.gates == row.gates
+        && r.ratio <= row.effective_limit));
+}

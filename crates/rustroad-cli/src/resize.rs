@@ -31,6 +31,15 @@ pub(crate) struct Args {
     /// Long-wire guard capacitance in fF per micron.
     #[arg(long, default_value_t = ResizerLimits::default().long_wire_cap_ff_per_um)]
     long_wire_cap_ff_per_um: f64,
+    /// Maximum number of inserted stages on a source-to-sink path.
+    #[arg(long, default_value_t = ResizerLimits::default().max_depth)]
+    max_depth: usize,
+    /// Seeded detailed placement passes before the final timing update.
+    #[arg(long, default_value_t = 0)]
+    post_resize_detail_passes: usize,
+    /// Track routing configuration for local buffer pin escape checks.
+    #[arg(long)]
+    routing_config: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "post-place")]
     phase: PhaseArg,
     #[arg(long)]
@@ -131,6 +140,12 @@ impl Args {
                 operations,
                 limits: ResizerLimits {
                     max_iterations: self.max_iterations,
+                    max_depth: self.max_depth,
+                    post_resize_detail_passes: self.post_resize_detail_passes,
+                    routing_config: self
+                        .routing_config
+                        .map(|p| rustroad_workspace::resize::read_routing_config(&p))
+                        .transpose()?,
                     long_wire_cap_ff_per_um: self.long_wire_cap_ff_per_um,
                     max_density_pct: self.max_density_pct,
                     hold_margin_ns: self.hold_margin_ns,

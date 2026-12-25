@@ -177,6 +177,10 @@ impl WireModel {
             .is_some_and(|r| r.ohm_per_um == 0.0 && r.pf_per_um == 0.0)
     }
 
+    pub fn stage_cap_per_dbu(&self) -> f64 {
+        (self.axis[0].pf_per_um + self.axis[1].pf_per_um) / (2.0 * self.units)
+    }
+
     pub fn units(&self) -> f64 {
         self.units
     }
@@ -352,7 +356,7 @@ pub(crate) fn distance(a: [i64; 2], b: [i64; 2]) -> u64 {
     a[0].abs_diff(b[0]).saturating_add(a[1].abs_diff(b[1]))
 }
 
-fn mst(at: &[[i64; 2]]) -> (u64, Vec<(usize, usize)>) {
+pub(crate) fn mst(at: &[[i64; 2]]) -> (u64, Vec<(usize, usize)>) {
     if at.len() <= 64 {
         prim(at)
     } else {
@@ -769,6 +773,16 @@ mod tests {
         }
         assert_eq!(signal_cap(&[]), None);
     }
+    #[test]
+    fn thirty_third_terminal_keeps_the_shared_trunk() {
+        let line: Vec<_> = (0..35).map(|i| [i * 1_000, 0]).collect();
+        for n in 31..=35 {
+            let (wire, edges) = mst(&line[..n]);
+            assert_eq!(wire, (n - 1) as u64 * 1_000);
+            assert_eq!(edges.len(), n - 1);
+        }
+    }
+
     #[test]
     fn large_net_mst_tracks_prim_across_cutoff_and_coincident_pins() {
         for n in [32, 33, 64, 65, 123, 256] {

@@ -187,6 +187,10 @@ impl Timing {
         })
     }
 
+    pub fn into_inputs(self) -> (Vec<(String, Vec<Library>)>, Sdc) {
+        (self.corner_libs, self.sdc)
+    }
+
     pub fn view(&self) -> TimingView<'_> {
         let c = &self.current;
         TimingView {

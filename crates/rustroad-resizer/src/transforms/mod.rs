@@ -22,14 +22,17 @@ use ruststa::engine::prop::SlackRecord;
 use ruststa::engine::types::{An, NodeId};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod depth;
 mod drv;
 mod hold;
 mod setup;
+mod steiner;
 
 const EPSILON: f64 = 1e-9;
 
 pub(crate) struct Problem<'a> {
     pub model: Model<'a>,
+    pub access: &'a crate::legalize::Access<'a>,
     pub netlist: GateNetlist,
     pub legal: Legalizer,
     pub rc: RcTable,
@@ -45,6 +48,8 @@ pub(crate) struct Problem<'a> {
 
 pub(crate) struct Outcome {
     pub before: Vec<CornerMetrics>,
+    pub inputs: (Vec<(String, Vec<Library>)>, Sdc),
+    pub rates: WireModel,
     pub after: Vec<CornerMetrics>,
     pub changes: Option<Changes>,
     pub transforms: TransformCounts,
@@ -97,9 +102,21 @@ enum Target {
     Area,
 }
 
+fn repair_passes(operations: Operations) -> [(Pass, bool); 6] {
+    [
+        (Pass::Drv, operations.repair_drv),
+        (Pass::LongWire, operations.repair_drv),
+        (Pass::Setup, operations.repair_setup),
+        (Pass::Hold, operations.repair_hold),
+        (Pass::Skew, operations.useful_skew),
+        (Pass::Area, operations.recover_area),
+    ]
+}
+
 pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
     let Problem {
         model,
+        access,
         netlist,
         mut legal,
         mut rc,
@@ -123,12 +140,12 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
             } => Some(*value),
             _ => None,
         }))
-        .filter(|&v| v.is_finite() && v >= 2.0)
+        .filter(|&v| v.is_finite() && v > 0.0)
         .fold(16.0f64, f64::min)
         .floor() as usize;
     // Respect tighter design-wide SDC limits as well as Liberty. A
     // one-sink limit cannot be repaired by branching and stays a STA check.
-    let default_max_fanout = default_max_fanout.clamp(2, 16);
+    let default_max_fanout = default_max_fanout.clamp(1, 16);
     let mut timing = Timing::new_with_device(
         netlist,
         libs,
@@ -136,7 +153,7 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
         &mut rc,
         limits,
         device,
-        operations.recover_area,
+        operations.recover_area || operations.repair_drv,
     )?;
     let mut checks = {
         let v = timing.view();
@@ -151,14 +168,7 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
     let mut leaf_masters = BTreeMap::new();
     let mut forward_nodes = timing.forward_nodes();
     let mut long_wire_checked = rates.zero() || !operations.repair_drv;
-    let passes = [
-        (Pass::Drv, operations.repair_drv),
-        (Pass::LongWire, operations.repair_drv),
-        (Pass::Setup, operations.repair_setup),
-        (Pass::Hold, operations.repair_hold),
-        (Pass::Skew, operations.useful_skew),
-        (Pass::Area, operations.recover_area),
-    ];
+    let passes = repair_passes(operations);
     for _ in 0..limits.max_iterations {
         iterations += 1;
         let mut accepted = false;
@@ -190,9 +200,14 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                         (String::new(), String::new()),
                         remaining_cells > 0,
                         default_max_fanout,
+                        rates.stage_cap_per_dbu(),
                     );
                     match pass {
-                        Pass::Drv => plan.drv_combined_batch(&mut sequence, remaining_cells),
+                        Pass::Drv => plan.drv_combined_batch(
+                            &mut sequence,
+                            remaining_cells,
+                            long_wire_checked && !rates.zero(),
+                        ),
                         Pass::LongWire => plan
                             .long_wire_guard_batch(&mut sequence, remaining_cells, rates.units())
                             .into_iter()
@@ -225,7 +240,9 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                         &model.masters,
                         batch.proposals,
                         &mut legalization,
-                    );
+                        access,
+                        &families,
+                    )?;
                     if kept.is_empty() {
                         continue;
                     }
@@ -263,6 +280,28 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                         }
                     };
                     forward_nodes = forward_nodes.saturating_add(candidate.forward_nodes());
+                    if !depth::allowed(&candidate.netlist, &model, &families, limits.max_depth) {
+                        legal.rollback_apply(batch_undo);
+                        rc.rollback(undo);
+                        // Preserve independent driver upgrades if extending an
+                        // existing path would exceed the insertion budget.
+                        if pass == Pass::LongWire
+                            && batch
+                                .proposals
+                                .iter()
+                                .any(|p| matches!(p.kind, Kind::Buffer))
+                        {
+                            batches.push(ProposalBatch {
+                                target: batch.target,
+                                proposals: batch
+                                    .proposals
+                                    .into_iter()
+                                    .filter(|p| !matches!(p.kind, Kind::Buffer))
+                                    .collect(),
+                            });
+                        }
+                        continue;
+                    }
                     if !accept(&checks, &candidate.checks, batch.target, limits) {
                         legal.rollback_apply(batch_undo);
                         transforms.rollbacks += 1;
@@ -301,6 +340,7 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                                 (String::new(), String::new()),
                                 remaining_cells > 0,
                                 default_max_fanout,
+                                rates.stage_cap_per_dbu(),
                             );
                             batches
                                 .extend(plan.drv_fallback_batches(&mut sequence, remaining_cells));
@@ -350,6 +390,7 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                 generated,
                 budget,
                 default_max_fanout,
+                rates.stage_cap_per_dbu(),
             );
             let mut consecutive_fail = 0usize;
             for proposal in plan
@@ -360,11 +401,13 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                 if consecutive_fail >= 16 {
                     break;
                 }
-                let allowed = proposal.place.as_ref().and_then(|p| {
+                let allowed = if let Some(p) = &proposal.place {
                     legal
-                        .plan(&p.instance, &model.masters[&p.master], p.anchor)
+                        .plan(&p.instance, &model.masters[&p.master], p.anchor, access)?
                         .map(|pos| (p.instance.as_str(), pos))
-                });
+                } else {
+                    None
+                };
                 if proposal.place.is_some() && allowed.is_none() {
                     legalization.rejected += 1;
                     transforms.rollbacks += 1;
@@ -389,7 +432,9 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                         Err(e) => return Err(e),
                     };
                 forward_nodes = forward_nodes.saturating_add(candidate.forward_nodes());
-                if !accept(&checks, &candidate.checks, proposal.target, limits) {
+                if !depth::allowed(&candidate.netlist, &model, &families, limits.max_depth)
+                    || !accept(&checks, &candidate.checks, proposal.target, limits)
+                {
                     transforms.rollbacks += 1;
                     rc.rollback(undo);
                     consecutive_fail += 1;
@@ -435,6 +480,8 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
         .then(|| model.finish(timing.view().nl, &legal, leaf_masters))
         .transpose()?;
     Ok(Outcome {
+        inputs: timing.into_inputs(),
+        rates,
         before,
         after: checks.corners,
         changes,
@@ -469,7 +516,9 @@ fn legalize_batch(
     masters: &BTreeMap<String, rustroad_core::connectivity::Master>,
     proposals: Vec<Proposal>,
     stats: &mut LegalizationStats,
-) -> BatchPlacement {
+    access: &crate::legalize::Access<'_>,
+    families: &Families,
+) -> Result<BatchPlacement> {
     let mut batch = BatchPlacement::default();
     let mut iter = proposals.into_iter().peekable();
     while let Some(first) = iter.next() {
@@ -483,9 +532,49 @@ fn legalize_batch(
             batch.kept.push(iter.next().unwrap());
         }
         let mut complete = true;
-        for proposal in &batch.kept[start..] {
-            let Some(at) = &proposal.place else { continue };
-            let Some(pos) = legal.plan(&at.instance, &masters[&at.master], at.anchor) else {
+        for proposal in &mut batch.kept[start..] {
+            let Some(at) = &mut proposal.place else {
+                continue;
+            };
+            // Avoid adding a long detour for a purely preventive wire edit.
+            let expand = matches!(proposal.target, Target::Drv(_));
+            let mut selected = legal.plan_with_retry(
+                &at.instance,
+                &masters[&at.master],
+                at.anchor,
+                access,
+                expand,
+            )?;
+            // A legal row need not provide an escape for every master.
+            // Try stronger pin-compatible options, then reject this entire
+            // tree. The subsequent STA transaction sees the actual masters.
+            if selected.is_none()
+                && let Edit::InsertBuffer { cell, sinks, .. } = &mut proposal.edit
+                && let Some((family, rank)) = families.family(cell)
+            {
+                let initial = &family.variants[rank];
+                let mid = [0, 1].map(|i| at.anchor[i].saturating_add(masters[cell].size[i] / 2));
+                for alt in &family.variants[rank + 1..] {
+                    if !allowed_cell(&alt.name, family.kind, proposal.target)
+                        || families.capacity(alt) < families.capacity(initial)
+                        || alt.max_fanout.is_some_and(|f| f < sinks.len() as f64)
+                    {
+                        continue;
+                    }
+                    let master = &masters[&alt.name];
+                    let anchor = cell_origin(mid, master);
+                    if let Some(pos) =
+                        legal.plan_with_retry(&at.instance, master, anchor, access, expand)?
+                    {
+                        cell.clone_from(&alt.name);
+                        at.master.clone_from(&alt.name);
+                        at.anchor = anchor;
+                        selected = Some(pos);
+                        break;
+                    }
+                }
+            }
+            let Some(pos) = selected else {
                 complete = false;
                 break;
             };
@@ -503,7 +592,7 @@ fn legalize_batch(
             batch.kept.truncate(start);
         }
     }
-    batch
+    Ok(batch)
 }
 
 fn has_work(pass: Pass, checks: &Checks) -> bool {
@@ -643,6 +732,7 @@ struct Planner<'a> {
     generated: (String, String),
     allow_new_cell: bool,
     default_max_fanout: usize,
+    stage_cap_per_dbu: f64,
     nodes: FxHashMap<SessionNodeKey, NodeId>,
     port_nets: BTreeMap<u32, NetId>,
     clocks: BTreeSet<NetId>,
@@ -667,6 +757,7 @@ impl<'a> Planner<'a> {
         generated: (String, String),
         allow_new_cell: bool,
         default_max_fanout: usize,
+        stage_cap_per_dbu: f64,
     ) -> Self {
         let nodes = view
             .keys
@@ -690,6 +781,7 @@ impl<'a> Planner<'a> {
             generated,
             allow_new_cell,
             default_max_fanout,
+            stage_cap_per_dbu,
             nodes,
             port_nets,
             clocks: BTreeSet::new(),
@@ -741,6 +833,16 @@ impl<'a> Planner<'a> {
         let driver = drivers.next()?;
         (drivers.next().is_none() && pin_info(self.view.nl, driver).direction == PinDir::Output)
             .then_some(driver)
+    }
+
+    fn node_name(&self, key: SessionNodeKey) -> (&str, &str, u32) {
+        match key {
+            SessionNodeKey::Pin(pin) => {
+                let info = pin_info(self.view.nl, pin);
+                (info.instance, info.pin, 0)
+            }
+            SessionNodeKey::PortBit(bit) => ("", "", bit),
+        }
     }
 
     fn location(&self, key: SessionNodeKey) -> Option<[i64; 2]> {
@@ -911,7 +1013,7 @@ impl<'a> Planner<'a> {
         variants.sort_by(|a, b| {
             let score = |v: &Variant| match target {
                 Target::Hold(_) => (v.delay_ns.unwrap() - wanted_delay).abs(),
-                Target::Drv(_) => v.drive.unwrap_or(v.area),
+                Target::Drv(_) | Target::LongWire => v.drive.unwrap_or(v.area),
                 _ => v.delay_ns.unwrap(),
             };
             score(a)
@@ -919,7 +1021,9 @@ impl<'a> Planner<'a> {
                 .then(a.area.total_cmp(&b.area))
                 .then(a.name.cmp(&b.name))
         });
-        variants.truncate(8);
+        if matches!(target, Target::Hold(_) | Target::Setup) {
+            variants.truncate(8);
+        }
         variants
     }
 
@@ -1071,7 +1175,7 @@ impl<'a> Planner<'a> {
             .collect();
         list.sort_by(|a, b| {
             a.2.total_cmp(&b.2)
-                .then(key_order(a.1).cmp(&key_order(b.1)))
+                .then_with(|| self.node_name(a.1).cmp(&self.node_name(b.1)))
                 .then(a.0.cmp(&b.0))
         });
         list.truncate(self.limits.max_critical_paths);
@@ -1324,6 +1428,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn long_wire_is_part_of_drv_before_setup_and_hold() {
+        let ops = Operations::default();
+        assert!(matches!(
+            repair_passes(ops),
+            [
+                (Pass::Drv, true),
+                (Pass::LongWire, true),
+                (Pass::Setup, true),
+                (Pass::Hold, true),
+                ..
+            ]
+        ));
+        assert!(matches!(
+            repair_passes(Operations {
+                repair_drv: false,
+                ..ops
+            }),
+            [(Pass::Drv, false), (Pass::LongWire, false), ..]
+        ));
+    }
+
+    #[test]
     fn drv_batches_may_leave_violations_but_must_preserve_total_and_worst() {
         let a = (0, SessionNodeKey::PortBit(0), LimitKind::MaxTransition);
         let b = (0, SessionNodeKey::PortBit(1), LimitKind::MaxCapacitance);
@@ -1391,7 +1517,15 @@ mod tests {
             insert("b", "small", "good"),
         ];
         let mut stats = LegalizationStats::default();
-        let batch = legalize_batch(&mut legal, &masters, proposals, &mut stats);
+        let batch = legalize_batch(
+            &mut legal,
+            &masters,
+            proposals,
+            &mut stats,
+            &|_, _, _| Ok(true),
+            &Families::default(),
+        )
+        .unwrap();
         assert_eq!(stats.rejected, 2);
         assert_eq!(
             (batch.kept.len(), batch.placed.len(), batch.undo.len()),

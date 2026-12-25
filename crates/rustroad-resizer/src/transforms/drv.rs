@@ -2,13 +2,26 @@
 //! Electrical limits, spatial buffer trees and long-wire protection.
 use super::*;
 type DrvEntry = ((usize, SessionNodeKey, LimitKind), NetId);
-type DrvPolicy<'a> = (
-    Vec<DrvEntry>,
-    Vec<&'a Variant>,
-    Option<&'a Variant>,
-    Option<&'a Variant>,
-    usize,
-);
+fn in_window(slack: f64, worst: f64) -> bool {
+    slack.is_finite() && worst.is_finite() && slack <= worst + 0.3
+}
+
+/// Output bits retain their external net. An ambiguous port alias or an
+/// unplaced boundary contact cannot safely be split this way.
+fn output_drive(
+    ports: &[crate::model::PortTerminal],
+    at: [i64; 2],
+    rate: f64,
+    drives: &[steiner::Drive],
+) -> Option<usize> {
+    let [port] = ports else {
+        return None;
+    };
+    if port.direction != PortDir::Output {
+        return None;
+    }
+    steiner::select(drives, distance(at, port.at?) as f64 * rate, 1)
+}
 
 impl Planner<'_> {
     fn fresh_name_pair(
@@ -44,274 +57,164 @@ impl Planner<'_> {
             })
     }
 
-    /// Build a spatial balanced multi-level buffer tree for a high-fanout/high-cap
-    /// net in a single atomic batch of `Edit::InsertBuffer` operations.
+    fn loads(&self, sinks: &[PlacedSink]) -> Vec<steiner::Load> {
+        sinks
+            .iter()
+            .enumerate()
+            .map(|(id, s)| {
+                let p = pin_info(self.view.nl, s.pin);
+                steiner::Load {
+                    id,
+                    at: s.at,
+                    pin_pf: self.families.input(p.cell, p.pin).cap_pf,
+                    depth: 0,
+                    violating: false,
+                }
+            })
+            .collect()
+    }
+
+    fn drives(&self, variants: &[&Variant]) -> Vec<steiner::Drive> {
+        variants
+            .iter()
+            .map(|v| steiner::Drive {
+                input_pf: self
+                    .buffer_input_pin(&v.name)
+                    .map_or(0.0, |p| self.families.input(&v.name, p).cap_pf),
+                capacity_pf: self.families.capacity(v),
+                fanout: v
+                    .max_fanout
+                    .map_or(self.default_max_fanout, |f| f.floor() as usize)
+                    .min(self.default_max_fanout),
+            })
+            .collect()
+    }
+
+    fn wire_rate(&self) -> f64 {
+        self.limits.long_wire_cap_ff_per_um * 1e-3
+            / f64::from(self.model.bundle.technology.dbu_per_micron)
+    }
+
+    /// Distinguish the near-critical window from an actual setup
+    /// violation. If the driver has spare fanout, leave violating
+    /// endpoints on the driver and buffer only their siblings.
+    fn classify_loads(&self, sinks: &[PlacedSink], loads: &mut [steiner::Load]) -> bool {
+        let mut critical = false;
+        for (b, c) in self.view.backward.iter().zip(&self.checks.corners) {
+            let Some(worst) = c.worst_setup_slack_ns else {
+                continue;
+            };
+            for (sink, load) in sinks.iter().zip(loads.iter_mut()) {
+                let Some(n) = self.nodes.get(&SessionNodeKey::Pin(sink.pin)) else {
+                    continue;
+                };
+                for p in &b.pin_slack[n.index()] {
+                    let slack = p[An::Late.index()];
+                    if in_window(slack, worst) {
+                        critical = true;
+                        load.violating |= slack < 0.;
+                    }
+                }
+            }
+        }
+        critical
+    }
+
+    /// The topology is planned entirely before allocating generated names.
+    /// Each parent consumes its children's input pins on the original net.
     #[allow(clippy::too_many_arguments)]
     fn build_buffer_tree(
         &self,
         net: NetId,
         sinks: &[PlacedSink],
-        variant: &Variant,
-        root_variant: Option<&Variant>,
-        max_fanout: usize,
+        variants: &[&Variant],
         target: Target,
         existing_nets: &mut rustc_hash::FxHashSet<String>,
         sequence: &mut usize,
         budget: &mut usize,
     ) -> Vec<Proposal> {
-        let initial_budget = *budget;
-        if max_fanout < 2 {
+        let f = self.default_max_fanout;
+        if f < 2 || *budget == 0 || sinks.len() <= f || sinks.len() > self.limits.max_row_work / 32
+        {
             return Vec::new();
         }
-        let Some(in_pin) = self.buffer_input_pin(&variant.name) else {
+        let root = self.driver_location(net).unwrap_or_else(|| center(sinks));
+        let mut loads = self.loads(sinks);
+        let drives = self.drives(variants);
+        let rules = steiner::Policy {
+            fanout: f,
+            wire_pf_per_dbu: self.stage_cap_per_dbu,
+            max_depth: self.limits.max_depth,
+            budget: *budget,
+            drives: &drives,
+            critical: self.classify_loads(sinks, &mut loads),
+            asynchronous: sinks.iter().any(|s| {
+                let p = pin_info(self.view.nl, s.pin);
+                self.families.input(p.cell, p.pin).asynchronous
+            }),
+            isolate_root: self.driver(net).is_none(),
+        };
+        let Some(stages) = rules.plan(root, &loads) else {
             return Vec::new();
         };
-        let in_pin = in_pin.to_owned();
-        let net_name = self.view.nl.net_label(net);
-        let master = &self.model.masters[&variant.name];
-        let driver_at = self.driver_location(net);
-
-        // Current frontier items waiting to be driven by `net`: (Sink, [x, y]).
-        let mut frontier: Vec<(Sink, [i64; 2])> = sinks
+        let net = self.view.nl.net_label(net);
+        let mut pins: Vec<_> = sinks
             .iter()
             .map(|s| {
-                let info = pin_info(self.view.nl, s.pin);
-                (
-                    Sink::Pin {
-                        instance: info.instance.to_owned(),
-                        pin: info.pin.to_owned(),
-                    },
-                    s.at,
-                )
+                let p = pin_info(self.view.nl, s.pin);
+                Sink::Pin {
+                    instance: p.instance.to_owned(),
+                    pin: p.pin.to_owned(),
+                }
             })
             .collect();
-        let mut proposals = Vec::new();
-        while frontier.len() > max_fanout && *budget > 0 {
-            // Minimal partial split: whenever `frontier.len() <= max_fanout * max_fanout`,
-            // `k = ceil((S - F) / (F - 1))` buffers is the exact minimum needed. Partition
-            // ALL sinks spatially into `k + 1` compact clusters (avoiding hollow rings around
-            // the driver!), keep the cluster closest to the driver directly on the driver
-            // (trimmed to `keep_direct = F - k`), and buffer the remaining `k` compact clusters.
-            if max_fanout >= 2 && frontier.len() <= max_fanout.saturating_mul(max_fanout) {
-                let k = (frontier.len() - max_fanout).div_ceil(max_fanout - 1);
-                if k > *budget {
-                    break;
-                }
-                let keep_direct = max_fanout - k;
-                let ref_pt = driver_at.unwrap_or_else(|| {
-                    let mut xs: Vec<i64> = frontier.iter().map(|(_, at)| at[0]).collect();
-                    let mut ys: Vec<i64> = frontier.iter().map(|(_, at)| at[1]).collect();
-                    [
-                        *xs.select_nth_unstable(frontier.len() / 2).1,
-                        *ys.select_nth_unstable(frontier.len() / 2).1,
-                    ]
-                });
-                let (mut direct_sinks, mut clusters) = if keep_direct == 0 {
-                    (Vec::new(), spatial_partition_k(&frontier, k, max_fanout))
-                } else {
-                    let mut all_clusters = spatial_partition_k(&frontier, k + 1, max_fanout);
-                    let direct_idx = all_clusters
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|&(idx, c)| {
-                            let mut xs: Vec<i64> = c.iter().map(|(_, at)| at[0]).collect();
-                            let mut ys: Vec<i64> = c.iter().map(|(_, at)| at[1]).collect();
-                            let cx = *xs.select_nth_unstable(c.len() / 2).1;
-                            let cy = *ys.select_nth_unstable(c.len() / 2).1;
-                            (distance(ref_pt, [cx, cy]), c.len(), idx)
-                        })
-                        .map_or(0, |(idx, _)| idx);
-                    let mut direct = all_clusters.remove(direct_idx);
-                    if direct.len() > keep_direct {
-                        direct.sort_by(|a, b| {
-                            distance(ref_pt, a.1)
-                                .cmp(&distance(ref_pt, b.1))
-                                .then_with(|| sink_name(&a.0).cmp(&sink_name(&b.0)))
-                        });
-                        let overflow: Vec<_> = direct.drain(keep_direct..).collect();
-                        let centroids: Vec<[i64; 2]> = all_clusters
-                            .iter()
-                            .map(|c| {
-                                let mut xs: Vec<i64> = c.iter().map(|(_, at)| at[0]).collect();
-                                let mut ys: Vec<i64> = c.iter().map(|(_, at)| at[1]).collect();
-                                [
-                                    *xs.select_nth_unstable(c.len() / 2).1,
-                                    *ys.select_nth_unstable(c.len() / 2).1,
-                                ]
-                            })
-                            .collect();
-                        for item in overflow {
-                            if let Some((best_c, _)) = all_clusters
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, c)| c.len() < max_fanout)
-                                .min_by_key(|&(ci, c)| {
-                                    (distance(item.1, centroids[ci]), c.len(), ci)
-                                })
-                            {
-                                all_clusters[best_c].push(item);
-                            } else {
-                                direct.push(item);
-                            }
-                        }
-                    }
-                    (direct, all_clusters)
-                };
-                clusters.retain(|c| !c.is_empty());
-                if clusters.len() > *budget {
-                    break;
-                }
-                for cluster in clusters {
-                    let place_pos = cluster_buffer_pos(&cluster, driver_at);
-                    let (inst, wire) = self.fresh_name_pair(existing_nets, sequence);
-                    *budget -= 1;
-                    let mut sink_list: Vec<Sink> = cluster.into_iter().map(|(s, _)| s).collect();
-                    sink_list.sort_by(|a, b| sink_name(a).cmp(&sink_name(b)));
-                    proposals.push(Proposal {
-                        edit: Edit::InsertBuffer {
-                            net: net_name.clone(),
-                            cell: variant.name.clone(),
-                            instance: inst.clone(),
-                            net_out: wire,
-                            sinks: sink_list,
-                        },
-                        place: Some(PlaceAt {
-                            instance: inst.clone(),
-                            master: variant.name.clone(),
-                            anchor: cell_origin(place_pos, master),
-                        }),
-                        kind: Kind::Buffer,
-                        target,
-                    });
-                    direct_sinks.push((
-                        Sink::Pin {
-                            instance: inst,
-                            pin: in_pin.clone(),
-                        },
-                        place_pos,
-                    ));
-                }
-                frontier = direct_sinks;
-                break;
-            }
-            let k = frontier.len().div_ceil(max_fanout);
-            let clusters = spatial_partition_k(&frontier, k, max_fanout);
-            if clusters.len() > *budget {
-                break;
-            }
-            let mut next_frontier = Vec::with_capacity(clusters.len());
-            for cluster in clusters {
-                let place_pos = cluster_buffer_pos(&cluster, driver_at);
-                let (inst, wire) = self.fresh_name_pair(existing_nets, sequence);
-                *budget -= 1;
-                let mut sink_list: Vec<Sink> = cluster.into_iter().map(|(s, _)| s).collect();
-                sink_list.sort_by(|a, b| sink_name(a).cmp(&sink_name(b)));
-                proposals.push(Proposal {
-                    edit: Edit::InsertBuffer {
-                        net: net_name.clone(),
-                        cell: variant.name.clone(),
-                        instance: inst.clone(),
-                        net_out: wire,
-                        sinks: sink_list,
-                    },
-                    place: Some(PlaceAt {
-                        instance: inst.clone(),
-                        master: variant.name.clone(),
-                        anchor: cell_origin(place_pos, master),
-                    }),
-                    kind: Kind::Buffer,
-                    target,
-                });
-                next_frontier.push((
-                    Sink::Pin {
-                        instance: inst,
-                        pin: in_pin.clone(),
-                    },
-                    place_pos,
-                ));
-            }
-            frontier = next_frontier;
+        let mut proposals = Vec::with_capacity(stages.len());
+        let core = self.legal.core_area();
+        for stage in stages {
+            let variant = variants[stage.drive];
+            let Some(pin) = self.buffer_input_pin(&variant.name) else {
+                return Vec::new();
+            };
+            let mut sinks: Vec<_> = stage.loads.iter().map(|&i| pins[i].clone()).collect();
+            sinks.sort_unstable_by(|a, b| sink_name(a).cmp(&sink_name(b)));
+            let (instance, net_out) = self.fresh_name_pair(existing_nets, sequence);
+            pins.push(Sink::Pin {
+                instance: instance.clone(),
+                pin: pin.to_owned(),
+            });
+            let point = [
+                stage.at[0].clamp(core.lx, core.ux),
+                stage.at[1].clamp(core.ly, core.uy),
+            ];
+            proposals.push(Proposal {
+                edit: Edit::InsertBuffer {
+                    net: net.clone(),
+                    cell: variant.name.clone(),
+                    instance: instance.clone(),
+                    net_out,
+                    sinks,
+                },
+                place: Some(PlaceAt {
+                    instance,
+                    master: variant.name.clone(),
+                    anchor: cell_origin(point, &self.model.masters[&variant.name]),
+                }),
+                kind: Kind::Buffer,
+                target,
+            });
         }
-        if frontier.len() > max_fanout {
-            *budget = initial_budget;
-            return Vec::new();
-        }
-        // Protect weak or primary-input roots on wide multi-branch trees:
-        // - If a cell driver can simply be upsized to >= 0.6 pF drive, upsize it in place
-        //   (0 extra cells, 0 extra trunk wire!).
-        // - Otherwise (primary input port like reset_n, or weak un-upsizable driver on a
-        //   trunk >= long_wire_dbu), insert one strong root buffer right next to the source:
-        //   this gives 4x capacitance headroom AND protects primary-input ports against
-        //   long metal antenna ratios by isolating the port to a short local stub.
-        if !proposals.is_empty()
-            && let Some(d_pos) = driver_at
-            && frontier.len() >= 2
-        {
-            let (mut lx, mut ux, mut ly, mut uy) = (d_pos[0], d_pos[0], d_pos[1], d_pos[1]);
-            for &(_, at) in &frontier {
-                lx = lx.min(at[0]);
-                ux = ux.max(at[0]);
-                ly = ly.min(at[1]);
-                uy = uy.max(at[1]);
-            }
-            let hpwl_dbu = ux.abs_diff(lx).saturating_add(uy.abs_diff(ly));
-            if hpwl_dbu >= self.long_wire_dbu {
-                let mut root_handled = false;
-                if let Some(driver) = self.driver(net) {
-                    let info = pin_info(self.view.nl, driver);
-                    if let Some((family, rank)) = self.families.family(info.cell)
-                        && (family.variants[rank].max_cap.is_some_and(|c| c >= 0.6)
-                            || (self.editable(info.instance)
-                                && family.variants[rank + 1..]
-                                    .iter()
-                                    .any(|v| v.max_cap.is_some_and(|c| c >= 0.6))))
-                    {
-                        // Existing cell already has >= 0.6 pF drive or can be upsized
-                        // in place by `long_wire_guard_batch` (0 extra cells/wire).
-                        root_handled = true;
-                    }
-                }
-                if !root_handled
-                    && *budget > 0
-                    && let Some(rv) = root_variant
-                {
-                    let r_master = &self.model.masters[&rv.name];
-                    let (inst, wire) = self.fresh_name_pair(existing_nets, sequence);
-                    *budget -= 1;
-                    // For primary-input ports at the die perimeter (outside core rows),
-                    // clamp the port coordinate onto the frontier's core bounding box so
-                    // legalization always lands inside a valid row close to the port.
-                    let root_anchor = if self.driver(net).is_some() {
-                        d_pos
-                    } else {
-                        let core = self.legal.core_area();
-                        [
-                            d_pos[0].clamp(core.lx, core.ux),
-                            d_pos[1].clamp(core.ly, core.uy),
-                        ]
-                    };
-                    let mut sink_list: Vec<Sink> = frontier.into_iter().map(|(s, _)| s).collect();
-                    sink_list.sort_by(|a, b| sink_name(a).cmp(&sink_name(b)));
-                    proposals.push(Proposal {
-                        edit: Edit::InsertBuffer {
-                            net: net_name,
-                            cell: rv.name.clone(),
-                            instance: inst.clone(),
-                            net_out: wire,
-                            sinks: sink_list,
-                        },
-                        place: Some(PlaceAt {
-                            instance: inst,
-                            master: rv.name.clone(),
-                            anchor: cell_origin(root_anchor, r_master),
-                        }),
-                        kind: Kind::Buffer,
-                        target,
-                    });
-                }
-            }
-        }
+        *budget -= proposals.len();
         proposals
+    }
+
+    fn sized_buffer<'v>(
+        &self,
+        variants: &[&'v Variant],
+        sinks: &[PlacedSink],
+        at: [i64; 2],
+    ) -> Option<&'v Variant> {
+        let pf = steiner::load_pf(at, &self.loads(sinks), self.wire_rate());
+        steiner::select(&self.drives(variants), pf, sinks.len()).map(|i| variants[i])
     }
 
     /// Protect cell drivers on high-load pre-route nets against 3D coupled
@@ -331,36 +234,15 @@ impl Planner<'_> {
             .nets()
             .filter_map(|(_, net)| net.name.map(|s| self.view.nl.resolve(s).to_owned()))
             .collect();
-        let all_buffers: Vec<_> = self
-            .families
-            .buffers()
-            .filter(|v| v.delay_ns.is_some() && self.allowed_variant(v, Target::LongWire))
-            .collect();
+        let all_buffers = self.buffer_variants(Target::LongWire, 0.0);
         let nom_cap = all_buffers
             .iter()
             .filter_map(|v| v.max_cap)
             .filter(|&c| c.is_finite() && c > 0.0)
             .fold(f64::INFINITY, f64::min);
         let nom_cap = if nom_cap.is_finite() { nom_cap } else { 0.3 };
-        let buf_variant = all_buffers
-            .iter()
-            .copied()
-            .filter(|v| v.max_cap.is_some_and(|c| c >= nom_cap * 1.8))
-            .min_by(|a, b| a.area.total_cmp(&b.area).then(a.name.cmp(&b.name)))
-            .or_else(|| {
-                all_buffers
-                    .iter()
-                    .copied()
-                    .min_by(|a, b| a.area.total_cmp(&b.area).then(a.name.cmp(&b.name)))
-            });
-        let strong_variant = all_buffers
-            .iter()
-            .copied()
-            .filter(|v| v.max_cap.is_some_and(|c| c >= nom_cap * 3.5))
-            .min_by(|a, b| a.area.total_cmp(&b.area).then(a.name.cmp(&b.name)))
-            .or(buf_variant);
-        let per_sink_cap = 0.008 * (nom_cap / 0.3).clamp(0.35, 1.0);
         let tree_fanout = self.default_max_fanout;
+        let saturated = depth::saturated(self);
         let mut budget = max_new_cells;
         let mut proposals = Vec::new();
         let mut upsized_insts: rustc_hash::FxHashSet<String> = Default::default();
@@ -404,7 +286,8 @@ impl Planner<'_> {
                 if self.allow_new_cell
                     && budget > 0
                     && let Some(d_pos) = self.driver_location(net)
-                    && let Some(bv) = buf_variant
+                    && !saturated.contains(&net)
+                    && !all_buffers.is_empty()
                 {
                     let (mut lx, mut ux, mut ly, mut uy) = (d_pos[0], d_pos[0], d_pos[1], d_pos[1]);
                     for s in &sinks {
@@ -419,16 +302,14 @@ impl Planner<'_> {
                             let tree = self.build_buffer_tree(
                                 net,
                                 &sinks,
-                                bv,
-                                strong_variant,
-                                tree_fanout,
+                                &all_buffers,
                                 Target::LongWire,
                                 &mut existing_nets,
                                 sequence,
                                 &mut budget,
                             );
                             proposals.extend(tree);
-                        } else {
+                        } else if let Some(bv) = self.sized_buffer(&all_buffers, &sinks, d_pos) {
                             let (inst, wire) = self.fresh_name_pair(&mut existing_nets, sequence);
                             budget -= 1;
                             // Clamp perimeter port onto core area so legalization lands right
@@ -492,7 +373,8 @@ impl Planner<'_> {
                 continue;
             }
             let wire_pf_per_um = self.limits.long_wire_cap_ff_per_um / 1000.0;
-            let est_cap_pf = span_um * wire_pf_per_um + sinks.len() as f64 * per_sink_cap;
+            let est_cap_pf =
+                span_um * wire_pf_per_um + self.loads(&sinks).iter().map(|l| l.pin_pf).sum::<f64>();
             let input_count = self
                 .view
                 .nl
@@ -519,7 +401,7 @@ impl Planner<'_> {
                 continue;
             }
             let needed_cap = est_cap_pf / safe_fraction;
-            let buf_cap = buf_variant.and_then(|v| v.max_cap).unwrap_or(nom_cap * 2.0);
+
             if let Some((family, rank)) = family_info
                 && let Some(up_v) = family.variants[rank + 1..].iter().find(|v| {
                     v.max_cap.is_some_and(|c| c >= needed_cap)
@@ -533,14 +415,9 @@ impl Planner<'_> {
                 proposals.push(prop);
             } else if self.allow_new_cell
                 && budget > 0
-                // Choose buffer drive based on actual buffer load capacity (0.62 * buf_cap),
-                // NOT the weak 3-input gate's `needed_cap`, so compact 2x buffers are used
-                // instead of wide 4x+ buffers whose dense internal Metal1 OBS causes congestion.
-                && let Some(bv) = if est_cap_pf > 0.62 * buf_cap {
-                    strong_variant
-                } else {
-                    buf_variant
-                }
+                && !saturated.contains(&net)
+                && sinks.len() <= tree_fanout
+                && let Some(bv) = self.sized_buffer(&all_buffers, &sinks, d_pos)
             {
                 if slew_ratio > 1.0
                     || bv.max_cap.unwrap_or(nom_cap * 2.0) > cur_cap * 1.1
@@ -604,55 +481,17 @@ impl Planner<'_> {
         })
     }
 
-    fn drv_entries_and_policy(&self) -> Option<DrvPolicy<'_>> {
+    fn drv_entries(&self) -> Option<Vec<DrvEntry>> {
         let mut list: Vec<_> = self.checks.drvs.iter().collect();
         if list.is_empty() {
             return None;
         }
         list.sort_by(|(a, x), (b, y)| {
             x.total_cmp(y)
-                .then(key_order(a.1).cmp(&key_order(b.1)))
+                .then_with(|| self.node_name(a.1).cmp(&self.node_name(b.1)))
                 .then(a.2.cmp(&b.2))
                 .then(a.0.cmp(&b.0))
         });
-        let first_key = *list[0].0;
-        let first_target = Target::Drv(first_key);
-        let variants = self.buffer_variants(first_target, 0.0);
-        let all_buffers: Vec<_> = self
-            .families
-            .buffers()
-            .filter(|v| v.delay_ns.is_some() && self.allowed_variant(v, Target::LongWire))
-            .collect();
-        // Prefer the smallest-area buffer with >= ~2x nominal drive (e.g.
-        // sg13g2_buf_2 on IHP, sky130_fd_sc_hd__buf_2 on SKY130) for fanout
-        // trees, avoiding weak 1x and giant 8x/16x cells.
-        let nom_cap = all_buffers
-            .iter()
-            .filter_map(|v| v.max_cap)
-            .filter(|&c| c.is_finite() && c > 0.0)
-            .fold(f64::INFINITY, f64::min);
-        let nom_cap = if nom_cap.is_finite() { nom_cap } else { 0.3 };
-        let tree_variant = all_buffers
-            .iter()
-            .copied()
-            .filter(|v| v.max_cap.is_some_and(|c| c >= nom_cap * 1.8))
-            .min_by(|a, b| a.area.total_cmp(&b.area).then(a.name.cmp(&b.name)))
-            .or_else(|| variants.get(variants.len() / 2).copied())
-            .or_else(|| variants.first().copied());
-        let root_variant = all_buffers
-            .iter()
-            .copied()
-            .filter(|v| v.max_cap.is_some_and(|c| c >= nom_cap * 3.5))
-            .min_by(|a, b| a.area.total_cmp(&b.area).then(a.name.cmp(&b.name)))
-            .or(tree_variant);
-        let raw_fanout = tree_variant
-            .and_then(|v| v.max_fanout)
-            .filter(|&f| f.is_finite() && f >= 2.0)
-            .map_or(self.default_max_fanout, |f| {
-                (f.floor() as usize).min(self.default_max_fanout)
-            })
-            .clamp(2, 16);
-        let tree_fanout = raw_fanout;
         let mut seen = BTreeSet::new();
         let mut net_entries = Vec::new();
         // One driver edit per net across all corners and all three rules.
@@ -696,25 +535,20 @@ impl Planner<'_> {
         if net_entries.is_empty() {
             return None;
         }
-        Some((
-            net_entries,
-            variants,
-            tree_variant,
-            root_variant,
-            tree_fanout,
-        ))
+        Some(net_entries)
     }
 
     pub(super) fn drv_combined_batch(
         &self,
         sequence: &mut usize,
         max_new_cells: usize,
+        guarded: bool,
     ) -> Vec<ProposalBatch> {
-        let Some((net_entries, _variants, tree_variant, root_variant, tree_fanout)) =
-            self.drv_entries_and_policy()
-        else {
+        let Some(net_entries) = self.drv_entries() else {
             return Vec::new();
         };
+        let variants = self.buffer_variants(Target::Drv(net_entries[0].0), 0.);
+        let tree_fanout = self.default_max_fanout;
         let mut existing_nets: rustc_hash::FxHashSet<String> = self
             .view
             .nl
@@ -749,16 +583,11 @@ impl Planner<'_> {
         for &(key, net) in &net_entries {
             let target = Target::Drv(key);
             let sinks = self.sinks(net);
-            if sinks.len() > tree_fanout
-                && let Some(variant) = tree_variant
-                && self.allow_new_cell
-            {
+            if sinks.len() > tree_fanout && self.allow_new_cell {
                 let tree = self.build_buffer_tree(
                     net,
                     &sinks,
-                    variant,
-                    root_variant,
-                    tree_fanout,
+                    &variants,
                     target,
                     &mut existing_nets,
                     sequence,
@@ -785,12 +614,56 @@ impl Planner<'_> {
                     continue;
                 }
             }
+            // A top-level output cannot move to another net. After the first
+            // wire pass, isolate a persistently overloaded output branch at
+            // its driver. Re-buffering just the internal loads leaves the
+            // entire wire to the boundary on the same weak cell.
+            if guarded
+                && budget > 0
+                && self.allow_new_cell
+                && self.limits.max_depth > 0
+                && key.2 == LimitKind::MaxTransition
+                && let Some(driver) = self.driver(net)
+                && self.model.can_rewire(driver)
+                && self.editable(pin_info(self.view.nl, driver).instance)
+                && let Some(ports) = self.model.ports.get(&net)
+                && let Some(at) = self.driver_location(net)
+                && let Some(index) =
+                    output_drive(ports, at, self.wire_rate(), &self.drives(&variants))
+            {
+                let v = variants[index];
+                let (inst, wire) = self.fresh_name_pair(&mut existing_nets, sequence);
+                budget -= 1;
+                let label = self.view.nl.net_label(net);
+                combined.push(Proposal {
+                    edit: Edit::InsertBuffer {
+                        net: label.clone(),
+                        cell: v.name.clone(),
+                        instance: inst.clone(),
+                        net_out: wire,
+                        sinks: vec![Sink::Port { port: label }],
+                    },
+                    place: Some(PlaceAt {
+                        instance: inst,
+                        master: v.name.clone(),
+                        anchor: cell_origin(at, &self.model.masters[&v.name]),
+                    }),
+                    kind: Kind::Buffer,
+                    target,
+                });
+                continue;
+            }
             // Buffer a low-fanout primary-port or already-max-size cap/slew net only
             // when upsizing was not available.
             if !sinks.is_empty()
                 && budget > 0
                 && self.allow_new_cell
-                && let Some(variant) = tree_variant
+                && sinks.len() <= tree_fanout
+                && let Some(variant) = self.sized_buffer(
+                    &variants,
+                    &sinks,
+                    self.driver_location(net).unwrap_or_else(|| center(&sinks)),
+                )
             {
                 let (inst, wire) = self.fresh_name_pair(&mut existing_nets, sequence);
                 budget -= 1;
@@ -830,11 +703,10 @@ impl Planner<'_> {
         sequence: &mut usize,
         max_new_cells: usize,
     ) -> Vec<ProposalBatch> {
-        let Some((net_entries, variants, tree_variant, root_variant, tree_fanout)) =
-            self.drv_entries_and_policy()
-        else {
+        let Some(net_entries) = self.drv_entries() else {
             return Vec::new();
         };
+        let variants = self.buffer_variants(Target::Drv(net_entries[0].0), 0.);
         let mut existing_nets: rustc_hash::FxHashSet<String> = self
             .view
             .nl
@@ -846,30 +718,21 @@ impl Planner<'_> {
         for &(key, net) in net_entries.iter().take(8) {
             let target = Target::Drv(key);
             let sinks = self.sinks(net);
-            if sinks.len() > tree_fanout && self.allow_new_cell {
-                for variant in [tree_variant, variants.first().copied()]
-                    .into_iter()
-                    .flatten()
-                    .take(2)
-                {
-                    let mut per_net_budget = max_new_cells;
-                    let tree = self.build_buffer_tree(
-                        net,
-                        &sinks,
-                        variant,
-                        root_variant,
-                        tree_fanout,
+            if sinks.len() > self.default_max_fanout && self.allow_new_cell {
+                let tree = self.build_buffer_tree(
+                    net,
+                    &sinks,
+                    &variants,
+                    target,
+                    &mut existing_nets,
+                    sequence,
+                    &mut max_new_cells.clone(),
+                );
+                if !tree.is_empty() {
+                    batches.push(ProposalBatch {
+                        proposals: tree,
                         target,
-                        &mut existing_nets,
-                        sequence,
-                        &mut per_net_budget,
-                    );
-                    if !tree.is_empty() {
-                        batches.push(ProposalBatch {
-                            proposals: tree,
-                            target,
-                        });
-                    }
+                    });
                 }
             }
         }
@@ -880,7 +743,7 @@ impl Planner<'_> {
         let mut list: Vec<_> = self.checks.drvs.iter().collect();
         list.sort_by(|(a, x), (b, y)| {
             x.total_cmp(y)
-                .then(key_order(a.1).cmp(&key_order(b.1)))
+                .then_with(|| self.node_name(a.1).cmp(&self.node_name(b.1)))
                 .then(a.2.cmp(&b.2))
                 .then(a.0.cmp(&b.0))
         });
@@ -899,18 +762,9 @@ impl Planner<'_> {
             }
             if self.allow_new_cell {
                 let mut sinks = self.sinks(net);
-                spatial_sort(&mut sinks);
-                if sinks.len() <= 1 {
+                if sinks.len() <= self.default_max_fanout {
+                    spatial_sort(&mut sinks);
                     self.buffers(net, &sinks, target, &mut out);
-                } else {
-                    let [far, near] = spatial_halves(&sinks, self.driver_location(net));
-                    self.buffers(net, far, target, &mut out);
-                    self.buffers(net, near, target, &mut out);
-                    for half in [far, near] {
-                        if half.len() > 1 {
-                            self.buffers(net, &half[..half.len() / 2], target, &mut out);
-                        }
-                    }
                 }
             }
             if out.len() >= self.limits.max_candidates_per_pass {
@@ -920,70 +774,6 @@ impl Planner<'_> {
         out
     }
 }
-/// Steiner-friendly buffer position for a sink cluster: midpoint between the
-/// driver's projection onto the cluster bounding box (minimum trunk wire with
-/// zero extra cluster HPWL) and the cluster median (spreads nearby buffers).
-fn cluster_buffer_pos(cluster: &[(Sink, [i64; 2])], driver_at: Option<[i64; 2]>) -> [i64; 2] {
-    let mut xs: Vec<i64> = cluster.iter().map(|(_, at)| at[0]).collect();
-    let mut ys: Vec<i64> = cluster.iter().map(|(_, at)| at[1]).collect();
-    let (mut lx, mut ux, mut ly, mut uy) = (i64::MAX, i64::MIN, i64::MAX, i64::MIN);
-    for &(_, at) in cluster {
-        lx = lx.min(at[0]);
-        ux = ux.max(at[0]);
-        ly = ly.min(at[1]);
-        uy = uy.max(at[1]);
-    }
-    let mid_x = *xs.select_nth_unstable(cluster.len() / 2).1;
-    let mid_y = *ys.select_nth_unstable(cluster.len() / 2).1;
-    let med = [mid_x, mid_y];
-    match driver_at {
-        Some(d) => {
-            let clamped = [d[0].clamp(lx, ux), d[1].clamp(ly, uy)];
-            midpoint(clamped, med)
-        }
-        None => med,
-    }
-}
-
-/// Balanced `k`-way KD-tree spatial partition into exactly `k` clusters,
-/// each of size at most `max_chunk` (eliminates power-of-2 cluster inflation).
-fn spatial_partition_k(
-    items: &[(Sink, [i64; 2])],
-    k: usize,
-    max_chunk: usize,
-) -> Vec<Vec<(Sink, [i64; 2])>> {
-    if k <= 1 || items.len() <= max_chunk {
-        return vec![items.to_vec()];
-    }
-    let mut work = items.to_vec();
-    let spans = [0, 1].map(|axis| {
-        let (lo, hi) = work
-            .iter()
-            .map(|(_, at)| at[axis])
-            .fold((i64::MAX, i64::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)));
-        hi.abs_diff(lo)
-    });
-    let axis = usize::from(spans[1] > spans[0]);
-    work.sort_by(|a, b| {
-        a.1[axis]
-            .cmp(&b.1[axis])
-            .then(a.1[1 - axis].cmp(&b.1[1 - axis]))
-            .then_with(|| sink_name(&a.0).cmp(&sink_name(&b.0)))
-    });
-    let left_k = k / 2;
-    let right_k = k - left_k;
-    let lo_mid = work
-        .len()
-        .saturating_sub(right_k.saturating_mul(max_chunk))
-        .max(1);
-    let hi_mid = left_k.saturating_mul(max_chunk).min(work.len() - 1);
-    let mid = ((work.len() * left_k) / k).clamp(lo_mid, hi_mid);
-    let right = work.split_off(mid);
-    let mut out = spatial_partition_k(&work, left_k, max_chunk);
-    out.extend(spatial_partition_k(&right, right_k, max_chunk));
-    out
-}
-
 fn sink_name(sink: &Sink) -> (&str, &str) {
     match sink {
         Sink::Pin { instance, pin } => (instance, pin),
@@ -1065,6 +855,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn output_branch_needs_a_single_located_output_and_adequate_drive() {
+        let mut port = crate::model::PortTerminal {
+            name: "z".into(),
+            direction: PortDir::Output,
+            at: Some([10, 20]),
+            physical_pin: 0,
+            bit: 0,
+        };
+        let drives = [0.02, 0.04].map(|capacity_pf| steiner::Drive {
+            input_pf: 0.001,
+            capacity_pf,
+            fanout: 4,
+        });
+        let pick = |p: &[_]| output_drive(p, [0, 0], 0.001, &drives);
+        assert_eq!(pick(&[port.clone()]), Some(1));
+        assert_eq!(pick(&[port.clone(), port.clone()]), None);
+        port.at = Some([40, 40]);
+        assert_eq!(pick(&[port.clone()]), None);
+        port.at = None;
+        assert_eq!(pick(&[port.clone()]), None);
+        port.at = Some([0, 5]);
+        port.direction = PortDir::Input;
+        assert_eq!(pick(&[port]), None);
+    }
+
+    #[test]
     fn selects_smallest_drive_meeting_all_three_limits() {
         let cell = |drive: f64| Variant {
             name: format!("buf_{drive}"),
@@ -1096,4 +912,14 @@ mod tests {
             );
         }
     }
+}
+
+#[test]
+fn live_worst_slack_window_includes_boundary_and_excludes_unconstrained_pins() {
+    assert!(in_window(-0.2, -0.5));
+    assert!(!in_window(-0.199, -0.5));
+    assert!(in_window(1.2, 1.0));
+    assert!(!in_window(1.2, 0.8));
+    assert!(!in_window(f64::INFINITY, 0.0));
+    assert!(!in_window(0.0, f64::INFINITY));
 }

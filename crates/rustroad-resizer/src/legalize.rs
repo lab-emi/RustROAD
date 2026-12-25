@@ -8,6 +8,7 @@ use rustroad_workspace::pdk::PhysicalBundle;
 use std::collections::{BTreeMap, BTreeSet};
 
 type Bin = [i64; 2];
+pub(crate) type Access<'a> = dyn Fn(&Master, Orientation, [i64; 2]) -> Result<bool> + 'a;
 
 #[derive(Clone)]
 struct LegalRow {
@@ -52,11 +53,17 @@ impl Legalizer {
         limits: &ResizerLimits,
     ) -> Result<Self> {
         let site = [design.site.width, design.site.height];
-        let blockages = bundle
-            .config
-            .as_ref()
-            .map_or(&[][..], |c| c.placement_blockages.as_slice());
+        let mut blockages = rustroad_workspace::resize::supply_keepouts(design, bundle)?;
+        blockages.extend_from_slice(
+            bundle
+                .config
+                .as_ref()
+                .map_or(&[][..], |c| c.placement_blockages.as_slice()),
+        );
         let segments = rustroad_core::fixed::row_segments(design, limits.max_row_work)?;
+        if segments.len().saturating_mul(blockages.len()) > limits.max_row_work {
+            return Err(crate::Error::Invalid("resizer row blockage budget".into()));
+        }
         let rows = design
             .rows
             .iter()
@@ -86,7 +93,7 @@ impl Legalizer {
             max_density_pct: limits.max_density_pct,
         };
         for r in segments {
-            let open = subtract_blockages(r, site, blockages);
+            let open = subtract_blockages(r, site, &blockages);
             this.rows.get_mut(&r.y).unwrap().segments.extend(open);
         }
         let fillers: BTreeSet<_> = bundle
@@ -141,7 +148,46 @@ impl Legalizer {
             .map(|(n, p)| (n.as_str(), [p.placed.x, p.placed.y]))
     }
 
-    pub fn plan(&self, name: &str, master: &Master, anchor: [i64; 2]) -> Option<PlacementEdit> {
+    pub fn plan(
+        &self,
+        name: &str,
+        master: &Master,
+        anchor: [i64; 2],
+        access: &Access<'_>,
+    ) -> Result<Option<PlacementEdit>> {
+        self.plan_with_retry(name, master, anchor, access, false)
+    }
+
+    pub fn plan_with_retry(
+        &self,
+        name: &str,
+        master: &Master,
+        anchor: [i64; 2],
+        access: &Access<'_>,
+        expand: bool,
+    ) -> Result<Option<PlacementEdit>> {
+        // Preserve locality unless a dense neighborhood has no legal site.
+        // The configured displacement bounds apply to both attempts.
+        let local = [
+            self.x_radius.min(self.site[0].saturating_mul(128)),
+            self.y_radius.min(self.site[1].saturating_mul(12)),
+        ];
+        let full = [self.x_radius, self.y_radius];
+        let nearby = self.search(name, master, anchor, access, local)?;
+        if !expand || nearby.is_some() || full == local {
+            return Ok(nearby);
+        }
+        self.search(name, master, anchor, access, full)
+    }
+
+    fn search(
+        &self,
+        name: &str,
+        master: &Master,
+        anchor: [i64; 2],
+        access: &Access<'_>,
+        [x_radius, y_radius]: [i64; 2],
+    ) -> Result<Option<PlacementEdit>> {
         let old = self.positions.get(name);
         let [width, height] = master.size;
         if old.is_some_and(|p| p.fixed)
@@ -149,17 +195,18 @@ impl Legalizer {
             || width % self.site[0] != 0
             || height != self.site[1]
         {
-            return None;
+            return Ok(None);
         }
         let [ax, ay] = anchor;
-        let x_min = ax.saturating_sub(self.x_radius);
-        let x_max = ax.saturating_add(self.x_radius);
+        let x_min = ax.saturating_sub(x_radius);
+        let x_max = ax.saturating_add(x_radius);
         let mut best: Option<(u64, i64, i64, Orientation)> = None;
+        let mut sites = Vec::new();
         let flex = master.symmetry.iter().any(|s| s == "X");
         let removed = old.map(|p| self.covered_bins(p.placed));
         for (&y, row) in self
             .rows
-            .range(ay.saturating_sub(self.y_radius)..=ay.saturating_add(self.y_radius))
+            .range(ay.saturating_sub(y_radius)..=ay.saturating_add(y_radius))
         {
             let dy = ay.abs_diff(y);
             if (row.orientation == Orientation::FS && !flex) || best.is_some_and(|b| dy > b.0) {
@@ -198,14 +245,27 @@ impl Legalizer {
                             continue;
                         }
                         if self.density_fits(p, removed.as_ref()) {
-                            best = Some((score, y, x1, row.orientation));
+                            if old.is_some() {
+                                best = Some((score, y, x1, row.orientation));
+                            } else {
+                                sites.push((score, y, x1, row.orientation));
+                            }
                         }
                     }
                     x += step;
                 }
             }
         }
-        best.map(|(displacement, y, x, orientation)| PlacementEdit {
+        // Escape queries are considerably more expensive than row checks.
+        // Query in exact cost order, never accept an unchecked fallback.
+        sites.sort_unstable_by_key(|s| (s.0, s.1, s.2));
+        for site in sites.into_iter().take(64) {
+            if access(master, site.3, [site.2, site.1])? {
+                best = Some(site);
+                break;
+            }
+        }
+        Ok(best.map(|(displacement, y, x, orientation)| PlacementEdit {
             placed: Placed {
                 id: 0,
                 x,
@@ -215,7 +275,7 @@ impl Legalizer {
             },
             orientation,
             displacement,
-        })
+        }))
     }
 
     pub fn apply(&mut self, name: &str, change: PlacementEdit) {
@@ -459,12 +519,74 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn pin_escape_rejects_nearest_row_and_respects_blockage_and_occupied_sites() {
+        let (legal, master) = fixture();
+        let change = legal
+            .plan("new", &master, [2_000, 0], &|_, orient, at| {
+                Ok(orient == Orientation::N && at[0] >= 0)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(change.orientation, Orientation::N);
+        assert!(change.placed.x >= 5000);
+        assert!(
+            legal
+                .plan("new", &master, [2_000, 0], &|_, _, _| Ok(false))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn dense_row_retry_respects_displacement_and_access_limits() {
+        let (mut legal, master) = fixture();
+        legal.core.ux = 200_000;
+        legal.rows.get_mut(&0).unwrap().segments = vec![(150_000, 200_000)];
+        legal.y_radius = 0;
+        legal.x_radius = 149_000;
+        let allow = |_: &Master, _, _| Ok(true);
+        assert!(
+            legal
+                .plan_with_retry("new", &master, [0, 0], &allow, true)
+                .unwrap()
+                .is_none()
+        );
+        legal.x_radius = 151_000;
+        assert!(
+            legal
+                .plan("new", &master, [0, 0], &allow)
+                .unwrap()
+                .is_none()
+        );
+        let edit = legal
+            .plan_with_retry(
+                "new",
+                &master,
+                [0, 0],
+                &|_, _, [x, _]| Ok(x > 150_000),
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(edit.placed.x, 151_000);
+        assert!(
+            legal
+                .plan_with_retry("new", &master, [0, 0], &|_, _, _| Ok(false), true)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn bounded_row_search_avoids_blocked_sites_and_stays_below_five_ms() {
         let (legal, master) = fixture();
         let mut samples = Vec::new();
         for _ in 0..64 {
             let start = Instant::now();
-            let edit = legal.plan("new", &master, [2_000, 0]).unwrap();
+            let edit = legal
+                .plan("new", &master, [2_000, 0], &|_, _, _| Ok(true))
+                .unwrap()
+                .unwrap();
             samples.push(start.elapsed());
             assert_eq!((edit.placed.x, edit.placed.y), (2_000, 2_000));
             assert_eq!(edit.orientation, Orientation::FS);
