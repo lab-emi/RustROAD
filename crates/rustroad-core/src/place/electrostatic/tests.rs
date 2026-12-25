@@ -1103,14 +1103,14 @@ fn metal_wa_electrostatic_placement_produces_legal_placement() {
 #[test]
 fn full_grid_span_deposits_conservatively_and_fast_cosine_is_deterministic() {
     assert_eq!(
-        [0, 511, 512, 4095, 4096].map(density::grid_side),
-        [64, 64, 128, 128, 256]
+        [0, 511, 512, 4095, 4096, 65_535, 65_536, 1_000_000].map(density::grid_side),
+        [64, 64, 128, 128, 256, 256, 512, 512]
     );
     let cfg = ElectrostaticConfig::default();
     let mut previous = None;
     for workers in [1, 4, 12] {
-        let grid = poisson::Grid::new(256, 256, [1.0, 1.0]).unwrap();
-        let mut d = density::Density::test_grid(grid, vec![1.0 / 65536.0; 65536]).unwrap();
+        let grid = poisson::Grid::new(512, 512, [1.0, 1.0]).unwrap();
+        let mut d = density::Density::test_grid(grid, vec![1.0 / 262144.0; 262144]).unwrap();
         let bodies = [
             density::Body {
                 width: 1.0,
@@ -1359,4 +1359,98 @@ fn adaptive_evaluations_and_backtracks_are_metered_and_checkpoint_is_retained() 
             assert_eq!(full.overflow, prefix.overflow);
             assert_eq!(full.candidate_hpwl_dbu, prefix.candidate_hpwl_dbu);
         });
+}
+
+#[test]
+fn million_cell_limits_are_bounded_and_admit_the_large_grid() {
+    let c = ElectrostaticConfig::default();
+    let limits = PlaceLimits::default();
+    assert_eq!((limits.max_cells, limits.max_pins), (1_000_000, 10_000_000));
+    assert_eq!(
+        (c.max_cells, c.max_nets, c.max_pins),
+        (1_000_000, 1_000_000, 10_000_000)
+    );
+    c.validate().unwrap();
+    let grid = poisson::Grid::new(512, 512, [1.0; 2]).unwrap();
+    assert!(grid.terms() * 2000 <= c.max_transform_terms);
+    assert!(
+        ElectrostaticConfig {
+            max_cells: c.max_cells + 1,
+            ..c
+        }
+        .validate()
+        .is_err()
+    );
+}
+
+#[test]
+fn actual_macro_envelope_deposits_its_full_keepout_once() {
+    use crate::{Cell, Design, Orientation, Row, Site, fixed};
+    let core = crate::Rect {
+        lx: 0,
+        ly: 0,
+        ux: 1000,
+        uy: 1000,
+    };
+    let design = Design {
+        name: "halo".into(),
+        units_per_micron: 1000,
+        die_area: core,
+        core_area: core,
+        site: Site {
+            name: "row".into(),
+            width: 2,
+            height: 10,
+        },
+        rows: (0..100)
+            .map(|i| Row {
+                x_start: 0,
+                x_end: 1000,
+                y: i * 10,
+                orientation: Orientation::N,
+            })
+            .collect(),
+        cells: vec![Cell {
+            name: "memory".into(),
+            master: "block".into(),
+            width: 400,
+            height: 300,
+            fixed: Some(fixed::FixedPlacement {
+                x: 300,
+                y: 350,
+                orientation: Orientation::FS,
+                halo: 50,
+            }),
+        }],
+    };
+    let intervals = fixed::row_segments(&design, 100_000)
+        .unwrap()
+        .into_iter()
+        .map(|r| Interval {
+            y: r.y,
+            lx: r.x_start,
+            ux: r.x_end,
+        })
+        .collect();
+    let p = PlaceProblem {
+        geometry: Default::default(),
+        widths: vec![10],
+        row_height: 10,
+        site: 2,
+        gap: 0,
+        weights: vec![],
+        nets: vec![],
+        intervals,
+    };
+    let cfg = ElectrostaticConfig::default();
+    let pc = PlaceConfig {
+        electrostatic: Some(cfg.clone()),
+        ..Default::default()
+    };
+    let model = super::prepare_model(&p, &pc, Domain::new(core).unwrap(), 0, 1).unwrap();
+    let d = run_meter(&cfg, |m| density::Density::new(&model, m)).unwrap();
+    assert!((d.capacity.iter().sum::<f64>() - 0.8).abs() < 1e-12);
+    // The test bin is inside the halo and entirely outside the macro body.
+    assert_eq!(d.capacity[17 * 64 + 32], 0.0);
+    assert!(d.capacity[14 * 64 + 32] > 0.0);
 }

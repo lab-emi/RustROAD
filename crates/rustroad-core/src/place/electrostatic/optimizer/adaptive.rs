@@ -32,8 +32,21 @@ fn multiplier(previous: f64, hpwl: f64) -> f64 {
     1.1f64.powf(exponent.clamp(-10.0, 10.0)).clamp(0.95, 1.05)
 }
 
-fn hpwl(model: &Model<'_>, positions: &[[f64; 2]], meter: &mut Meter<'_>) -> Result<f64, Failure> {
+fn hpwl(
+    cached: Option<f64>,
+    model: &Model<'_>,
+    positions: &[[f64; 2]],
+    meter: &mut Meter<'_>,
+) -> Result<f64, Failure> {
     meter.pins(model.modeled_pins as u64)?;
+    // CPU WA already visited every pin. Consume the same per-net bounds
+    // in canonical order, retaining the original work budget on either path.
+    if let Some(length) = cached {
+        return length
+            .is_finite()
+            .then_some(length)
+            .ok_or(Failure::Numerical("nonfinite_hpwl"));
+    }
     let mut total = 0.0;
     for (k, net) in model.problem.nets.iter().enumerate() {
         if !(2..=model.max_net_pins).contains(&net.len()) {
@@ -89,7 +102,7 @@ impl Checkpoint {
 }
 
 pub(super) fn run(
-    model: &Model<'_>,
+    model: &mut Model<'_>,
     density: &mut density::Density,
     initial: Vec<[f64; 2]>,
     cfg: &ElectrostaticConfig,
@@ -133,7 +146,17 @@ pub(super) fn run(
         report,
     )?;
     let l1 = |v: &[[f64; 2]]| v.iter().map(|p| p[0].abs() + p[1].abs()).sum::<f64>();
-    let mut lambda = (8e-5 * f64::from(cfg.density_weight_milli) / 1000.0 * l1(&wg).max(1e-12)
+    // A warm solution has already spread its area. Rebuild the multiplier
+    // from the live gradient norms, without repeating the clustering phase.
+    let initial_weight = if model.warm {
+        0.15
+    } else if !model.boundary.is_empty() {
+        0.001
+    } else {
+        8e-5
+    };
+    let mut lambda = (initial_weight * f64::from(cfg.density_weight_milli) / 1000.0
+        * l1(&wg).max(1e-12)
         / l1(&dg).max(1e-30))
     .clamp(1e-12, 1e12);
     precondition(model, &mut g, &wg, &dg, lambda)?;
@@ -142,7 +165,7 @@ pub(super) fn run(
         0.1 * bin * f64::from(cfg.initial_step_milli) / 1000.0 / largest.max(1e-30),
         cfg,
     );
-    let mut previous = hpwl(model, &y, meter)?;
+    let mut previous = hpwl(scratch.hpwl, model, &y, meter)?;
     let params = |gamma, lambda, w: &[[f64; 2]], d: &[[f64; 2]]| StageReport {
         gamma_normalized: gamma,
         density_weight: lambda,
@@ -158,8 +181,11 @@ pub(super) fn run(
         parameters: params(gamma, lambda, &wg, &dg),
     };
     let mut a = 1.0f64;
+    let mut pitch = cfg
+        .track_pitch_dbu
+        .filter(|_| super::super::congestion::enabled(cfg));
     let termination = 'solve: loop {
-        if best.overflow <= target {
+        if best.overflow <= target && (!model.warm || best.iteration >= 12) {
             break "overflow_target";
         }
         if meter.counts.iterations == cfg.max_iterations {
@@ -218,9 +244,36 @@ pub(super) fn run(
         std::mem::swap(&mut y, &mut next);
         a = next_a;
         meter.counts.iterations += 1;
+        // Re-estimate routing demand once, after cells have spread enough
+        // for wire crossings to be meaningful. The new charge distribution
+        // defines a different energy, so restart momentum and rebase the
+        // checkpoint and force at this same accepted position.
+        let mut value = value;
+        let mut changed = false;
+        if density.overflow < 0.20
+            && meter.counts.evaluations < cfg.max_evaluations
+            && let Some(spacing) = pitch.take()
+            && super::super::congestion::inflate(model, &y, spacing, meter)?
+        {
+            value = evaluate(
+                model,
+                density,
+                &y,
+                gamma,
+                (&mut wg, &mut dg, &mut scratch),
+                meter,
+                report,
+            )?;
+            changed = true;
+            a = 1.0;
+            meter.counts.momentum_restarts += 1;
+        }
         let overflow = density.overflow;
-        let length = hpwl(model, &y, meter)?;
-        if best.improves(overflow, length) {
+        let length = hpwl(scratch.hpwl, model, &y, meter)?;
+        if changed
+            || (model.warm && meter.counts.iterations <= 12)
+            || best.improves(overflow, length)
+        {
             best.positions.clone_from(&y);
             best.overflow = overflow;
             best.iteration = meter.counts.iterations;
@@ -230,7 +283,17 @@ pub(super) fn run(
         } else if best.overflow < 0.3 && overflow > best.overflow + 0.15 {
             break "diverged_after_checkpoint";
         }
-        lambda = (lambda * multiplier(previous, length)).clamp(1e-12, 1e12);
+        let growth = multiplier(previous, length);
+        // Keep spreading when an unanchored cluster's wirelength grows as
+        // cells fan out. The step size remains bounded by the secant test.
+        let growth = if !model.boundary.is_empty() && overflow > 0.25 {
+            (growth * 1.07).clamp(1.015, 1.105)
+        } else if model.warm {
+            growth.max(1.015)
+        } else {
+            growth
+        };
+        lambda = (lambda * growth).clamp(1e-12, 1e12);
         previous = length;
         gamma = smoothing(overflow);
         precondition(model, &mut g, &wg, &dg, lambda)?;

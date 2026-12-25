@@ -23,36 +23,27 @@ struct Axis {
 
 // Averages of the hat CDF and hat density over an interval. Integrating each
 // polynomial piece separately avoids subtracting nearly equal cubic primitives.
-fn averaged_cdf(at: f64, width: f64, radius: f64) -> f64 {
+#[inline]
+fn averaged_kernel(at: f64, width: f64, radius: f64) -> (f64, f64) {
     let (lo, hi) = (at - width / 2.0, at + width / 2.0);
-    let mut value = 0.0;
+    let (mut cdf, mut hat) = (0.0, 0.0);
     let (a, b) = (lo.max(-radius), hi.min(0.0));
     if b > a {
+        hat += (b - a) / width * (a + b + 2.0 * radius) / (2.0 * radius * radius);
         let (a, b) = (a + radius, b + radius);
-        value += (b - a) / width * (a * a + a * b + b * b) / (6.0 * radius * radius);
+        cdf += (b - a) / width * (a * a + a * b + b * b) / (6.0 * radius * radius);
     }
     let (a, b) = (lo.max(0.0), hi.min(radius));
     if b > a {
         let (u, v) = (radius - a, radius - b);
-        value += (b - a) / width * (1.0 - (u * u + u * v + v * v) / (6.0 * radius * radius));
+        let fraction = (b - a) / width;
+        cdf += fraction * (1.0 - (u * u + u * v + v * v) / (6.0 * radius * radius));
+        hat += fraction * (2.0 * radius - a - b) / (2.0 * radius * radius);
     }
     if hi > radius {
-        value += (hi - lo.max(radius)) / width;
+        cdf += (hi - lo.max(radius)) / width;
     }
-    value
-}
-fn averaged_hat(at: f64, width: f64, radius: f64) -> f64 {
-    let (lo, hi) = (at - width / 2.0, at + width / 2.0);
-    let mut value = 0.0;
-    let (a, b) = (lo.max(-radius), hi.min(0.0));
-    if b > a {
-        value += (b - a) / width * (a + b + 2.0 * radius) / (2.0 * radius * radius);
-    }
-    let (a, b) = (lo.max(0.0), hi.min(radius));
-    if b > a {
-        value += (b - a) / width * (2.0 * radius - a - b) / (2.0 * radius * radius);
-    }
-    value
+    (cdf, hat)
 }
 /// Appends one object's normalized axis weights to `out` and returns the
 /// retained (pre-normalization) kernel mass. Each bin boundary's averaged CDF
@@ -83,16 +74,10 @@ fn axis(
     let start = out.len();
     let (mut sum, mut derivative) = (0.0, 0.0);
     let lo = first as f64 * radius - center;
-    let (mut cdf_lo, mut hat_lo) = (
-        averaged_cdf(lo, width, radius),
-        averaged_hat(lo, width, radius),
-    );
+    let (mut cdf_lo, mut hat_lo) = averaged_kernel(lo, width, radius);
     for bin in first..=last {
         let hi = (bin + 1) as f64 * radius - center;
-        let (cdf_hi, hat_hi) = (
-            averaged_cdf(hi, width, radius),
-            averaged_hat(hi, width, radius),
-        );
+        let (cdf_hi, hat_hi) = averaged_kernel(hi, width, radius);
         let raw = cdf_hi - cdf_lo;
         let d = hat_lo - hat_hi;
         (cdf_lo, hat_lo) = (cdf_hi, hat_hi);
@@ -158,7 +143,7 @@ fn weights(bodies: &[Body], positions: &[[f64; 2]], grid: &Grid, out: &mut Weigh
         let axes = axis(position[0], body.width, grid.nx, grid.hx, &mut out.x)
             .and_then(|_| axis(position[1], body.height, grid.ny, grid.hy, &mut out.y));
         match axes {
-            // Axis lengths are at most 256 (the grid side) by construction.
+            // Axis lengths are at most 512 (the grid side) by construction.
             Ok(_) => out
                 .lengths
                 .push([(out.x.len() - x0) as u16, (out.y.len() - y0) as u16]),
@@ -184,7 +169,8 @@ pub(super) fn grid_side(cells: usize) -> usize {
     match cells {
         0..512 => 64,
         512..4096 => 128,
-        _ => 256,
+        4096..65_536 => 256,
+        _ => 512,
     }
 }
 
@@ -208,7 +194,12 @@ pub(super) struct Value {
 }
 impl Density {
     pub fn new(model: &Model<'_>, meter: &mut Meter<'_>) -> Result<Self, Failure> {
-        let side = grid_side(model.real);
+        // A provisional free-port solve only needs to resolve boundary
+        // regions. Reserve the finer tier for the final fixed-pin solve.
+        let side = match grid_side(model.real) {
+            256 if !model.boundary.is_empty() => 128,
+            side => side,
+        };
         let grid = Grid::new(side, side, model.domain.extent)?;
         let mut exact = vec![0i128; grid.bins()];
         let [width, height] = model.domain.size;
@@ -371,9 +362,14 @@ impl Density {
                 }
                 let area = bodies[i].area;
                 mass += area;
+                // Each axis emits consecutive bins, even for zero weights.
+                let y = &c.y[yo..yo + yl];
                 for a in &c.x[xo..xo + xl] {
-                    for b in &c.y[yo..yo + yl] {
-                        self.mass[a.bin * self.grid.ny + b.bin] += area * a.weight * b.weight;
+                    let start = a.bin * self.grid.ny + y[0].bin;
+                    let row = &mut self.mass[start..start + yl];
+                    let partial = area * a.weight;
+                    for (dst, b) in row.iter_mut().zip(y) {
+                        *dst += partial * b.weight;
                     }
                 }
                 (xo, yo) = (xo + xl, yo + yl);
@@ -432,9 +428,10 @@ impl Density {
             for ((i, out), [xl, yl]) in c.objects.clone().zip(out).zip(&c.lengths) {
                 let (xl, yl) = (usize::from(*xl), usize::from(*yl));
                 let (mut gx, mut gy) = (0.0, 0.0);
+                let y = &c.y[yo..yo + yl];
                 for a in &c.x[xo..xo + xl] {
-                    for b in &c.y[yo..yo + yl] {
-                        let phi = phi[a.bin * ny + b.bin];
+                    let start = a.bin * ny + y[0].bin;
+                    for (&phi, b) in phi[start..start + yl].iter().zip(y) {
                         gx += phi * a.derivative * b.weight;
                         gy += phi * a.weight * b.derivative;
                     }

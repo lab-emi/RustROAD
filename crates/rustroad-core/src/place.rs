@@ -69,6 +69,16 @@ impl PinGeometry {
     }
 
     fn flipped(&self, y: i64) -> bool {
+        // A legal row on a regular site grid is a direct lookup. Verify
+        // the coordinate before using it, since fragmented grids and
+        // continuous (pre-legalization) positions also use this path.
+        if let [first, second, ..] = self.rows.as_slice()
+            && let Some(i) = y.abs_diff(first.0).checked_div(second.0.abs_diff(first.0))
+            && let Some(&(at, orientation)) = self.rows.get(i as usize)
+            && at == y
+        {
+            return orientation.is_flipped_y();
+        }
         let r = self.rows.partition_point(|(at, _)| *at < y);
         let row = match (
             r.checked_sub(1).and_then(|i| self.rows.get(i)),
@@ -196,10 +206,19 @@ pub struct PlaceConfig {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_detail: bool,
     /// Unseeded placement without an explicit `io_plan`: run a fast initial
-    /// global pass with free ports to infer a connectivity-centroid
-    /// nearest-side `IoPlan` before the main placement.
+    /// global pass with free ports, followed by exact slot matching.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub optimize_io: bool,
+    /// Optional physical I/O layer overrides. Keeping these on the placer
+    /// preserves existing PhysicalConfig struct literals and JSON profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_horizontal_layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_vertical_layer: Option<String>,
+    /// Imported, immutable boundary metal (e.g. top-level integration).
+    /// Preserves the actual pad shape as well as the terminal centre.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixed_io: Vec<crate::io::IoPin>,
 }
 fn default_global() -> usize {
     12
@@ -226,6 +245,9 @@ impl Default for PlaceConfig {
             new_cells_first: false,
             local_detail: false,
             optimize_io: false,
+            io_horizontal_layer: None,
+            io_vertical_layer: None,
+            fixed_io: Vec::new(),
         }
     }
 }
@@ -238,9 +260,9 @@ pub struct PlaceLimits {
 impl Default for PlaceLimits {
     fn default() -> Self {
         Self {
-            max_cells: 250_000,
-            max_pins: 2_000_000,
-            max_work: 20_000_000_000,
+            max_cells: 1_000_000,
+            max_pins: 10_000_000,
+            max_work: 384_000_000_000,
         }
     }
 }
@@ -388,8 +410,9 @@ struct Csr {
 fn multiply(diag: &[f64], csr: &Csr, values: &[f64], output: &mut [f64]) {
     let row = |i: usize, result: &mut f64| {
         let mut sum = diag[i] * values[i];
-        for k in csr.start[i]..csr.start[i + 1] {
-            sum += csr.val[k] * values[csr.col[k] as usize];
+        let range = csr.start[i]..csr.start[i + 1];
+        for (&coefficient, &col) in csr.val[range.clone()].iter().zip(&csr.col[range]) {
+            sum += coefficient * values[col as usize];
         }
         *result = sum;
     };
@@ -897,346 +920,9 @@ fn legalize(
     Ok(out)
 }
 
-/// Bounded HPWL-driven detailed placement on legal positions. With
-/// `anchor` (cell-centre targets), a gap move must end within the move
-/// window of the cell's own target or closer to it than its current place.
-fn detailed(
-    problem: &PlaceProblem,
-    pos: &mut [[i64; 2]],
-    passes: usize,
-    max_net_pins: usize,
-    anchor: Option<&[[f64; 2]]>,
-    work: &mut Work,
-) -> Result<()> {
-    let n = pos.len();
-    let mut nets_of: Vec<Vec<u32>> = vec![Vec::new(); n];
-    for (k, net) in problem.nets.iter().enumerate() {
-        work.add(1)?;
-        if net.len() < 2 || net.len() > max_net_pins {
-            continue;
-        }
-        work.add(net.len() as u64)?;
-        for p in net {
-            if let PinRef::Cell(c) = p {
-                let v = &mut nets_of[*c as usize];
-                if v.last() != Some(&(k as u32)) {
-                    v.push(k as u32);
-                }
-            }
-        }
-    }
-    // Weighted (milli-unit) HPWL; with no weights every net counts 1000x,
-    // which orders moves exactly like the unweighted sum.
-    let cost = |pos: &[[i64; 2]], cells: &[usize], work: &mut Work| -> Result<u64> {
-        let mut ks: Vec<u32> = cells
-            .iter()
-            .flat_map(|c| nets_of[*c].iter().copied())
-            .collect();
-        ks.sort_unstable();
-        ks.dedup();
-        let mut total = 0u64;
-        for &k in &ks {
-            work.add(problem.nets[k as usize].len() as u64)?;
-            total = total.saturating_add(
-                problem
-                    .net_hpwl(k as usize, pos)
-                    .saturating_mul(u64::from(problem.weight(k as usize))),
-            );
-        }
-        Ok(total)
-    };
-    let gap = problem.gap;
-    for _ in 0..passes {
-        let mut improved = false;
-        // Occupancy per interval: sorted (x, width, cell).
-        let mut occ: Vec<Vec<(i64, i64, usize)>> = vec![Vec::new(); problem.intervals.len()];
-        let find = |p: [i64; 2]| -> Option<usize> {
-            let i = problem
-                .intervals
-                .partition_point(|v| (v.y, v.lx) <= (p[1], p[0]));
-            (i > 0 && problem.intervals[i - 1].y == p[1] && problem.intervals[i - 1].ux > p[0])
-                .then(|| i - 1)
-        };
-        for (c, p) in pos.iter().enumerate() {
-            let i = find(*p).ok_or_else(|| invalid("legal cell outside intervals"))?;
-            occ[i].push((p[0], problem.widths[c], c));
-        }
-        for v in &mut occ {
-            v.sort_unstable();
-        }
-        // 1. Swap neighbouring cells of equal width and reorder adjacent 3-cell
-        // windows (including unequal widths) for exact local HPWL reduction.
-        for v in occ.iter_mut() {
-            for j in 1..v.len() {
-                work.add(4)?;
-                let (a, b) = (v[j - 1].2, v[j].2);
-                if problem.widths[a] != problem.widths[b] {
-                    continue;
-                }
-                let before = cost(pos, &[a, b], work)?;
-                let (pa, pb) = (pos[a], pos[b]);
-                pos[a] = pb;
-                pos[b] = pa;
-                if cost(pos, &[a, b], work)? < before {
-                    v[j - 1].2 = b;
-                    v[j].2 = a;
-                    improved = true;
-                } else {
-                    pos[a] = pa;
-                    pos[b] = pb;
-                }
-            }
-            if anchor.is_none() && v.len() >= 3 {
-                for j in 2..v.len() {
-                    let (a, b, c) = (v[j - 2].2, v[j - 1].2, v[j].2);
-                    let x0 = v[j - 2].0;
-                    let right_edge = v[j].0 + v[j].1;
-                    let packed =
-                        problem.widths[a] + problem.widths[b] + problem.widths[c] + 2 * gap;
-                    if x0 + packed > right_edge {
-                        continue;
-                    }
-                    // Only permute nearly adjacent triples and preserve all
-                    // existing inter-cell whitespace so pin congestion is never
-                    // artificially clumped.
-                    let extra = right_edge - (x0 + packed);
-                    if extra > 2 * problem.row_height {
-                        continue;
-                    }
-                    let pad1 = (extra / 2).div_euclid(problem.site) * problem.site;
-                    let pad2 = extra - pad1;
-                    work.add(12)?;
-                    let y = pos[a][1];
-                    let orig = [pos[a], pos[b], pos[c]];
-                    let orig_items = [v[j - 2], v[j - 1], v[j]];
-                    let mut best_cost = cost(pos, &[a, b, c], work)?;
-                    let mut best_perm: Option<[usize; 3]> = None;
-                    let perms = [[a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]];
-                    for perm in perms {
-                        let x1 = x0 + problem.widths[perm[0]] + gap + pad1;
-                        let x2 = x1 + problem.widths[perm[1]] + gap + pad2;
-                        pos[perm[0]] = [x0, y];
-                        pos[perm[1]] = [x1, y];
-                        pos[perm[2]] = [x2, y];
-                        let cand = cost(pos, &perm, work)?;
-                        if cand < best_cost {
-                            best_cost = cand;
-                            best_perm = Some(perm);
-                        }
-                    }
-                    if let Some(perm) = best_perm {
-                        let x1 = x0 + problem.widths[perm[0]] + gap + pad1;
-                        let x2 = x1 + problem.widths[perm[1]] + gap + pad2;
-                        pos[perm[0]] = [x0, y];
-                        pos[perm[1]] = [x1, y];
-                        pos[perm[2]] = [x2, y];
-                        v[j - 2] = (x0, problem.widths[perm[0]], perm[0]);
-                        v[j - 1] = (x1, problem.widths[perm[1]], perm[1]);
-                        v[j] = (x2, problem.widths[perm[2]], perm[2]);
-                        improved = true;
-                    } else {
-                        pos[a] = orig[0];
-                        pos[b] = orig[1];
-                        pos[c] = orig[2];
-                        v[j - 2] = orig_items[0];
-                        v[j - 1] = orig_items[1];
-                        v[j] = orig_items[2];
-                    }
-                }
-            }
-        }
-        // 2. Move a cell to a free gap or swap with an equal-width cell inside
-        // its optimal HPWL median window.
-        for c in 0..n {
-            work.add(nets_of[c].len() as u64 + 1)?;
-            let mut xs = Vec::new();
-            let mut ys = Vec::new();
-            for &k in &nets_of[c] {
-                work.add(problem.nets[k as usize].len() as u64)?;
-                let (mut x0, mut x1, mut y0, mut y1) = (i64::MAX, i64::MIN, i64::MAX, i64::MIN);
-                let k = k as usize;
-                let (mut own_lo, mut own_hi) = ([i64::MAX; 2], [i64::MIN; 2]);
-                for (j, p) in problem.nets[k].iter().enumerate() {
-                    if *p == PinRef::Cell(c as u32) {
-                        let off = problem.offset_at(k, j, pos[c][1]);
-                        for d in 0..2 {
-                            own_lo[d] = own_lo[d].min(off[d]);
-                            own_hi[d] = own_hi[d].max(off[d]);
-                        }
-                        continue;
-                    }
-                    let [x, y] = problem.pin_at(k, j, pos);
-                    x0 = x0.min(x);
-                    x1 = x1.max(x);
-                    y0 = y0.min(y);
-                    y1 = y1.max(y);
-                }
-                if x0 <= x1 {
-                    xs.extend([x0.saturating_sub(own_lo[0]), x1.saturating_sub(own_hi[0])]);
-                    ys.extend([y0.saturating_sub(own_lo[1]), y1.saturating_sub(own_hi[1])]);
-                }
-            }
-            if xs.is_empty() {
-                continue;
-            }
-            xs.sort_unstable();
-            ys.sort_unstable();
-            let (mx, my) = (xs[xs.len() / 2], ys[ys.len() / 2]);
-            let w = problem.widths[c];
-            let cur = find(pos[c]).unwrap();
-            // Best action ranked by strictly positive weighted-HPWL reduction `gain`.
-            let mut best_gap: Option<(u64, usize, i64)> = None;
-            let mut best_swap: Option<(u64, usize, usize, usize)> = None;
-            let mut swap_probes = 0usize;
-            let before = cost(pos, &[c], work)?;
-            let height = i128::from(problem.row_height);
-            // How far a cell centre lies outside the move window of the
-            // cell's own target (0 inside; always 0 without an anchor).
-            let away = |at: [i64; 2]| -> i128 {
-                anchor.map_or(0, |a| {
-                    let dx = (at[0] as f64 - a[c][0]).abs() as i128;
-                    let dy = (at[1] as f64 - a[c][1]).abs() as i128;
-                    (dx - 8 * height).max(0) + (dy - 2 * height).max(0)
-                })
-            };
-            let centre = |p: [i64; 2]| [p[0] + w / 2, p[1] + problem.row_height / 2];
-            let now_away = away(centre(pos[c]));
-            let (mx, my) = match anchor {
-                Some(a) => {
-                    let (ax, ay) = (a[c][0] as i64, a[c][1] as i64);
-                    let (hx, hy) = (8 * problem.row_height, 2 * problem.row_height);
-                    (mx.clamp(ax - hx, ax + hx), my.clamp(ay - hy, ay + hy))
-                }
-                None => (mx, my),
-            };
-            let low_y = i128::from(my) - 2 * height;
-            let high_y = i128::from(my) + 2 * height;
-            let low_x = i128::from(mx) - 8 * height;
-            let high_x = i128::from(mx) + 8 * height;
-            let first = problem
-                .intervals
-                .partition_point(|v| i128::from(v.y) + height / 2 < low_y);
-            let end = problem
-                .intervals
-                .partition_point(|v| i128::from(v.y) + height / 2 <= high_y);
-            let mut row_start = first;
-            while row_start < end {
-                let row_y = problem.intervals[row_start].y;
-                let row_end =
-                    row_start + problem.intervals[row_start..end].partition_point(|v| v.y == row_y);
-                let row = &problem.intervals[row_start..row_end];
-                let x_start = row.partition_point(|v| i128::from(v.ux) < low_x);
-                let x_end = row.partition_point(|v| i128::from(v.lx) <= high_x);
-                let first_interval = row_start + x_start;
-                for (relative, items) in occ[first_interval..row_start + x_end].iter().enumerate() {
-                    let i = first_interval + relative;
-                    let v = &problem.intervals[i];
-                    // A full-width row is one interval. Restrict its gaps as
-                    // well as its interval to the existing local x window.
-                    let first = items.partition_point(|e| i128::from(e.0) < low_x);
-                    let last = items
-                        .partition_point(|e| i128::from(e.0) <= high_x)
-                        .saturating_add(1)
-                        .min(items.len() + 1);
-                    work.add((last - first) as u64 + 1)?;
-                    let mut left = if first == 0 {
-                        v.lx
-                    } else if items[first - 1].2 == c {
-                        items[first - 1].0
-                    } else {
-                        items[first - 1].0 + items[first - 1].1 + gap
-                    };
-                    for k in first..last {
-                        let right = if k < items.len() { items[k].0 } else { v.ux };
-                        // Free gap [left, right) (own cell counts as free).
-                        let (gl, gr) = (left, right);
-                        if k < items.len() && items[k].2 == c {
-                            left = left.max(items[k].0); // keep scanning past self
-                            continue;
-                        }
-                        let room_end = if k < items.len() { gr - gap } else { gr };
-                        if room_end - gl >= w
-                            && i128::from(gl) <= high_x
-                            && i128::from(room_end) >= low_x
-                        {
-                            let want = mx - w / 2;
-                            let x = gl
-                                + (((want - gl).clamp(0, room_end - w - gl)) / problem.site)
-                                    * problem.site;
-                            if x >= gl
-                                && x + w <= room_end
-                                && (away(centre([x, v.y])) == 0
-                                    || away(centre([x, v.y])) < now_away)
-                            {
-                                let old = pos[c];
-                                pos[c] = [x, v.y];
-                                let after = cost(pos, &[c], work)?;
-                                pos[c] = old;
-                                if after < before {
-                                    let gain = before - after;
-                                    if best_gap.is_none_or(|b| gain > b.0) {
-                                        best_gap = Some((gain, i, x));
-                                    }
-                                }
-                            }
-                        }
-                        // Also evaluate equal-width global swaps inside the optimal window.
-                        if anchor.is_none()
-                            && swap_probes < 12
-                            && k < items.len()
-                            && items[k].1 == w
-                            && items[k].2 != c
-                        {
-                            let other = items[k].2;
-                            swap_probes += 1;
-                            let pair_before = cost(pos, &[c, other], work)?;
-                            let (pc, po) = (pos[c], pos[other]);
-                            pos[c] = po;
-                            pos[other] = pc;
-                            let pair_after = cost(pos, &[c, other], work)?;
-                            pos[c] = pc;
-                            pos[other] = po;
-                            if pair_after < pair_before {
-                                let gain = pair_before - pair_after;
-                                if best_swap.is_none_or(|b| gain > b.0) {
-                                    best_swap = Some((gain, i, k, other));
-                                }
-                            }
-                        }
-                        if k < items.len() {
-                            left = items[k].0 + items[k].1 + gap;
-                        }
-                    }
-                }
-                row_start = row_end;
-            }
-            let gap_gain = best_gap.map_or(0, |b| b.0);
-            let swap_gain = best_swap.map_or(0, |b| b.0);
-            if gap_gain > 0 && gap_gain >= swap_gain {
-                let (_, i, x) = best_gap.unwrap();
-                occ[cur].retain(|e| e.2 != c);
-                pos[c] = [x, problem.intervals[i].y];
-                let at = occ[i].partition_point(|e| e.0 < x);
-                occ[i].insert(at, (x, w, c));
-                improved = true;
-            } else if swap_gain > 0 {
-                let (_, i, k, other) = best_swap.unwrap();
-                let (pc, po) = (pos[c], pos[other]);
-                pos[c] = po;
-                pos[other] = pc;
-                occ[i][k].2 = c;
-                if let Some(entry) = occ[cur].iter_mut().find(|e| e.2 == c && e.0 == pc[0]) {
-                    entry.2 = other;
-                }
-                improved = true;
-            }
-        }
-        if !improved {
-            break;
-        }
-    }
-    Ok(())
-}
+mod detail;
+use detail::detailed;
+pub use detail::{DetailOptions, physical_detail};
 
 /// Validate the legal result independently of the algorithm. The gap holds
 /// between neighbours of one free interval; across an interval boundary the
@@ -1253,8 +939,10 @@ fn check_legal(problem: &PlaceProblem, pos: &[[i64; 2]]) -> Result<()> {
         let v = problem.intervals[i - 1];
         if v.y != p[1]
             || p[0] < v.lx
-            || p[0] + problem.widths[c] > v.ux
-            || (p[0] - v.lx) % problem.site != 0
+            || p[0]
+                .checked_add(problem.widths[c])
+                .is_none_or(|end| end > v.ux)
+            || (i128::from(p[0]) - i128::from(v.lx)) % i128::from(problem.site) != 0
         {
             return Err(invalid("cell outside free intervals"));
         }
@@ -1262,7 +950,7 @@ fn check_legal(problem: &PlaceProblem, pos: &[[i64; 2]]) -> Result<()> {
     }
     items.sort_unstable();
     for w in items.windows(2) {
-        if w[0].0 == w[1].0 && w[0].2 + problem.gap > w[1].1 {
+        if w[0].0 == w[1].0 && i128::from(w[0].2) + i128::from(problem.gap) > i128::from(w[1].1) {
             return Err(invalid("overlap or spacing violation after placement"));
         }
     }
@@ -1446,7 +1134,14 @@ pub fn place_seeded(
     let global_hpwl = hpwl(problem, &global);
     let new: Vec<bool> = seeds.iter().map(Option::is_none).collect();
     let first = config.new_cells_first.then_some(&new[..]);
-    let mut legal = legalize(problem, &targets, first, &mut work)?;
+    // A fully specified, already legal seed has zero displacement. Avoid
+    // the row fill heuristic moving a cell across a fixed tap or macro.
+    let mut legal = if !new.iter().any(|&v| v) && check_legal(problem, &global).is_ok() {
+        work.add(n as u64)?;
+        global
+    } else {
+        legalize(problem, &targets, first, &mut work)?
+    };
     detailed(
         problem,
         &mut legal,
@@ -1759,6 +1454,45 @@ pub(crate) fn baseline_legacy_config(config: &PlaceConfig) -> PlaceConfig {
     legacy.electrostatic = None;
     legacy
 }
+/// Continue global optimization with fixed ports from a checked free-port
+/// placement. The legal input is retained as the exact rollback candidate.
+pub fn refine_from_legal(
+    problem: &PlaceProblem,
+    config: &PlaceConfig,
+    limits: &PlaceLimits,
+    core: crate::Rect,
+    positions: Vec<[i64; 2]>,
+    device: rusteda_compute::device::DeviceChoice,
+) -> Result<PlaceResult> {
+    let limits = electrostatic::bounded_limits(limits);
+    validate(problem, config, &limits)?;
+    if positions.len() != problem.widths.len() || config.electrostatic.is_none() {
+        return Err(invalid("invalid warm placement"));
+    }
+    check_legal(problem, &positions)?;
+    let length = hpwl(problem, &positions);
+    let work = problem.nets.iter().map(|n| n.len() as u64).sum::<u64>() + positions.len() as u64;
+    if work > limits.max_work {
+        return Err(budget("warm placement admission"));
+    }
+    let baseline = PlaceResult {
+        hpwl: length,
+        global_hpwl: length,
+        positions,
+        work,
+        anchored: 0,
+        electrostatic: None,
+    };
+    electrostatic::refine_with_device(
+        problem,
+        config,
+        &limits,
+        (baseline, true),
+        Some(core),
+        device,
+    )
+}
+
 fn place_dispatch(
     problem: &PlaceProblem,
     config: &PlaceConfig,
@@ -1771,9 +1505,22 @@ fn place_dispatch(
     }
     let limits = electrostatic::bounded_limits(limits);
     validate(problem, config, &limits)?;
-    let legacy = baseline_legacy_config(config);
+    let mut legacy = baseline_legacy_config(config);
+    if config.optimize_io
+        && config
+            .electrostatic
+            .as_ref()
+            .is_some_and(|c| c.overflow_target_milli.is_some())
+        && problem.widths.len() >= 512
+    {
+        // The global optimizer starts at its own wire equilibrium. One spread
+        // is sufficient to construct its legal rollback in the free pass.
+        legacy.global_iterations = 1;
+        legacy.cg_iterations = legacy.cg_iterations.min(24);
+        legacy.detailed_passes = 0;
+    }
     let baseline = place_legacy(problem, &legacy, &limits)?;
-    electrostatic::refine_with_device(problem, config, &limits, baseline, core, device)
+    electrostatic::refine_with_device(problem, config, &limits, (baseline, false), core, device)
 }
 fn initial_centres(problem: &PlaceProblem) -> Result<([f64; 4], Vec<[f64; 2]>)> {
     let n = problem.widths.len();
@@ -2356,6 +2103,9 @@ mod tests {
             new_cells_first: false,
             local_detail: false,
             optimize_io: false,
+            io_horizontal_layer: None,
+            io_vertical_layer: None,
+            fixed_io: Vec::new(),
         };
         let caps = PlaceLimits {
             max_work: 10_000_000,

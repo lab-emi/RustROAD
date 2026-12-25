@@ -5,16 +5,17 @@ use super::{Failure, Meter, Model};
 #[cfg(test)]
 pub(super) fn axis(values: &[f64], gamma: f64, gradient: &mut [f64]) -> Result<f64, Failure> {
     let mut scratch = vec![0.0; values.len()];
-    axis_with(values, gamma, gradient, &mut scratch)
+    axis_with(values, gamma, gradient, &mut scratch).map(|(energy, _)| energy)
 }
 /// [`axis`] with caller scratch: each shifted exponential is evaluated once
 /// and reused by the gradient (the same values the energy sums used).
+#[inline]
 fn axis_with(
     values: &[f64],
     gamma: f64,
     gradient: &mut [f64],
     scratch: &mut [f64],
-) -> Result<f64, Failure> {
+) -> Result<(f64, f64), Failure> {
     if values.is_empty()
         || values.len() != gradient.len()
         || values.len() != scratch.len()
@@ -26,6 +27,22 @@ fn axis_with(
     }
     let lo = values.iter().copied().fold(f64::INFINITY, f64::min);
     let hi = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    // Two-terminal nets have just one distinct nontrivial exponential.
+    // Keep the shifted WA formula and the same arithmetic order as below.
+    if values.len() == 2 {
+        let delta = hi - lo;
+        let z = (-delta / gamma).exp();
+        let sum = 1.0 + z;
+        let moment = delta * z / sum;
+        let g = (1.0 / sum) * (1.0 + moment / gamma) - (z / sum) * (1.0 - (delta - moment) / gamma);
+        let value = delta - moment - moment;
+        if !g.is_finite() || !value.is_finite() || value < -1e-12 {
+            return Err(Failure::Numerical("nonfinite_wa_gradient"));
+        }
+        gradient[0] = if values[0] == hi { g } else { -g };
+        gradient[1] = -gradient[0];
+        return Ok((value.max(0.0), delta));
+    }
     let (mut sp, mut sn, mut zp, mut zn) = (0.0, 0.0, 0.0, 0.0);
     for ((&z, p_out), n_out) in values
         .iter()
@@ -55,16 +72,16 @@ fn axis_with(
     if !energy.is_finite() || energy < -1e-12 {
         return Err(Failure::Numerical("nonfinite_wa_energy"));
     }
-    Ok(energy.max(0.0))
+    Ok((energy.max(0.0), hi - lo))
 }
 /// Energies and pin derivatives of one contiguous net range, in stored net
 /// and pin order; the first failure carries its net index.
 #[derive(Default)]
 struct Chunk {
     nets: std::ops::Range<usize>,
-    energy: Vec<[f64; 2]>,
+    energy: Vec<[f64; 3]>,
     derivative: Vec<[f64; 2]>,
-    values: Vec<f64>,
+    values: [Vec<f64>; 2],
     deriv: Vec<f64>,
     scratch: Vec<f64>,
     failure: Option<(usize, Failure)>,
@@ -138,6 +155,7 @@ impl GpuWaPlan {
 #[derive(Default)]
 pub(super) struct Scratch {
     chunks: Vec<Chunk>,
+    pub(super) hpwl: Option<f64>,
     gpu: Option<GpuWaPlan>,
 }
 impl Scratch {
@@ -165,7 +183,7 @@ impl Scratch {
                 Chunk {
                     energy: Vec::with_capacity(nets.len()),
                     derivative: Vec::with_capacity(pins),
-                    values: vec![0.0; model.max_net_pins],
+                    values: std::array::from_fn(|_| vec![0.0; model.max_net_pins]),
                     deriv: vec![0.0; model.max_net_pins],
                     scratch: vec![0.0; model.max_net_pins],
                     nets,
@@ -186,28 +204,35 @@ fn chunk(model: &Model<'_>, positions: &[[f64; 2]], gamma: f64, out: &mut Chunk)
         }
         let at = out.derivative.len();
         out.derivative.resize(at + net.len(), [0.0; 2]);
-        let mut energy = [0.0; 2];
-        for dimension in [0, 1] {
-            let (values, deriv, scratch) = (&mut out.values, &mut out.deriv, &mut out.scratch);
-            let mut evaluate = || {
-                for (j, value) in values[..net.len()].iter_mut().enumerate() {
-                    *value = model.pin(k, j, positions)?[dimension];
+        let mut energy = [0.0; 3];
+        for j in 0..net.len() {
+            let p = match model.pin(k, j, positions) {
+                Ok(p) => p,
+                Err(failure) => {
+                    out.failure = Some((k, failure));
+                    return;
                 }
-                axis_with(
-                    &values[..net.len()],
-                    gamma,
-                    &mut deriv[..net.len()],
-                    &mut scratch[..net.len()],
-                )
             };
-            match evaluate() {
-                Ok(e) => energy[dimension] = e,
+            out.values[0][j] = p[0];
+            out.values[1][j] = p[1];
+        }
+        for (dimension, values) in out.values.iter().enumerate() {
+            let (values, deriv, scratch) = (
+                &values[..net.len()],
+                &mut out.deriv[..net.len()],
+                &mut out.scratch[..net.len()],
+            );
+            match axis_with(values, gamma, deriv, scratch) {
+                Ok((e, span)) => {
+                    energy[dimension] = e;
+                    energy[2] += span;
+                }
                 Err(failure) => {
                     out.failure = Some((k, failure));
                     return;
                 }
             }
-            for (slot, &g) in out.derivative[at..].iter_mut().zip(&out.deriv) {
+            for (slot, &g) in out.derivative[at..].iter_mut().zip(deriv.iter()) {
                 slot[dimension] = g;
             }
         }
@@ -222,6 +247,7 @@ pub(super) fn evaluate(
     scratch: &mut Scratch,
     meter: &mut Meter<'_>,
 ) -> Result<f64, Failure> {
+    scratch.hpwl = None;
     gradient.fill([0.0; 2]);
     meter.pins(model.modeled_pins as u64)?;
     if model.use_gpu_wa {
@@ -294,6 +320,7 @@ pub(super) fn evaluate(
             .for_each(|c| chunk(model, positions, gamma, c));
     }
     let mut energy = 0.0;
+    let mut length = 0.0;
     for c in &scratch.chunks {
         let (mut e, mut d) = (0usize, 0usize);
         for k in c.nets.clone() {
@@ -308,18 +335,21 @@ pub(super) fn evaluate(
             }
             let weight = f64::from(model.problem.weight(k)) / 1000.0;
             let pins = &c.derivative[d..d + net.len()];
-            for dimension in [0, 1] {
-                energy += weight * c.energy[e][dimension];
-                for (pin, g) in net.iter().zip(pins) {
-                    if let super::super::PinRef::Cell(cell) = *pin {
-                        gradient[cell as usize][dimension] += weight * g[dimension];
-                    }
+            length += c.energy[e][2];
+            energy += weight * c.energy[e][0];
+            energy += weight * c.energy[e][1];
+            for (pin, g) in net.iter().zip(pins) {
+                if let super::super::PinRef::Cell(cell) = *pin {
+                    let slot = &mut gradient[cell as usize];
+                    slot[0] += weight * g[0];
+                    slot[1] += weight * g[1];
                 }
             }
             e += 1;
             d += net.len();
         }
     }
+    scratch.hpwl = Some(length);
     if !energy.is_finite() {
         return Err(Failure::Numerical("nonfinite_wire_objective"));
     }

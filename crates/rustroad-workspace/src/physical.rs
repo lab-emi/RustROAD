@@ -15,10 +15,14 @@ use rustroad_formats::{lef, verilog};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+mod access;
+mod boundary;
 mod canonical;
+pub(crate) use boundary::io_pins;
+use boundary::reoptimize_io_plan_from_placed;
 
 fn default_added() -> usize {
-    250_000
+    1_000_000
 }
 fn default_fanout() -> usize {
     8
@@ -193,7 +197,7 @@ pub const NET_WEIGHTS_SCHEMA: &str = "rustroad.net-weights.v1";
 /// Largest number of weighted nets in one file.
 pub const MAX_WEIGHTED_NETS: usize = 1_000_000;
 /// Largest number of `placement_blockages` regions.
-pub const MAX_PLACEMENT_BLOCKAGES: usize = 64;
+pub const MAX_PLACEMENT_BLOCKAGES: usize = 16_384;
 /// Timing-driven placement weights: net name -> weight in milli-units
 /// (1000 = 1.0, at most `rustroad_core::place::MAX_NET_WEIGHT`). Nets not
 /// listed keep 1000.
@@ -321,6 +325,10 @@ pub struct SeedUse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlacementReport {
+    /// Number of movable cells with no simultaneous local escape in the
+    /// static LEF/PDN view, absent if that view could not be constructed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_access_cells: Option<usize>,
     /// Pass used to choose the final boundary pins. Its work is included in work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub io_pass: Option<Box<PlacementReport>>,
@@ -498,6 +506,27 @@ impl PhysicalConfig {
             return Err(Error::Invalid(
                 "power/ground or routing-layer roles must be distinct".into(),
             ));
+        }
+        if let Some(p) = &self.placer {
+            if !p.fixed_io.is_empty()
+                && (p.optimize_io
+                    || self.io_plan.is_some()
+                    || p.fixed_io.len() > IoLimits::default().max_pins)
+            {
+                return Err(Error::Invalid(
+                    "conflicting or oversized fixed I/O specification".into(),
+                ));
+            }
+            for layer in [&p.io_horizontal_layer, &p.io_vertical_layer]
+                .into_iter()
+                .flatten()
+            {
+                if !rustroad_core::valid_object_name(layer) || self.supply_layer(layer) {
+                    return Err(Error::Invalid(
+                        "invalid or supply-reserved I/O layer".into(),
+                    ));
+                }
+            }
         }
         if self.io_layer == self.rail_layer || self.io_layer == self.strap_layer {
             return Err(Error::Invalid(
@@ -1639,6 +1668,7 @@ pub(super) fn prepare_with_device(
         return Err(Error::Invalid("placement has no available rows".into()));
     }
     let mut io_pass = None;
+    let mut final_mode = PlacementIo::Fixed;
     if cfg.placer.as_ref().is_some_and(|p| p.optimize_io)
         && cfg.io_plan.is_none()
         && bundle.placement_seed.is_none()
@@ -1649,8 +1679,8 @@ pub(super) fn prepare_with_device(
             .any(|p| !p.use_.is_supply() && !p.bits.is_empty())
     {
         // Infer boundary locations from the cell topology alone. Only the
-        // resulting plan survives, so the final solution can be replayed
-        // verbatim with an explicit plan.
+        // plan is frozen before the fixed-pin solve. The largest grid tier can
+        // reuse the legal solution and avoid a second cold equilibrium.
         let mut provisional = placed.clone();
         let first = analytic_with_device(
             design,
@@ -1661,8 +1691,21 @@ pub(super) fn prepare_with_device(
             device,
             &supply,
         )?;
-        let plan = reoptimize_io_plan_from_placed(design, bundle, &provisional)?;
+        let plan = reoptimize_io_plan_from_placed(design, bundle, &provisional, &supply)?;
         bundle.config.as_mut().expect("checked above").io_plan = Some(plan);
+        if first
+            .electrostatic
+            .as_ref()
+            .is_some_and(|r| r.grid[0] >= 512 && r.overflow.is_some())
+            && cfg
+                .placer
+                .as_ref()
+                .and_then(|p| p.electrostatic.as_ref())
+                .is_some_and(|c| c.overflow_target_milli.is_some())
+        {
+            placed = provisional;
+            final_mode = PlacementIo::Warm;
+        }
         io_pass = Some(Box::new(first));
     }
     bundle.placement = if cfg.placer.is_some() {
@@ -1670,7 +1713,7 @@ pub(super) fn prepare_with_device(
             design,
             bundle,
             &mut placed,
-            PlacementIo::Fixed,
+            final_mode,
             limits,
             device,
             &supply,
@@ -1948,7 +1991,7 @@ pub(super) fn layout(
         design,
         placed,
         &Limits {
-            max_cells: design.cells.len().max(250_000),
+            max_cells: design.cells.len().max(1_000_000),
             // Validate the cell-by-macro product within the same ceiling as
             // the row-segment checks below, including physical-only cells.
             max_expansions: 64_000_000,
@@ -2027,10 +2070,10 @@ pub(super) fn layout(
             rail_layer: cfg.rail_layer.clone(),
         },
         &RailLimits {
-            max_cells: design.cells.len().max(250_000),
+            max_cells: design.cells.len().max(1_000_000),
             max_rows: design.rows.len().max(100_000),
             max_intervals: design.cells.len().saturating_mul(8).max(1_000_000),
-            max_work: design.cells.len().saturating_mul(128).max(64_000_000),
+            max_work: design.cells.len().saturating_mul(512).max(64_000_000),
             ..RailLimits::default()
         },
     )
@@ -2117,192 +2160,6 @@ pub(super) fn layout(
     })
 }
 
-fn io_constraints_and_names(
-    design: &Design,
-    bundle: &PhysicalBundle,
-) -> Result<(IoConstraints, Vec<String>)> {
-    let cfg = bundle
-        .config
-        .as_ref()
-        .ok_or_else(|| Error::Invalid("physical config absent".into()))?;
-    let grid = bundle.technology.manufacturing_grid.ok_or_else(|| {
-        Error::Invalid("manufacturing grid required for physical preparation".into())
-    })?;
-    let io_layer = layer(&bundle.technology, &cfg.io_layer)?;
-    // Smallest grid-aligned square side whose area meets the LEF AREA rule.
-    let area_side = match (cfg.io_min_area, io_layer.min_area) {
-        (true, Some(area)) => {
-            let area =
-                u128::try_from(area).map_err(|_| Error::Invalid("I/O layer area rule".into()))?;
-            let mut side = area.isqrt();
-            if side * side < area {
-                side += 1;
-            }
-            let g = u128::try_from(grid).map_err(|_| Error::Invalid("grid".into()))?;
-            i64::try_from(side.div_ceil(g) * g)
-                .map_err(|_| Error::Invalid("I/O area side overflow".into()))?
-        }
-        (true, None) => {
-            return Err(Error::Invalid(
-                "io_min_area requires a LEF AREA rule on the I/O layer".into(),
-            ));
-        }
-        _ => 0,
-    };
-    let io_constraints = IoConstraints {
-        die: design.die_area,
-        core: design.core_area,
-        grid,
-        layer: cfg.io_layer.clone(),
-        min_width: cfg
-            .io_width
-            .or(io_layer.width)
-            .ok_or_else(|| Error::Invalid("I/O minimum width missing".into()))?
-            .max(io_layer.width.unwrap_or(0))
-            .max(area_side),
-        min_spacing: cfg
-            .io_spacing
-            .or(io_layer.spacing)
-            .ok_or_else(|| Error::Invalid("I/O minimum spacing missing".into()))?
-            .max(io_layer.spacing.unwrap_or(0)),
-    };
-    let names = bundle
-        .connectivity
-        .ports
-        .iter()
-        .filter(|p| !p.use_.is_supply())
-        .flat_map(|p| p.bits.iter().cloned())
-        .collect::<Vec<_>>();
-    Ok((io_constraints, names))
-}
-
-/// Signal I/O pin geometry (round-robin, or the explicit `io_plan`).
-pub(crate) fn io_pins(design: &Design, bundle: &PhysicalBundle) -> Result<Vec<IoPin>> {
-    let cfg = bundle
-        .config
-        .as_ref()
-        .ok_or_else(|| Error::Invalid("physical config absent".into()))?;
-    let (io_constraints, names) = io_constraints_and_names(design, bundle)?;
-    match &cfg.io_plan {
-        Some(plan) => {
-            rustroad_core::io::place_planned_io(&names, plan, &io_constraints, &IoLimits::default())
-        }
-        None => place_boundary_io(&names, &io_constraints, &IoLimits::default()),
-    }
-    .map_err(|e| Error::Invalid(e.to_string()))
-}
-
-/// Choose legal track lattices once, after the unpinned pass.
-fn reoptimize_io_plan_from_placed(
-    design: &Design,
-    bundle: &PhysicalBundle,
-    placed: &[Placed],
-) -> Result<rustroad_core::io::IoPlan> {
-    let (constraints, names) = io_constraints_and_names(design, bundle)?;
-    let cfg = bundle.config.as_ref().unwrap();
-    let io_layer = layer(&bundle.technology, &cfg.io_layer)?;
-    let (x_track, y_track) = {
-        let o = io_layer.offset.unwrap_or([0, 0]);
-        let xt = io_layer
-            .pitch
-            .map(|p| p[0])
-            .filter(|&p| p > 0 && p % constraints.grid == 0 && o[0] % constraints.grid == 0)
-            .map(|p| [p, o[0]]);
-        let yt = io_layer
-            .pitch
-            .map(|p| p[1])
-            .filter(|&p| p > 0 && p % constraints.grid == 0 && o[1] % constraints.grid == 0)
-            .map(|p| [p, o[1]]);
-        let probe = rustroad_core::io::IoPlan {
-            west: Vec::new(),
-            east: Vec::new(),
-            south: Vec::new(),
-            north: Vec::new(),
-            x_track: xt,
-            y_track: yt,
-            targets: Default::default(),
-        };
-        let cap: usize =
-            rustroad_core::io::planned_capacity(&constraints, &probe, &IoLimits::default())
-                .map_or(0, |c| c.iter().sum());
-        if cap >= names.len() {
-            (xt, yt)
-        } else {
-            (None, None)
-        }
-    };
-    let model = &bundle.connectivity;
-    let bit_index: HashMap<&str, usize> = names
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (n.as_str(), i))
-        .collect();
-    let mut io_net_bits: Vec<Vec<usize>> = vec![Vec::new(); model.nets.len()];
-    let mut io_net_totals = vec![[0i128; 3]; model.nets.len()];
-    for pin in &model.pins {
-        let Some(n) = pin.net else { continue };
-        let ni = n as usize;
-        if model.nets[ni].use_.is_supply() {
-            continue;
-        }
-        match pin.owner {
-            PinOwner::Instance { instance, terminal } => {
-                let m = &model.masters[model.instance_masters[instance as usize] as usize];
-                if m.pins[terminal as usize].use_.is_supply() {
-                    continue;
-                }
-                if (instance as usize) < placed.len() {
-                    let p = &placed[instance as usize];
-                    let at = fixed_pin_centre(
-                        design,
-                        &design.cells[instance as usize],
-                        p,
-                        &m.pins[terminal as usize],
-                    )?;
-                    io_net_totals[ni][0] += i128::from(at[0]);
-                    io_net_totals[ni][1] += i128::from(at[1]);
-                    io_net_totals[ni][2] += 1;
-                }
-            }
-            PinOwner::Port { port, bit } => {
-                let name = &model.ports[port as usize].bits[bit as usize];
-                if let Some(&b) = bit_index.get(name.as_str()) {
-                    io_net_bits[ni].push(b);
-                }
-            }
-        }
-    }
-    let mut sum = vec![[0i128; 2]; names.len()];
-    let mut count = vec![0i128; names.len()];
-    for (bits, [x, y, n]) in io_net_bits.iter().zip(io_net_totals) {
-        for &b in bits {
-            sum[b][0] += x;
-            sum[b][1] += y;
-            count[b] += n;
-        }
-    }
-    let core = design.core_area;
-    let middle = [(core.lx + core.ux) / 2, (core.ly + core.uy) / 2];
-    let centroid: Vec<[i64; 2]> = (0..names.len())
-        .map(|b| {
-            if count[b] == 0 {
-                middle
-            } else {
-                [(sum[b][0] / count[b]) as i64, (sum[b][1] / count[b]) as i64]
-            }
-        })
-        .collect();
-    rustroad_core::io::plan_nearest_io(
-        &names,
-        &centroid,
-        x_track,
-        y_track,
-        &constraints,
-        &IoLimits::default(),
-    )
-    .map_err(|e| Error::Invalid(e.to_string()))
-}
-
 fn tap_limits(design: &Design, cfg: &PhysicalConfig) -> rustroad_core::tap::TapLimits {
     rustroad_core::tap::TapLimits {
         max_taps: cfg.max_added_cells,
@@ -2385,12 +2242,15 @@ fn block_intervals_observed(
                     .checked_add(1)
                     .ok_or_else(|| Error::Budget("diagnostic blockage count".into()))?,
             )
-            .filter(|n| *n <= 250_000)
+            .filter(|n| *n <= 1_000_000)
             .ok_or_else(|| Error::Budget("diagnostic split-interval admission".into()))?;
         Some(bound)
     } else {
         None
     };
+    if intervals.len().saturating_mul(blockages.len()) > 64_000_000 {
+        return Err(Error::Budget("placement blockage intersections".into()));
+    }
     if blockages.is_empty() {
         return Ok(intervals);
     }
@@ -2472,7 +2332,7 @@ fn tap_free_intervals_observed(
         )?;
         if let Some(admission) = diagnostic.as_deref_mut() {
             admission.charge(report.work_units as u64)?;
-            if report.sites.len() > 250_000 {
+            if report.sites.len() > 1_000_000 {
                 return Err(Error::Budget("diagnostic tap site count".into()));
             }
             out.try_reserve_exact(report.sites.len())
@@ -2512,7 +2372,7 @@ fn tap_free_intervals_observed(
                 .rows
                 .len()
                 .checked_mul(fixed + 1)
-                .filter(|n| *n <= 250_000)
+                .filter(|n| *n <= 1_000_000)
                 .ok_or_else(|| Error::Budget("diagnostic row intervals admission".into()))?;
             out.try_reserve_exact(bound)
                 .map_err(|_| Error::Budget("diagnostic row interval allocation".into()))?;
@@ -2523,7 +2383,7 @@ fn tap_free_intervals_observed(
         for r in rustroad_core::fixed::row_segments(design, 64_000_000)? {
             if let Some(admission) = diagnostic.as_deref_mut() {
                 admission.charge(1)?;
-                if out.len() >= 250_000 {
+                if out.len() >= 1_000_000 {
                     return Err(Error::Budget("diagnostic row interval count".into()));
                 }
             }
@@ -2672,7 +2532,7 @@ pub(crate) fn diagnostic_admit(design: &Design, bundle: &PhysicalBundle) -> Resu
         .config
         .as_ref()
         .ok_or_else(|| Error::Invalid("diagnostic missing physical config".into()))?;
-    if cfg.max_added_cells > 250_000 || cfg.placement_blockages.len() > 1024 {
+    if cfg.max_added_cells > 1_000_000 || cfg.placement_blockages.len() > 1024 {
         return Err(Error::Budget("diagnostic preparation scope".into()));
     }
     validate_tap_master(bundle)?;
@@ -2690,7 +2550,7 @@ pub(crate) fn diagnostic_admit(design: &Design, bundle: &PhysicalBundle) -> Resu
                 .ok_or_else(|| Error::Budget("diagnostic fixed count".into()))?,
         )
         .ok_or_else(|| Error::Budget("diagnostic row interval bound".into()))?;
-    if pieces > 250_000 {
+    if pieces > 1_000_000 {
         return Err(Error::Budget("diagnostic row interval admission".into()));
     }
     let mut pins = 0usize;
@@ -2720,6 +2580,7 @@ pub(crate) fn diagnostic_admit(design: &Design, bundle: &PhysicalBundle) -> Resu
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlacementIo {
     Free,
+    Warm,
     Fixed,
 }
 
@@ -2748,7 +2609,7 @@ fn analytic_problem<'config>(
     let model = &bundle.connectivity;
     let io = match io_mode {
         PlacementIo::Free => Vec::new(),
-        PlacementIo::Fixed => io_pins(design, bundle)?,
+        PlacementIo::Warm | PlacementIo::Fixed => io_pins(design, bundle)?,
     };
     let centre: HashMap<&str, [i64; 2]> = io
         .iter()
@@ -2833,8 +2694,7 @@ fn analytic_problem<'config>(
     let selected: Vec<_> = net_order
         .into_iter()
         // A floating port with one internal terminal has zero minimum
-        // HPWL. Retain the terminal for density and later pin assignment
-        // without applying a force toward any preselected wall.
+        // HPWL. Retain that singleton for the weak perimeter force.
         .filter(|&k| nets[k].len() >= 2 || (free_port[k] && nets[k].len() == 1))
         .collect();
     if !weights.is_empty() {
@@ -2870,9 +2730,7 @@ fn analytic_problem<'config>(
             .pins
             .len()
             .max(rustroad_core::place::PlaceLimits::default().max_pins),
-        max_work: (design.cells.len() as u64)
-            .saturating_mul(50_000)
-            .max(20_000_000_000),
+        max_work: rustroad_core::place::PlaceLimits::default().max_work,
     };
     if let Some(admission) = diagnostic {
         // Retain the already computed exact I/O rectangles only for diagnostics.
@@ -2943,12 +2801,39 @@ pub(super) fn post_resize_detail(
         .ok_or_else(|| Error::Invalid("missing pre-placement supply".into()))?;
     problem.intervals = exclude_supply(design, bundle, &state.supply, problem.intervals)?;
     let mut config = config.clone();
-    config.detailed_passes = passes;
+    let guard = if config.electrostatic.is_some() && passes > 0 {
+        access::build(design, bundle, &moving, &state.supply)?
+    } else {
+        None
+    };
+    config.detailed_passes = if guard.is_some() { 0 } else { passes };
     let seeds = moving
         .iter()
         .map(|&i| Some([placed[i].x, placed[i].y]))
         .collect::<Vec<_>>();
-    let result = rustroad_core::place::place_seeded(&problem, &seeds, &config, &place_limits)?;
+    let mut result = rustroad_core::place::place_seeded(&problem, &seeds, &config, &place_limits)?;
+    if let Some(access) = guard.as_ref() {
+        let anchors: Vec<_> = seeds
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let xy = p.expect("one post-resize seed per movable cell");
+                [
+                    xy[0] as f64 + problem.widths[i] as f64 / 2.0,
+                    xy[1] as f64 + problem.row_height as f64 / 2.0,
+                ]
+            })
+            .collect();
+        let mut detail = access::Detail {
+            design,
+            bundle,
+            moving: &moving,
+            placed,
+            limits: &place_limits,
+            access,
+        };
+        detail.run(&mut problem, &mut result, Some(&anchors), passes)?;
+    }
     for (&i, &[x, y]) in moving.iter().zip(&result.positions) {
         placed[i].x = x;
         placed[i].y = y;
@@ -2976,22 +2861,33 @@ fn analytic_with_device(
         config: pc,
         weight_use,
     } = analytic_problem(design, bundle, placed, gap, limits, io_mode, None)?;
-    let mut provisional;
-    let pc = if io_mode == PlacementIo::Free {
-        provisional = pc.clone();
-        if let Some(e) = &mut provisional.electrostatic
+    problem.intervals = exclude_supply(design, bundle, supply, problem.intervals)?;
+    let check = if io_mode != PlacementIo::Free && pc.electrostatic.is_some() && !moving.is_empty()
+    {
+        access::build(design, bundle, &moving, supply)?
+    } else {
+        None
+    };
+    let mut solver = pc.clone();
+    if io_mode == PlacementIo::Free {
+        if let Some(e) = &mut solver.electrostatic
             && e.overflow_target_milli.is_some()
         {
             e.overflow_target_milli = Some(200);
         }
-        &provisional
-    } else {
-        pc
-    };
-    problem.intervals = exclude_supply(design, bundle, supply, problem.intervals)?;
+        solver.detailed_passes = 0;
+    } else if check.is_some() {
+        if let Some(e) = &mut solver.electrostatic {
+            e.track_pitch_dbu = boundary::preferred_pitch(design, bundle);
+        }
+        // Defer detailed moves until origins are in absolute DBU, the
+        // coordinate frame used by the static obstruction index.
+        solver.detailed_passes = 0;
+    }
+    let pc = &solver;
     let mut seed_use = None;
     let mut seeds = Vec::new();
-    let result = match &bundle.placement_seed {
+    let mut result = match &bundle.placement_seed {
         Some(seed) => {
             seed.validate()?;
             seeds = moving
@@ -3018,6 +2914,14 @@ fn analytic_with_device(
             }
             rustroad_core::place::place_seeded(&problem, &seeds, &seeded_config, &place_limits)?
         }
+        None if io_mode == PlacementIo::Warm => rustroad_core::place::refine_from_legal(
+            &problem,
+            pc,
+            &place_limits,
+            design.core_area,
+            moving.iter().map(|&i| [placed[i].x, placed[i].y]).collect(),
+            device,
+        )?,
         None if pc.electrostatic.is_some() => rustroad_core::place::place_in_region_with_device(
             &problem,
             pc,
@@ -3027,6 +2931,49 @@ fn analytic_with_device(
         )?,
         None => rustroad_core::place::place_with_device(&problem, pc, &place_limits, device)?,
     };
+    let mut blocked_access_cells = None;
+    if let Some(access) = check.as_ref() {
+        let requested = bundle
+            .config
+            .as_ref()
+            .unwrap()
+            .placer
+            .as_ref()
+            .unwrap()
+            .detailed_passes;
+        let anchors = seed_use.as_ref().map(|_| {
+            result
+                .positions
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let xy = seeds[i].unwrap_or(*p);
+                    [
+                        xy[0] as f64 + problem.widths[i] as f64 / 2.0,
+                        xy[1] as f64 + problem.row_height as f64 / 2.0,
+                    ]
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut detail = access::Detail {
+            design,
+            bundle,
+            moving: &moving,
+            placed,
+            limits: &place_limits,
+            access,
+        };
+        blocked_access_cells = Some(detail.run(
+            &mut problem,
+            &mut result,
+            anchors.as_deref(),
+            if seed_use.is_some() {
+                requested
+            } else {
+                requested.max(1)
+            },
+        )?);
+    }
     if let Some(u) = &mut seed_use {
         for (s, p) in seeds.iter().zip(&result.positions) {
             if let Some(s) = s {
@@ -3064,6 +3011,7 @@ fn analytic_with_device(
         }
     }
     Ok(PlacementReport {
+        blocked_access_cells,
         io_pass: None,
         mode: if seed_use.is_some() {
             "seeded_eco_legalize".into()

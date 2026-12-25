@@ -203,7 +203,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_cells: 250_000,
+            max_cells: 1_000_000,
             max_rows: 100_000,
             max_expansions: 350_000,
         }

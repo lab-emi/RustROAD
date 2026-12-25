@@ -33,7 +33,16 @@ fn evaluate(
 ) -> Result<Value, Failure> {
     let (wire_gradient, density_gradient, scratch) = buffers;
     meter.evaluation()?;
-    let wire = wire::evaluate(model, positions, gamma, wire_gradient, scratch, meter)?;
+    let mut wire = wire::evaluate(model, positions, gamma, wire_gradient, scratch, meter)?;
+    // A free port with one movable endpoint has zero ordinary HPWL. A
+    // weak distance-to-perimeter term supplies its missing normal force.
+    meter.work(model.boundary.len() as u64)?;
+    for &(k, c) in &model.boundary {
+        let (axis, sign, distance) = nearest_wall(model.pin(k, 0, positions)?, model.domain.extent);
+        let pull = 0.16 * f64::from(model.problem.weight(k)) / 1000.0;
+        wire += pull * distance;
+        wire_gradient[c][axis] += sign * pull;
+    }
     let d = density.evaluate(
         &model.bodies,
         positions,
@@ -88,7 +97,7 @@ fn diagonal(model: &Model<'_>, i: usize, weight: f64) -> Result<f64, Failure> {
     Ok(value)
 }
 pub(super) fn run(
-    model: &Model<'_>,
+    model: &mut Model<'_>,
     density: &mut density::Density,
     initial: Vec<[f64; 2]>,
     cfg: &ElectrostaticConfig,
@@ -416,4 +425,32 @@ pub(super) fn run(
         positions: best,
         termination,
     })
+}
+
+fn nearest_wall(at: [f64; 2], extent: [f64; 2]) -> (usize, f64, f64) {
+    let mut best = (0, 1.0, at[0]);
+    for d in 0..2 {
+        for (sign, distance) in [(1.0, at[d]), (-1.0, extent[d] - at[d])] {
+            if distance < best.2 {
+                best = (d, sign, distance);
+            }
+        }
+    }
+    best
+}
+
+#[test]
+fn free_singleton_moves_towards_its_nearest_wall() {
+    for (p, axis, sign) in [
+        ([0.1, 0.4], 0, 1.0),
+        ([0.85, 0.55], 0, -1.0),
+        ([0.6, 0.11], 1, 1.0),
+        ([0.55, 0.95], 1, -1.0),
+    ] {
+        let (d, s, before) = nearest_wall(p, [1.0; 2]);
+        assert_eq!((d, s), (axis, sign));
+        let mut next = p;
+        next[d] -= s * 0.01;
+        assert!(nearest_wall(next, [1.0; 2]).2 < before);
+    }
 }

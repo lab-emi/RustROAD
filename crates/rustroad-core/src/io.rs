@@ -6,10 +6,11 @@
 //! temporary validation references/hash tables use < 8 MiB. Peak working
 //! allocation is conservatively < 64 MiB, excluding caller-owned inputs and
 //! separately retained revisions. There are no paths, cuts, graphs or recursive
-//! traversals. Assignment uses <= 4*N side probes; validation sorts at most N
+//! traversals. Round-robin uses <= 4*N side probes; validation sorts at most N
 //! references, O(N log N). Small unit fixtures consume < 64 KiB each; use the
 //! repository's existing two-worker build/test and OS memory/time guards.
 //!
+//! Global matching has its own matrix and relaxation budgets in assignment.rs.
 //! This proves a conservative rectangular geometry contract, not foundry DRC:
 //! square pins lie on the selected global grid, inside the die, outside the
 //! core with clearance, and separated by at least the configured spacing in
@@ -331,114 +332,8 @@ pub struct IoPlan {
     pub targets: BTreeMap<String, i64>,
 }
 
-/// Assign free ports to their nearest eligible sides. Reserve capacity
-/// first for ports with the largest penalty for a second choice. Ties use
-/// logical names, including numeric bit indices, never import order.
-pub fn plan_nearest_io(
-    names: &[String],
-    points: &[[i64; 2]],
-    x_track: Option<[i64; 2]>,
-    y_track: Option<[i64; 2]>,
-    config: &IoConstraints,
-    limits: &IoLimits,
-) -> IoResult<IoPlan> {
-    if names.len() != points.len() {
-        return Err(invalid("expected one location per I/O pin"));
-    }
-    check_text(names.iter().map(String::as_str), &config.layer, limits)?;
-    let mut plan = IoPlan {
-        west: Vec::new(),
-        east: Vec::new(),
-        south: Vec::new(),
-        north: Vec::new(),
-        x_track,
-        y_track,
-        targets: BTreeMap::new(),
-    };
-    let (width, gap) = config.validate()?;
-    let lanes = planned_slots(config, &plan, width, gap, limits)?;
-    let capacity = lanes.iter().map(|lane| lane.2 as u128).sum();
-    if names.len() as u128 > capacity {
-        return Err(IoError::Capacity {
-            requested: names.len(),
-            capacity,
-        });
-    }
-    if names.len().saturating_mul(4) > limits.max_expansions {
-        return Err(budget("max_expansions exceeded"));
-    }
-    let core = config.core;
-    let distances = |[x, y]: [i64; 2]| {
-        [
-            i128::from(x) - i128::from(core.lx),
-            i128::from(core.ux) - i128::from(x),
-            i128::from(y) - i128::from(core.ly),
-            i128::from(core.uy) - i128::from(y),
-        ]
-    };
-    let key = |i: usize| {
-        let name = names[i].as_str();
-        let bit = name
-            .strip_suffix(']')
-            .and_then(|s| s.rsplit_once('['))
-            .and_then(|(bus, bit)| Some((bus, bit.parse::<i64>().ok()?)));
-        (bit.unwrap_or((name, 0)), name)
-    };
-    let mut order: Vec<_> = (0..names.len()).collect();
-    order.sort_unstable_by_key(|&i| {
-        let mut ds = distances(points[i]);
-        ds.sort_unstable();
-        (std::cmp::Reverse(ds[1] - ds[0]), key(i))
-    });
-    let mut sides: [Vec<usize>; 4] = Default::default();
-    for i in order {
-        let ds = distances(points[i]);
-        let s = (0..4)
-            .filter(|&s| sides[s].len() < lanes[s].2)
-            .min_by_key(|&s| (ds[s], s))
-            .ok_or_else(|| invalid("inconsistent I/O capacity"))?;
-        sides[s].push(i);
-    }
-    let lists = [
-        &mut plan.west,
-        &mut plan.east,
-        &mut plan.south,
-        &mut plan.north,
-    ];
-    for (s, list) in lists.into_iter().enumerate() {
-        let axis = usize::from(s < 2);
-        let ids = &mut sides[s];
-        ids.sort_unstable_by_key(|&i| (points[i][axis], key(i)));
-        let (first, step, count) = lanes[s];
-        let centre = first + i128::from(width / 2);
-        // Subtract the mandatory slot spacing. L1 isotonic regression
-        // then minimizes total slot displacement with no crossing. A
-        // max-heap stores prefix medians, without enumerating empty slots.
-        let mut heap = std::collections::BinaryHeap::new();
-        let mut shifts = Vec::with_capacity(ids.len());
-        for (k, &i) in ids.iter().enumerate() {
-            let slot = (i128::from(points[i][axis]) - centre + step / 2).div_euclid(step);
-            let shift = (slot - k as i128).clamp(0, (count - ids.len()) as i128);
-            heap.push(shift);
-            heap.push(shift);
-            heap.pop();
-            shifts.push(*heap.peek().expect("one entry per pin"));
-        }
-        let mut upper = (count - ids.len()) as i128;
-        for shift in shifts.iter_mut().rev() {
-            upper = upper.min(*shift);
-            *shift = upper;
-        }
-        for (k, (&i, shift)) in ids.iter().zip(shifts).enumerate() {
-            list.push(names[i].clone());
-            plan.targets.insert(
-                names[i].clone(),
-                coord(centre + step * (shift + k as i128))?,
-            );
-        }
-    }
-    Ok(plan)
-}
+mod assignment;
+pub use assignment::{DirectionalIo, NetBounds, plan_nearest_io};
 
 /// Place pins by an explicit plan: evenly spread along each side in plan
 /// order, centres snapped to the side's track grid, spacing preserved.
@@ -451,7 +346,17 @@ pub fn place_planned_io(
     config: &IoConstraints,
     limits: &IoLimits,
 ) -> IoResult<Vec<IoPin>> {
-    let (width, gap) = config.validate()?;
+    config.with_vertical(config).place(names, plan, limits)
+}
+
+fn place_by_side(
+    names: &[String],
+    plan: &IoPlan,
+    rules: DirectionalIo<'_>,
+    limits: &IoLimits,
+) -> IoResult<Vec<IoPin>> {
+    rules.validate()?;
+    let config = rules.longest_name();
     if names.len() > limits.max_pins {
         return Err(budget("max_pins exceeded"));
     }
@@ -473,7 +378,7 @@ pub fn place_planned_io(
     if plan.targets.keys().any(|n| !seen.contains(n.as_str())) {
         return Err(invalid("I/O plan target names an unplanned pin"));
     }
-    let slots = planned_slots(config, plan, width, gap, limits)?;
+    let slots = rules.slots(plan, limits)?;
     let mut placed = std::collections::HashMap::new();
     for (index, list) in lists.iter().enumerate() {
         if list.is_empty() {
@@ -487,6 +392,8 @@ pub fn place_planned_io(
             });
         }
         let side = SIDES[index];
+        let config = rules.side(side);
+        let (width, _) = config.effective_dimensions()?;
         // Forward: the wanted slot, past the previous pin. Backward: leave a
         // slot for every later pin. Even-spread slots already satisfy both.
         let half = i128::from(width / 2);
@@ -519,7 +426,7 @@ pub fn place_planned_io(
         }
     }
     let pins: Vec<IoPin> = names.iter().map(|n| placed[n.as_str()].clone()).collect();
-    validate_boundary_io(&pins, config, limits)?;
+    rules.validate_pins(&pins, limits)?;
     Ok(pins)
 }
 
@@ -712,6 +619,57 @@ mod tests {
     fn names(count: usize) -> Vec<String> {
         (0..count).map(|i| format!("port[{i}]")).collect()
     }
+    #[test]
+    fn directional_matching_avoids_obstacles_and_replays_both_track_grids() {
+        let h = constraints();
+        let v = IoConstraints {
+            layer: "met2".into(),
+            min_width: 8,
+            min_spacing: 6,
+            ..h.clone()
+        };
+        let ports = names(4);
+        let bounds =
+            [[54, 100], [146, 100], [100, 54], [100, 146]].map(|p| Some(NetBounds::point(p)));
+        let obstacles = [(
+            "met2".into(),
+            Rect {
+                lx: 92,
+                ly: 0,
+                ux: 108,
+                uy: 10,
+            },
+        )];
+        let rules = h.with_vertical(&v);
+        let lim = IoLimits::default();
+        let plan = rules
+            .assign(
+                &ports,
+                &bounds,
+                [Some([20, 0]), Some([12, 4])],
+                &obstacles,
+                &lim,
+            )
+            .unwrap();
+        let pins = rules.place(&ports, &plan, &lim).unwrap();
+        assert_eq!(pins.len(), 4);
+        for side in SIDES {
+            let p = pins.iter().find(|p| p.side == side).unwrap();
+            let r = p.rect;
+            let (pitch, offset, layer, x) = if side.vertical() {
+                (12, 4, "met3", r.ly.midpoint(r.uy))
+            } else {
+                (20, 0, "met2", r.lx.midpoint(r.ux))
+            };
+            assert_eq!(layer, p.layer);
+            assert_eq!(x, plan.targets[&p.name]);
+            assert_eq!((x - offset) % pitch, 0);
+            if side == IoSide::South {
+                assert!(separated(r, obstacles[0].1, 6));
+            }
+        }
+    }
+
     #[test]
     fn nearest_side_uses_the_physical_capacity_and_centres_a_crowded_bus() {
         let c = constraints();

@@ -2,15 +2,17 @@
 //! Opt-in bounded numerical targets; the common integer legalizer remains authoritative.
 use super::{Interval, PinRef, PlaceConfig, PlaceLimits, PlaceProblem, PlaceResult, Work};
 use crate::{Error, Rect, Result};
+mod congestion;
 mod density;
 pub(super) mod diagnostics;
 mod optimizer;
 mod poisson;
 mod wire;
 
-const HARD_TOTAL_WORK: u64 = 20_000_000_000;
+const HARD_TOTAL_WORK: u64 = 384_000_000_000;
 
-/// Both the retained baseline and refinement share the P1 total ceiling.
+/// Bound both the retained baseline and refinement, including 2,000
+/// evaluations on 512-square grids and the admitted object interactions.
 pub(super) fn bounded_limits(limits: &PlaceLimits) -> PlaceLimits {
     PlaceLimits {
         max_work: limits.max_work.min(HARD_TOTAL_WORK),
@@ -36,9 +38,9 @@ pub struct ElectrostaticConfig {
     pub max_backtracks: usize,
     /// Requested numerical workers, also bounded by the calling Rayon pool.
     pub workers: usize,
-    /// Additional placement-state allowance (1..=256 MiB).
+    /// Additional placement-state allowance (1..=4096 MiB).
     pub max_state_mib: u64,
-    /// Movable input ceiling (at most100000).
+    /// Movable input ceiling (at most 1,000,000).
     pub max_cells: usize,
     /// Total input pin occurrences, including repeated and unmodelled pins.
     pub max_pins: usize,
@@ -66,9 +68,9 @@ pub struct ElectrostaticConfig {
     pub max_step_milli: u32,
     /// Maximum coordinate change per trial, in milli-bin units.
     pub max_move_bins_milli: u32,
-    /// Maximum support Cartesian product for any one object (at most 65536).
+    /// Maximum support Cartesian product for any one object (at most 262144).
     pub max_bins_per_object: usize,
-    /// Counts both forward deposition and adjoint visits (at most2000000).
+    /// Counts both forward deposition and adjoint visits (at most 96000000).
     pub max_interactions_per_evaluation: usize,
     /// Cumulative forward and adjoint bin visits.
     pub max_density_interactions: u64,
@@ -90,6 +92,10 @@ pub struct ElectrostaticConfig {
     /// spread smoothly without manual placement blockages.
     #[serde(skip_serializing_if = "is_zero_u32")]
     pub pin_density_sites_milli: u32,
+    /// Preferred track separation [x, y] from the current LEF, in DBU.
+    /// Populated by the physical adapter for the fixed-pin pass only.
+    #[serde(skip)]
+    pub track_pitch_dbu: Option<[i64; 2]>,
     /// End at an exhausted evaluation cap with the best exact-target
     /// checkpoint, reporting `evaluation_horizon_after_checkpoint`; the common
     /// legalizer and the no-worse integer gate still decide acceptance.
@@ -110,11 +116,11 @@ impl Default for ElectrostaticConfig {
             max_evaluations: 512,
             max_backtracks: 4,
             workers: 4,
-            max_state_mib: 256,
-            max_cells: 100_000,
-            max_pins: 1_000_000,
-            max_nets: 100_000,
-            max_intervals: 250_000,
+            max_state_mib: 4096,
+            max_cells: 1_000_000,
+            max_pins: 10_000_000,
+            max_nets: 1_000_000,
+            max_intervals: 1_000_000,
             max_fillers: 4096,
             target_density_milli: 600,
             overflow_target_milli: None,
@@ -124,15 +130,16 @@ impl Default for ElectrostaticConfig {
             min_step_micros: 1,
             max_step_milli: 4000,
             max_move_bins_milli: 2000,
-            max_bins_per_object: 65_536,
-            max_interactions_per_evaluation: 2_000_000,
-            max_density_interactions: 6_000_000_000,
-            max_net_pin_evaluations: 1_000_000_000,
-            max_transform_terms: 10_000_000_000,
-            max_capacity_interactions: 64_000_000,
-            max_work: 20_000_000_000,
+            max_bins_per_object: 262_144,
+            max_interactions_per_evaluation: 96_000_000,
+            max_density_interactions: 192_000_000_000,
+            max_net_pin_evaluations: 32_000_000_000,
+            max_transform_terms: 40_000_000_000,
+            max_capacity_interactions: 256_000_000,
+            max_work: 384_000_000_000,
             spacing_aware_density: false,
             pin_density_sites_milli: 0,
+            track_pitch_dbu: None,
             stop_at_evaluation_cap: true,
         }
     }
@@ -160,12 +167,12 @@ impl ElectrostaticConfig {
             (self.max_iterations, 1000),
             (self.max_evaluations, 2000),
             (self.workers, 16),
-            (self.max_cells, 100_000),
-            (self.max_pins, 1_000_000),
-            (self.max_nets, 100_000),
-            (self.max_intervals, 250_000),
-            (self.max_bins_per_object, 65_536),
-            (self.max_interactions_per_evaluation, 2_000_000),
+            (self.max_cells, 1_000_000),
+            (self.max_pins, 10_000_000),
+            (self.max_nets, 1_000_000),
+            (self.max_intervals, 1_000_000),
+            (self.max_bins_per_object, 262_144),
+            (self.max_interactions_per_evaluation, 96_000_000),
         ] {
             if v == 0 || v > cap {
                 return Err(super::invalid("electrostatic limit outside hard bounds"));
@@ -174,7 +181,7 @@ impl ElectrostaticConfig {
         if self.max_backtracks > 4
             || self.max_fillers > 4096
             || self.max_state_mib == 0
-            || self.max_state_mib > 256
+            || self.max_state_mib > 4096
             || !(1..=900).contains(&self.target_density_milli)
             || self
                 .overflow_target_milli
@@ -196,11 +203,11 @@ impl ElectrostaticConfig {
             return Err(super::invalid("electrostatic numerical parameter"));
         }
         for (v, cap) in [
-            (self.max_density_interactions, 6_000_000_000),
-            (self.max_net_pin_evaluations, 1_000_000_000),
-            (self.max_transform_terms, 10_000_000_000),
-            (self.max_capacity_interactions, 64_000_000),
-            (self.max_work, 20_000_000_000),
+            (self.max_density_interactions, 192_000_000_000),
+            (self.max_net_pin_evaluations, 32_000_000_000),
+            (self.max_transform_terms, 40_000_000_000),
+            (self.max_capacity_interactions, 256_000_000),
+            (self.max_work, 384_000_000_000),
         ] {
             if v == 0 || v > cap {
                 return Err(super::invalid("electrostatic cumulative limit"));
@@ -222,6 +229,14 @@ pub struct Counters {
     pub density_interactions: u64,
     pub transform_terms: u64,
     pub capacity_interactions: u64,
+    /// Peak estimated demand in thousandths of one track family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub congestion_peak_milli: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inflated_cells: Option<usize>,
+    /// Additional charge in millionths of initial movable charge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transferred_ppm: Option<u64>,
 }
 /// One stage has fixed smoothing and density weight.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -344,6 +359,7 @@ impl Meter<'_> {
         self.counts.capacity_interactions += n;
         Ok(())
     }
+    #[inline]
     fn interactions(&mut self, n: usize) -> std::result::Result<(), Failure> {
         if n > self.config.max_bins_per_object
             || n > self
@@ -413,6 +429,8 @@ struct Model<'a> {
     target_density: f64,
     workers: usize,
     use_gpu_wa: bool,
+    warm: bool,
+    boundary: Vec<(usize, usize)>,
 }
 impl Model<'_> {
     fn objects(&self) -> usize {
@@ -421,6 +439,7 @@ impl Model<'_> {
     fn shape(&self, i: usize) -> density::Body {
         self.bodies[i]
     }
+    #[inline]
     fn project(&self, i: usize, p: [f64; 2]) -> std::result::Result<[f64; 2], Failure> {
         if p.iter().any(|x| !x.is_finite()) {
             return Err(Failure::Numerical("nonfinite_position"));
@@ -446,6 +465,7 @@ impl Model<'_> {
         }
         Ok([p[0].clamp(lo[0], hi[0]), p[1].clamp(lo[1], hi[1])])
     }
+    #[inline]
     fn pin(
         &self,
         k: usize,
@@ -585,7 +605,8 @@ fn estimate(
     // Includes the retained baseline, translated integer view, checkpoint and
     // all coordinate/gradient histories. No allocation scales as cells*bins.
     let bins = density::grid_side(n).pow(2) as u64;
-    let bytes = 288 * (n + cfg.max_fillers) as u64
+    let bytes = congestion::state_bytes(cfg)
+        + 288 * (n + cfg.max_fillers) as u64
         + 80 * bins
         + 16 * problem.geometry.rows.len() as u64
         + 96 * pins as u64
@@ -709,6 +730,20 @@ fn prepare_model<'a>(
         target_density: f64::from(cfg.target_density_milli) / 1000.0,
         workers,
         use_gpu_wa: false,
+        warm: false,
+        boundary: if config.optimize_io {
+            problem
+                .nets
+                .iter()
+                .enumerate()
+                .filter_map(|(k, net)| match net.as_slice() {
+                    [PinRef::Cell(c)] => Some((k, *c as usize)),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
     })
 }
 fn initial_positions(
@@ -805,8 +840,9 @@ fn admit_evaluations(
         return Err(Failure::Budget("max_interactions_per_evaluation"));
     }
     let evals = cfg.max_evaluations as u64;
+    let extra = congestion::enabled(cfg);
     let pin_bound = (model.modeled_pins as u64)
-        .saturating_mul(evals)
+        .saturating_mul(evals + u64::from(extra))
         .saturating_add((model.total_pins as u64).saturating_mul(cfg.max_iterations as u64 + 3));
     let density_bound = interactions.saturating_mul(evals);
     let transform_bound = density.grid.terms().saturating_mul(evals);
@@ -832,6 +868,7 @@ fn admit_evaluations(
         return Err(Failure::Budget("requested_transform_terms"));
     }
     let work = pin_bound
+        .saturating_add(if extra { congestion::work(model) } else { 0 })
         .saturating_add(density_bound)
         .saturating_add(transform_bound)
         .saturating_add(
@@ -858,7 +895,7 @@ pub(super) fn refine_with_device(
     problem: &PlaceProblem,
     config: &PlaceConfig,
     limits: &PlaceLimits,
-    baseline: PlaceResult,
+    baseline: (PlaceResult, bool),
     region: Option<Rect>,
     device: rusteda_compute::device::DeviceChoice,
 ) -> Result<PlaceResult> {
@@ -869,7 +906,7 @@ fn refine_observed(
     problem: &PlaceProblem,
     config: &PlaceConfig,
     limits: &PlaceLimits,
-    mut baseline: PlaceResult,
+    (mut baseline, warm): (PlaceResult, bool),
     region: Option<Rect>,
     device: rusteda_compute::device::DeviceChoice,
     mut capture: Option<&mut diagnostics::Capture<'_>>,
@@ -983,6 +1020,7 @@ fn refine_observed(
         meter.work((problem.widths.len() + problem.nets.len()) as u64)?;
         let mut model = prepare_model(&shifted, config, relative_domain, pins, workers)?;
         model.use_gpu_wa = use_gpu_wa;
+        model.warm = warm;
         meter.pins(pins as u64)?;
         let base_cost = exact_objective(&shifted, &local_baseline)?;
         report.baseline_hpwl_dbu = base_cost.0;
@@ -1003,17 +1041,18 @@ fn refine_observed(
             )?;
         }
         let mut density = density::Density::new(&model, &mut meter)?;
+        report.grid = [density.grid.nx, density.grid.ny];
         meter.work((problem.widths.len() + cfg.max_fillers + density.grid.bins()) as u64)?;
         let mut initial = initial_positions(&mut model, &local_baseline, &density, cfg)?;
         if model.lower_left(&initial)? != local_baseline {
             return Err(Failure::Numerical("normalization_roundtrip"));
         }
         drop(local_baseline);
-        if cfg.overflow_target_milli.is_some() {
+        if !warm && cfg.overflow_target_milli.is_some() {
             // The legal baseline remains available for rollback. Start the
             // accelerated solve at the overlapping wire-only equilibrium.
             let (region, mut centres) = super::initial_centres(&shifted).map_err(legal_error)?;
-            for _ in 0..8 {
+            for _ in 0..if model.boundary.is_empty() { 8 } else { 3 } {
                 super::quadratic(&shifted, config, &mut centres, None, region, meter.work)
                     .map_err(legal_error)?;
             }
@@ -1057,7 +1096,7 @@ fn refine_observed(
             capture.objects = Some(model.objects());
         }
         let outcome = optimizer::run(
-            &model,
+            &mut model,
             &mut density,
             initial,
             cfg,

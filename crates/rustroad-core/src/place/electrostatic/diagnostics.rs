@@ -528,7 +528,7 @@ pub fn diagnose_cpu_ref(
         problem,
         config,
         &limits,
-        baseline,
+        (baseline, false),
         Some(context.core),
         rusteda_compute::device::DeviceChoice::Cpu,
         Some(&mut capture),
