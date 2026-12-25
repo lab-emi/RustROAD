@@ -70,6 +70,9 @@ pub struct PhysicalBundle {
     pub generated_taps: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub port_buffers: Vec<String>,
+    /// Pin-equivalent port driver sizes chosen during timing repair.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub port_buffer_masters: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_buffers: Option<crate::input_buffer::Report>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -395,6 +398,7 @@ pub(crate) fn validate_bundle(
         crate::physical::validate_ties(bundle)?;
         crate::physical::validate_output_ports(bundle)?;
         crate::input_buffer::validate(bundle)?;
+        let mut overrides = bundle.port_buffer_masters.len();
         for name in &bundle.port_buffers {
             if !names.insert(name) {
                 return Err(invalid("duplicate generated port buffer"));
@@ -402,9 +406,39 @@ pub(crate) fn validate_bundle(
             let inst = instance_names
                 .get(name.as_str())
                 .ok_or_else(|| invalid("generated port buffer missing"))?;
-            if Some(inst.cell.as_str()) != cfg.port_buffer.as_ref().map(|b| b.cell.as_str()) {
+            let role = cfg
+                .port_buffer
+                .as_ref()
+                .ok_or_else(|| invalid("missing output-port buffer role"))?;
+            let expected = if let Some(cell) = bundle.port_buffer_masters.get(name) {
+                overrides -= 1;
+                let master = bundle
+                    .connectivity
+                    .masters
+                    .iter()
+                    .find(|m| &m.name == cell)
+                    .ok_or_else(|| invalid("missing resized output buffer master"))?;
+                let pins: Vec<_> = master.pins.iter().filter(|p| !p.use_.is_supply()).collect();
+                if pins.len() != 2
+                    || !pins
+                        .iter()
+                        .any(|p| p.name == role.input_pin && p.direction == Some(Direction::Input))
+                    || !pins.iter().any(|p| {
+                        p.name == role.output_pin && p.direction == Some(Direction::Output)
+                    })
+                {
+                    return Err(invalid("resized output buffer has incompatible pins"));
+                }
+                cell
+            } else {
+                &role.cell
+            };
+            if &inst.cell != expected {
                 return Err(invalid("generated port buffer uses the wrong master"));
             }
+        }
+        if overrides != 0 {
+            return Err(invalid("unknown resized output port buffer"));
         }
         crate::physical::validate_tap_master(bundle)?;
         crate::clock::validate_tree(bundle)?;
@@ -421,7 +455,8 @@ pub(crate) fn validate_bundle(
                 return Err(invalid("invalid generated tap"));
             }
         }
-    } else if bundle.ties.is_some()
+    } else if !bundle.port_buffer_masters.is_empty()
+        || bundle.ties.is_some()
         || bundle.input_buffers.is_some()
         || bundle.clock_tree.is_some()
         || bundle.routing.is_some()
@@ -761,6 +796,7 @@ pub fn import_pdk_bounded(
         generated_fillers: Vec::new(),
         generated_taps: Vec::new(),
         port_buffers: Vec::new(),
+        port_buffer_masters: Default::default(),
         input_buffers: None,
         clock_tree: None,
         routing: None,

@@ -59,6 +59,9 @@ pub(crate) struct Args {
     max_iterations: usize,
     #[arg(long, default_value_t = 85.0)]
     max_density_pct: f64,
+    /// Pre-route setup headroom in ns. Does not change the SDC or reported slacks.
+    #[arg(long, default_value_t = 0.0)]
+    setup_margin_ns: f64,
     #[arg(long, default_value_t = 0.05)]
     hold_margin_ns: f64,
     #[arg(long)]
@@ -152,6 +155,7 @@ impl Args {
                     long_wire_cap_ff_per_um: self.long_wire_cap_ff_per_um,
                     slew_derate: self.slew_derate,
                     max_density_pct: self.max_density_pct,
+                    setup_margin_ns: self.setup_margin_ns,
                     hold_margin_ns: self.hold_margin_ns,
                     ..ResizerLimits::default()
                 },

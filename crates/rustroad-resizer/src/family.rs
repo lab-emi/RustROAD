@@ -288,6 +288,10 @@ impl Families {
             .unwrap_or_default()
     }
 
+    pub(crate) fn input_count(&self, cell: &str) -> usize {
+        self.inputs.get(cell).map_or(usize::MAX, BTreeMap::len)
+    }
+
     pub(crate) fn capacity(&self, variant: &Variant) -> f64 {
         self.capacity.get(&variant.name).copied().unwrap_or(0.0)
     }
@@ -376,6 +380,9 @@ impl Families {
                         .fold(lib.pin_capacitance(pin), f64::max)
                         * lib.cap_unit_pf;
                     entry.cap_pf = entry.cap_pf.max(cap);
+                    if let Some(delay) = input_delay(cell, &pin.name, lib.time_unit_ns) {
+                        entry.arc_delay_ns = entry.arc_delay_ns.max(delay);
+                    }
                     entry.asynchronous |= async_pin(cell, &pin.name);
                 }
             }
@@ -433,7 +440,7 @@ impl Families {
                     outputs: sig.outputs.len(),
                 };
                 for (rank, v) in family.variants.iter().enumerate() {
-                    if family.kind == CellKind::Buffer {
+                    if !family.sequential || family.kind == CellKind::Buffer {
                         let cap = indices
                             .iter()
                             .map(|idx| {
@@ -472,7 +479,21 @@ fn is_identity(sig: &Signature) -> bool {
 #[derive(Default, Debug, Clone, Copy)]
 pub(crate) struct Input {
     pub cap_pf: f64,
+    pub arc_delay_ns: f64,
     pub asynchronous: bool,
+}
+
+/// Worst characterized propagation delay at the table's middle slew
+/// and lowest load. Never substitute the delay of a different related pin.
+fn input_delay(cell: &Cell, pin: &str, time_ns: f64) -> Option<f64> {
+    cell.outputs()
+        .flat_map(|out| &out.arcs)
+        .filter(|arc| arc.related_pin.split_whitespace().any(|name| name == pin))
+        .flat_map(|arc| [arc.cell_rise.as_ref(), arc.cell_fall.as_ref()])
+        .flatten()
+        .filter_map(table_drive)
+        .map(|(delay, _)| delay * time_ns)
+        .reduce(f64::max)
 }
 
 fn async_pin(cell: &Cell, name: &str) -> bool {
@@ -560,4 +581,33 @@ fn async_classification_uses_liberty_arcs_and_state_functions() {
     }
     assert!(!async_pin(cell, "RESET_B"));
     assert!(!async_pin(cell, "CK"));
+}
+
+#[test]
+fn input_delay_uses_related_pin_polarity_and_liberty_time_units() {
+    let source = r#"library (test) {
+      time_unit : "1ps"; capacitive_load_unit (1,pf);
+      lu_table_template (delay) { variable_1 : input_net_transition; variable_2 : total_output_net_capacitance;
+        index_1 ("1,2"); index_2 ("0.1,0.2"); }
+      cell (and2) {
+        pin (A) {direction: input;}
+        pin (B) {direction: input;}
+        pin (Y) {direction:output; function:"A & B";
+          timing () {related_pin:"A";
+            cell_rise (delay) {values ("80,90","80,90");}
+            cell_fall (delay) {values ("63,75","63,75");}
+          }
+          timing () {related_pin:"B";
+            cell_rise (delay) {values ("46,55","46,55");}
+            cell_fall (delay) {values ("50,63","50,63");}
+          }
+        }
+      }
+    }"#;
+    let lib = rusteda_formats::liberty::read_text(source, "test").unwrap();
+    let cell = lib.cell("and2").unwrap();
+    let delay = |name| input_delay(cell, name, lib.time_unit_ns);
+    assert_eq!(delay("A"), Some(0.08));
+    assert_eq!(delay("B"), Some(0.05));
+    assert_eq!(delay("absent"), None);
 }

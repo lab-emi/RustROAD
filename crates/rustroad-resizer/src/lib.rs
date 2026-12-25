@@ -89,6 +89,8 @@ pub struct ResizerLimits {
     pub post_resize_detail_passes: usize,
     pub routing_config: Option<rustroad_workspace::routing::RoutingConfig>,
     pub max_density_pct: f64,
+    /// Reserve setup slack before detail placement and routing.
+    pub setup_margin_ns: f64,
     pub hold_margin_ns: f64,
     pub max_skew_delta_ns: f64,
     pub area_margin_ns: f64,
@@ -118,6 +120,7 @@ impl Default for ResizerLimits {
             post_resize_detail_passes: 0,
             routing_config: None,
             max_density_pct: 85.0,
+            setup_margin_ns: 0.0,
             hold_margin_ns: 0.05,
             max_skew_delta_ns: 0.10,
             area_margin_ns: 0.10,
@@ -145,6 +148,8 @@ impl ResizerLimits {
             || self.post_resize_detail_passes > 16
             || !(0.0..=100.0).contains(&self.max_density_pct)
             || self.max_density_pct == 0.0
+            || !self.setup_margin_ns.is_finite()
+            || self.setup_margin_ns < 0.0
             || !self.hold_margin_ns.is_finite()
             || self.hold_margin_ns < 0.0
             || !self.max_skew_delta_ns.is_finite()
@@ -212,6 +217,24 @@ pub struct TransformCounts {
     pub rollbacks: usize,
     /// Rejected timing trials containing a transition repair.
     pub slew_rollbacks: usize,
+    /// Setup-only counts, including the work of rejected trials.
+    pub setup: SetupStats,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct SetupStats {
+    pub trials: usize,
+    pub accepted: usize,
+    pub primary_rejected: usize,
+    pub upsized: usize,
+    pub hoisted: usize,
+    pub isolated: usize,
+    pub buffered: usize,
+    pub swapped: usize,
+    pub cloned: usize,
+    pub waveform_nodes: u64,
+    pub forward_nodes: u64,
+    pub corner_nodes: u64,
 }
 
 #[derive(Debug, Default, Serialize)]

@@ -369,13 +369,19 @@ impl<'a> Model<'a> {
                 .ok_or_else(|| Error::Invalid("ECO net is unnamed".into()))?;
             Ok(Expr::Ident(names::unescape(nl.resolve(name))))
         };
+        let ports: BTreeSet<_> = self.bundle.port_buffers.iter().collect();
+        let mut port_buffer_masters = BTreeMap::new();
         for inst in &mut ast.instances {
             let name = names::escape_segment(&inst.name);
             original.insert(name.clone());
             let Some(id) = nl.find_instance(&name) else {
                 continue;
             };
-            inst.cell = nl.resolve(nl.cell(nl.instance(id)?.cell)?.name).to_owned();
+            let cell = nl.resolve(nl.cell(nl.instance(id)?.cell)?.name);
+            if inst.cell != cell && ports.contains(&inst.name) {
+                port_buffer_masters.insert(inst.name.clone(), cell.to_owned());
+            }
+            inst.cell = cell.to_owned();
             for c in &mut inst.connections {
                 if let Ok(pin) = nl.find_pin(id, c.pin.as_str())
                     && let Some(Conn::Net(net)) = nl.pin(pin)?.conn
@@ -430,6 +436,7 @@ impl<'a> Model<'a> {
             positions,
             masters: self.masters,
             clock_leaf_masters,
+            port_buffer_masters,
         })
     }
 }

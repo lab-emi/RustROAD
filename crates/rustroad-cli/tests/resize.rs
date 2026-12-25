@@ -292,6 +292,7 @@ fn placed(scratch: &Scratch, pdk: &Pdk, suffix: &str) -> PathBuf {
             .unwrap()
             .masters,
         clock_leaf_masters: BTreeMap::new(),
+        port_buffer_masters: BTreeMap::new(),
     };
     drop(base);
     let next = resize::commit(

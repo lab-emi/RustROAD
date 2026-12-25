@@ -78,7 +78,7 @@ impl Planner<'_> {
         }
     }
 
-    fn buffer_input_pin(&self, master_name: &str) -> Option<&str> {
+    pub(super) fn buffer_input_pin(&self, master_name: &str) -> Option<&str> {
         self.model
             .masters
             .get(master_name)?
@@ -91,7 +91,7 @@ impl Planner<'_> {
             })
     }
 
-    fn loads(&self, sinks: &[PlacedSink]) -> Vec<steiner::Load> {
+    pub(super) fn loads(&self, sinks: &[PlacedSink]) -> Vec<steiner::Load> {
         sinks
             .iter()
             .enumerate()
@@ -124,7 +124,7 @@ impl Planner<'_> {
             .collect()
     }
 
-    fn wire_rate(&self) -> f64 {
+    pub(super) fn wire_rate(&self) -> f64 {
         self.limits.long_wire_cap_ff_per_um * 1e-3
             / f64::from(self.model.bundle.technology.dbu_per_micron)
     }
@@ -144,9 +144,16 @@ impl Planner<'_> {
                 };
                 for p in &b.pin_slack[n.index()] {
                     let slack = p[An::Late.index()];
-                    if in_window(slack, worst) {
+                    // Before fanout is repaired a single overloaded launch can
+                    // give thousands of sinks negative slack. Restrict that
+                    // first sweep to the relative window.
+                    if in_window(slack, worst)
+                        || (self.checks.drvs.is_empty()
+                            && slack < self.limits.setup_margin_ns + 0.5)
+                    {
                         critical = true;
-                        load.violating |= slack < 0.;
+                        load.violating |= slack < 0.
+                            || (self.checks.drvs.is_empty() && slack < self.limits.setup_margin_ns);
                     }
                 }
             }
@@ -241,7 +248,7 @@ impl Planner<'_> {
         proposals
     }
 
-    fn sized_buffer<'v>(
+    pub(super) fn sized_buffer<'v>(
         &self,
         variants: &[&'v Variant],
         sinks: &[PlacedSink],
@@ -275,6 +282,10 @@ impl Planner<'_> {
             .filter(|&c| c.is_finite() && c > 0.0)
             .fold(f64::INFINITY, f64::min);
         let nom_cap = if nom_cap.is_finite() { nom_cap } else { 0.3 };
+        let tight = self.checks.corners.iter().any(|c| {
+            c.worst_setup_slack_ns
+                .is_some_and(|s| s < self.limits.setup_margin_ns)
+        });
         let tree_fanout = self.default_max_fanout;
         let saturated = depth::saturated(self);
         let mut budget = max_new_cells;
@@ -455,7 +466,20 @@ impl Planner<'_> {
                         .filter(|&&p| pin_info(self.view.nl, p).direction == PinDir::Input)
                         .count()
                 });
-            let safe_fraction = if input_count >= 3 && cur_cap >= 0.20 {
+            // Tight paths can pull several sinks apart during setup
+            // legalization. Reserve actual branch length on stacked gates
+            // instead of counting only the bounding box of the tree.
+            let est_cap_pf =
+                if tight && input_count >= 3 && sinks.len() >= 2 && sinks.len() <= tree_fanout {
+                    est_cap_pf.max(steiner::load_pf(
+                        d_pos,
+                        &self.loads(&sinks),
+                        self.wire_rate(),
+                    ))
+                } else {
+                    est_cap_pf
+                };
+            let safe_fraction: f64 = if input_count >= 3 && cur_cap >= 0.20 {
                 if cur_cap <= 0.35 && sinks.len() >= 2 && span_um >= 130.0 {
                     0.26
                 } else {
@@ -465,6 +489,20 @@ impl Planner<'_> {
                 0.50
             } else {
                 0.62
+            };
+            // A flat max_cap may substantially overstate the usable load
+            // of series stacks. Use their characterized transition limit
+            // when the critical cone will be rewired during setup.
+            let safe_fraction = if tight
+                && input_count >= 3
+                && sinks.len() >= 3
+                && cur_cap > 0.0
+                && let Some((family, rank)) = family_info
+            {
+                let cap = self.families.capacity(&family.variants[rank]);
+                safe_fraction.min((cap / cur_cap).clamp(0.10, 0.50))
+            } else {
+                safe_fraction
             };
             // Long point-to-point routes from stacked gates have little
             // margin for a detour or an antenna diode. When the estimated

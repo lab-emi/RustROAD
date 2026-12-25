@@ -102,12 +102,15 @@ enum Target {
     Area,
 }
 
-fn repair_passes(operations: Operations) -> [(Pass, bool); 6] {
+fn repair_passes(operations: Operations) -> [(Pass, bool); 9] {
     [
         (Pass::Drv, operations.repair_drv),
         (Pass::LongWire, operations.repair_drv),
+        (Pass::Drv, operations.repair_drv),
         (Pass::Setup, operations.repair_setup),
+        (Pass::Drv, operations.repair_drv && operations.repair_setup),
         (Pass::Hold, operations.repair_hold),
+        (Pass::Drv, operations.repair_drv && operations.repair_hold),
         (Pass::Skew, operations.useful_skew),
         (Pass::Area, operations.recover_area),
     ]
@@ -153,7 +156,7 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
         &mut rc,
         limits,
         device,
-        operations.recover_area || operations.repair_drv,
+        operations.recover_area || operations.repair_drv || operations.repair_setup,
     )?;
     let mut checks = {
         let v = timing.view();
@@ -168,19 +171,55 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
     let mut leaf_masters = BTreeMap::new();
     let mut forward_nodes = timing.forward_nodes();
     let mut long_wire_checked = rates.zero() || !operations.repair_drv;
-    let passes = repair_passes(operations);
-    for _ in 0..limits.max_iterations {
-        iterations += 1;
-        let mut accepted = false;
-        for (pass, enabled) in passes {
-            if pass == Pass::LongWire {
-                if long_wire_checked {
-                    continue;
-                }
-                long_wire_checked = true;
-            }
-            if !enabled || !has_work(pass, &checks, limits.hold_margin_ns) {
+    // A long-wire sweep covers every net. Resolve any remaining hard
+    // and derated transition demand to a fixed point before setup. Neither
+    // setup nor hold can re-enter the preventive wire pass.
+    let mut setup_pending = operations.repair_setup;
+    let mut cleanup = true;
+    for (pass, enabled) in repair_passes(operations) {
+        if !enabled || (pass == Pass::Drv && !cleanup) {
+            continue;
+        }
+        if pass == Pass::Setup {
+            setup_pending = false;
+            cleanup = setup::repair(
+                &mut timing,
+                &mut checks,
+                &mut legal,
+                &mut rc,
+                &model,
+                &families,
+                &rates,
+                access,
+                limits,
+                operations.repair_hold,
+                long_wire_dbu,
+                default_max_fanout,
+                &mut sequence,
+                &mut transforms,
+                &mut legalization,
+            )?;
+            changed |= cleanup;
+            forward_nodes = forward_nodes.saturating_add(transforms.setup.forward_nodes);
+            iterations += transforms.setup.accepted;
+            continue;
+        }
+        // The first DRV sweep splits fanout. The preventive sweep then
+        // sizes every coupled wire before iterating remaining demand.
+        let once = pass == Pass::LongWire || (pass == Pass::Drv && !long_wire_checked);
+        if pass == Pass::LongWire {
+            if long_wire_checked {
                 continue;
+            }
+            long_wire_checked = true;
+        }
+        if pass == Pass::Hold {
+            cleanup = false;
+        }
+        for _ in 0..if once { 1 } else { limits.max_iterations } {
+            let mut accepted = false;
+            if !has_work(pass, &checks, limits.hold_margin_ns) {
+                break;
             }
             // Stage independent repairs in one legalizer and timing transaction.
             if matches!(pass, Pass::Drv | Pass::LongWire | Pass::Hold | Pass::Area) {
@@ -314,6 +353,7 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                         &batch.proposals,
                         limits,
                         operations.repair_hold,
+                        setup_pending,
                     ) {
                         legal.rollback_apply(batch_undo);
                         transforms.rollbacks += 1;
@@ -363,15 +403,8 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                         }
                         continue;
                     }
-                    for (_, pos, moved) in &placed_edits {
-                        legalization.placements += 1;
-                        legalization.moved_existing += usize::from(*moved);
-                        legalization.total_displacement_dbu = legalization
-                            .total_displacement_dbu
-                            .saturating_add(pos.displacement);
-                        legalization.max_displacement_dbu =
-                            legalization.max_displacement_dbu.max(pos.displacement);
-                    }
+                    record_placements(&mut legalization, &placed_edits);
+                    cleanup |= pass == Pass::Hold;
                     for p in &batch.proposals {
                         record_kind(
                             p.kind,
@@ -389,6 +422,10 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                     break;
                 }
                 if batch_accepted || pass == Pass::LongWire {
+                    if !accepted {
+                        break;
+                    }
+                    iterations += 1;
                     continue;
                 }
             }
@@ -486,13 +523,15 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                 );
                 checks = std::mem::take(&mut candidate.checks);
                 timing.accept(candidate);
+                cleanup |= pass == Pass::Hold;
                 accepted = true;
                 changed = true;
                 break;
             }
-        }
-        if !accepted {
-            break;
+            if !accepted {
+                break;
+            }
+            iterations += 1;
         }
     }
     if legalization.placements != 0 {
@@ -513,6 +552,20 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
         iterations,
         forward_nodes,
     })
+}
+
+fn record_placements(
+    legalization: &mut LegalizationStats,
+    placed_edits: &[(String, crate::legalize::PlacementEdit, bool)],
+) {
+    for (_, pos, moved) in placed_edits {
+        legalization.placements += 1;
+        legalization.moved_existing += usize::from(*moved);
+        legalization.total_displacement_dbu = legalization
+            .total_displacement_dbu
+            .saturating_add(pos.displacement);
+        legalization.max_displacement_dbu = legalization.max_displacement_dbu.max(pos.displacement);
+    }
 }
 
 impl Target {
@@ -626,7 +679,8 @@ fn has_work(pass: Pass, checks: &Checks, hold_margin_ns: f64) -> bool {
     match pass {
         Pass::Drv => !checks.drvs.is_empty() || !checks.slew_goals.is_empty(),
         Pass::LongWire => true,
-        Pass::Setup | Pass::Skew => checks.corners.iter().any(|c| c.setup_violations > 0),
+        Pass::Setup => unreachable!("setup uses its margin and batch budget"),
+        Pass::Skew => checks.corners.iter().any(|c| c.setup_violations > 0),
         Pass::Hold => checks.hold.values().any(|&s| s < hold_margin_ns),
         Pass::Area => {
             checks.drvs.is_empty() && checks.corners.iter().all(|c| c.hold_violations == 0)
@@ -685,7 +739,7 @@ fn accept(
     limits: &ResizerLimits,
     repair_hold: bool,
 ) -> bool {
-    accept_candidate(before, after, target, &[], limits, repair_hold)
+    accept_candidate(before, after, target, &[], limits, repair_hold, false)
 }
 
 fn accept_candidate(
@@ -695,6 +749,7 @@ fn accept_candidate(
     batch: &[Proposal],
     limits: &ResizerLimits,
     repair_hold: bool,
+    setup_pending: bool,
 ) -> bool {
     if matches!(target, Target::Drv(_) | Target::LongWire) {
         // Electrical repair precedes timing optimization. Preserve coverage,
@@ -703,6 +758,14 @@ fn accept_candidate(
         // is disabled, including in stand-alone electrical repairs.
         let (sum0, worst0) = drv_severity(&before.drvs);
         let (sum1, worst1) = drv_severity(&after.drvs);
+        // A pre-setup batch may need a slower, electrically safe path.
+        // Require strict electrical progress or a preventive wire guard.
+        // Preserve the original floors for standalone and cleanup passes.
+        let staged = setup_pending
+            && (target == Target::LongWire
+                || sum1 + EPSILON < sum0
+                || drv_severity(&after.slew_goals).0 + EPSILON
+                    < drv_severity(&before.slew_goals).0);
         return before.corners.len() == after.corners.len()
             && before.setup.keys().all(|k| after.setup.contains_key(k))
             && before.hold.keys().all(|k| after.hold.contains_key(k))
@@ -713,7 +776,8 @@ fn accept_candidate(
                     (None, new) => new.is_none_or(|y| y >= 0.0),
                 };
                 a.corner == b.corner
-                    && safe(a.worst_setup_slack_ns, b.worst_setup_slack_ns)
+                    && (safe(a.worst_setup_slack_ns, b.worst_setup_slack_ns)
+                        || (staged && b.worst_setup_slack_ns.is_some()))
                     && (repair_hold || safe(a.worst_hold_slack_ns, b.worst_hold_slack_ns))
             })
             && sum1 <= sum0 + EPSILON
@@ -751,7 +815,7 @@ fn accept_candidate(
         }
     }
     match target {
-        Target::Setup => improves_setup,
+        Target::Setup => unreachable!("setup uses screened batch acceptance"),
         Target::Drv(_) | Target::LongWire => unreachable!("electrical acceptance handled above"),
         Target::Hold(pin) => {
             // Legalization can drop an edit. Check exactly the survivors.
@@ -863,7 +927,7 @@ impl<'a> Planner<'a> {
         match pass {
             Pass::Drv => self.drv(),
             Pass::LongWire => Vec::new(),
-            Pass::Setup => self.setup(),
+            Pass::Setup => unreachable!("setup is batched"),
             Pass::Hold => self.hold(),
             Pass::Skew => self.skew(),
             Pass::Area => self.area(),
@@ -1068,12 +1132,17 @@ impl<'a> Planner<'a> {
         let mut variants: Vec<_> = self
             .families
             .buffers()
-            .filter(|v| v.delay_ns.is_some() && self.allowed_variant(v, target))
+            .filter(|v| {
+                v.delay_ns.is_some()
+                    && self.allowed_variant(v, target)
+                    && (target != Target::Setup || v.drive.is_some_and(|d| d > 0.0))
+            })
             .collect();
         variants.sort_by(|a, b| {
             let score = |v: &Variant| match target {
                 Target::Hold(_) => (v.delay_ns.unwrap() - wanted_delay).abs(),
                 Target::Drv(_) | Target::LongWire => v.drive.unwrap_or(v.area),
+                Target::Setup => v.drive.expect("characterized setup buffer"),
                 _ => v.delay_ns.unwrap(),
             };
             score(a)
@@ -1081,7 +1150,7 @@ impl<'a> Planner<'a> {
                 .then(a.area.total_cmp(&b.area))
                 .then(a.name.cmp(&b.name))
         });
-        if matches!(target, Target::Hold(_) | Target::Setup) {
+        if matches!(target, Target::Hold(_)) {
             variants.truncate(8);
         }
         variants
@@ -1232,7 +1301,7 @@ impl<'a> Planner<'a> {
         let target = if hold {
             self.limits.hold_margin_ns
         } else {
-            0.0
+            self.limits.setup_margin_ns
         };
         let mut list: Vec<_> = list
             .iter()
@@ -1468,15 +1537,6 @@ fn spatial_sort(sinks: &mut [PlacedSink]) {
     sinks.sort_by_key(|s| (s.at[axis], s.at[1 - axis]));
 }
 
-fn spatial_halves(sinks: &[PlacedSink], driver: Option<[i64; 2]>) -> [&[PlacedSink]; 2] {
-    let (a, b) = sinks.split_at(sinks.len() / 2);
-    if driver.is_some_and(|driver| distance(driver, center(a)) > distance(driver, center(b))) {
-        [a, b]
-    } else {
-        [b, a]
-    }
-}
-
 fn midpoint(a: [i64; 2], b: [i64; 2]) -> [i64; 2] {
     [a[0].midpoint(b[0]), a[1].midpoint(b[1])]
 }
@@ -1507,8 +1567,11 @@ mod tests {
             [
                 (Pass::Drv, true),
                 (Pass::LongWire, true),
+                (Pass::Drv, true),
                 (Pass::Setup, true),
+                (Pass::Drv, true),
                 (Pass::Hold, true),
+                (Pass::Drv, true),
                 ..
             ]
         ));

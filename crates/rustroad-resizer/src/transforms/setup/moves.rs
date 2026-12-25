@@ -1,0 +1,452 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Generate moves along complete late paths. A move consumes all nets
+//! whose driver, pin capacitance or sink set it can change.
+use super::*;
+use ruststa::engine::types::Tr;
+
+fn exchange_gain(slow: f64, fast: f64, critical: f64, sibling: f64) -> Option<f64> {
+    let delta = slow - fast;
+    (fast > 0.0 && delta > 0.005 && sibling > critical + delta + 0.05).then_some(delta)
+}
+
+fn safe_driver(buffer: bool, inputs: usize, above: usize, load: f64, limit: f64) -> bool {
+    buffer || (inputs < 3 && above > 1 && load <= limit)
+}
+
+impl Planner<'_> {
+    fn pin_slack(&self, pin: PinId) -> f64 {
+        let Some(n) = self.nodes.get(&SessionNodeKey::Pin(pin)) else {
+            return f64::INFINITY;
+        };
+        self.view
+            .backward
+            .iter()
+            .flat_map(|b| b.pin_slack[n.index()].iter().map(|p| p[An::Late.index()]))
+            .filter(|s| s.is_finite())
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    fn key(&self, action: Action, pin: PinId, other: Option<PinId>, cell: &str) -> Key {
+        let info = pin_info(self.view.nl, pin);
+        let (i, p) = other.map_or(("", cell), |x| {
+            let v = pin_info(self.view.nl, x);
+            (v.instance, v.pin)
+        });
+        (
+            action,
+            info.instance.to_owned(),
+            info.pin.to_owned(),
+            i.to_owned(),
+            p.to_owned(),
+        )
+    }
+
+    fn incident(&self, pin: PinId) -> Vec<NetId> {
+        let nl = self.view.nl;
+        nl.instance(nl.pin(pin).unwrap().inst)
+            .unwrap()
+            .connected
+            .iter()
+            .filter_map(|&p| self.net_of(SessionNodeKey::Pin(p)))
+            .collect()
+    }
+
+    fn swap_moves(&self, pin: PinId, out: &mut Vec<SetupMove>) {
+        let nl = self.view.nl;
+        let info = pin_info(nl, pin);
+        if !self.editable(info.instance) || !self.model.can_rewire(pin) {
+            return;
+        }
+        let Some((f, _)) = self
+            .families
+            .family(info.cell)
+            .filter(|(f, _)| allowed_cell(info.cell, f.kind, Target::Setup))
+        else {
+            return;
+        };
+        let Some(group) = f
+            .symmetric_inputs
+            .iter()
+            .find(|g| g.iter().any(|name| name == info.pin))
+        else {
+            return;
+        };
+        let id = nl.pin(pin).unwrap().inst;
+        let slow = self.families.input(info.cell, info.pin).arc_delay_ns;
+        for other in group.iter().filter(|name| *name != info.pin) {
+            let Ok(pb) = nl.find_pin(id, other.as_str()) else {
+                continue;
+            };
+            let net = self.net_of(SessionNodeKey::Pin(pb));
+            if !self.model.can_rewire(pb)
+                || net.is_none_or(|n| !self.data_net(n))
+                || net == self.net_of(SessionNodeKey::Pin(pin))
+            {
+                continue;
+            }
+            let fast = self.families.input(info.cell, other).arc_delay_ns;
+            let Some(gain) = exchange_gain(slow, fast, self.pin_slack(pin), self.pin_slack(pb))
+            else {
+                continue;
+            };
+            out.push(SetupMove {
+                key: self.key(Action::PinSwap, pin, Some(pb), ""),
+                nets: self.incident(pin),
+                gain,
+                moves: vec![],
+                proposal: Some(Proposal {
+                    edit: Edit::SwapPins {
+                        instance: info.instance.to_owned(),
+                        pin_a: info.pin.to_owned(),
+                        pin_b: other.clone(),
+                    },
+                    place: None,
+                    kind: Kind::Swap,
+                    target: Target::Setup,
+                }),
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hoist(
+        &self,
+        driver: PinId,
+        input: PinId,
+        critical: PlacedSink,
+        net: NetId,
+        up: NetId,
+        delay: f64,
+        up_r: f64,
+    ) -> Option<SetupMove> {
+        let info = pin_info(self.view.nl, driver);
+        if !info.instance.starts_with("rr_resize_")
+            || self.model.reserved_names.contains(info.instance)
+            || !self.editable(info.instance)
+            || !self.data_net(up)
+            || up == net
+        {
+            return None;
+        }
+        let mut above = self.sinks(up);
+        let at = self.driver_location(up)?;
+        let mut moves = vec![(critical.pin, up)];
+        let old_count = above.len();
+        let mut fanout = self.default_max_fanout;
+        let mut buffer = true;
+        let mut inputs = 1;
+        let mut limit = f64::INFINITY;
+        if let Some(pin) = self.driver(up) {
+            let parent = pin_info(self.view.nl, pin);
+            let (f, rank) = self.families.family(parent.cell)?;
+            let v = &f.variants[rank];
+            buffer = f.kind == CellKind::Buffer;
+            inputs = self.families.input_count(parent.cell);
+            if let Some(fo) = v.max_fanout {
+                fanout = fanout.min(fo.floor() as usize);
+            }
+            limit = v.max_cap.unwrap_or(f64::INFINITY) * if old_count >= 4 { 0.50 } else { 0.62 };
+            limit = limit.min(self.families.capacity(v));
+        }
+        let count = self
+            .view
+            .nl
+            .net(up)
+            .ok()?
+            .pins
+            .len()
+            .saturating_sub(usize::from(self.driver(up).is_some()))
+            + self.model.ports.get(&up).map_or(0, |ports| {
+                ports
+                    .iter()
+                    .filter(|p| p.direction == PortDir::Output)
+                    .count()
+            });
+        if count >= fanout {
+            let mine = self.pin_slack(critical.pin);
+            let other = above
+                .iter()
+                .filter(|s| s.pin != input)
+                .filter(|s| self.pin_slack(s.pin) > mine + delay + 0.10)
+                .max_by(|a, b| {
+                    self.pin_slack(a.pin)
+                        .total_cmp(&self.pin_slack(b.pin))
+                        .then_with(|| {
+                            self.node_name(SessionNodeKey::Pin(a.pin))
+                                .cmp(&self.node_name(SessionNodeKey::Pin(b.pin)))
+                        })
+                })?
+                .pin;
+            moves.push((other, net));
+            above.retain(|s| s.pin != other);
+        }
+        above.push(critical);
+        if !buffer
+            && (old_count != count
+                || !safe_driver(
+                    buffer,
+                    inputs,
+                    old_count,
+                    steiner::load_pf(at, &self.loads(&above), self.wire_rate()),
+                    limit,
+                ))
+        {
+            return None;
+        }
+        let sink = pin_info(self.view.nl, critical.pin);
+        let cost = self.families.input(sink.cell, sink.pin).cap_pf
+            + 0.7 * distance(at, critical.at) as f64 * self.stage_cap_per_dbu;
+        Some(SetupMove {
+            key: self.key(Action::Hoist, driver, Some(critical.pin), ""),
+            gain: 0.9 * (delay - up_r * cost),
+            nets: vec![net, up],
+            proposal: None,
+            moves,
+        })
+    }
+
+    pub(super) fn setup_moves(&self, sequence: &mut usize, worst: f64) -> Vec<SetupMove> {
+        let nl = self.view.nl;
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut endpoints = BTreeSet::new();
+        let mut existing = nl
+            .nets()
+            .filter_map(|(_, net)| net.name.map(|n| nl.resolve(n).to_owned()))
+            .collect();
+        let variants = self.buffer_variants(Target::Setup, 0.);
+        for (corner, key, slack) in self.ranked(false) {
+            if endpoints.len() >= 12 {
+                break;
+            }
+            if !endpoints.insert(self.node_name(key)) {
+                continue;
+            }
+            let c = &self.view.corners[corner];
+            let Some(rec) = c
+                .endpoint(self.nodes[&key])
+                .and_then(|e| e.setup.as_ref().or(e.recovery.as_ref()))
+            else {
+                continue;
+            };
+            let path = self.timing_path(corner, rec);
+            let arrival = |node| {
+                Tr::ALL
+                    .into_iter()
+                    .map(|tr| c.arrival(node, rec.tag, tr, An::Late))
+                    .filter(|x| x.is_finite())
+                    .fold(f64::NEG_INFINITY, f64::max)
+            };
+            let weight = 1. / (1. + (slack - worst).max(0.));
+            for (i, &node) in path.iter().enumerate() {
+                let key = self.view.keys[node.index()];
+                let SessionNodeKey::Pin(pin) = key else {
+                    continue;
+                };
+                let Some(net) = self.net_of(key).filter(|&n| self.data_net(n)) else {
+                    continue;
+                };
+                if !seen.insert(pin) {
+                    continue;
+                }
+                let info = pin_info(nl, pin);
+                if info.direction == PinDir::Input {
+                    self.swap_moves(pin, &mut out);
+                    continue;
+                }
+                if info.direction != PinDir::Output {
+                    continue;
+                }
+                let Some((f, rank)) = self.families.family(info.cell) else {
+                    continue;
+                };
+                let v = &f.variants[rank];
+                let prior = path.get(i + 1).map(|p| self.view.keys[p.index()]);
+                let up = prior.and_then(|k| self.net_of(k));
+                let up_r = up
+                    .and_then(|n| self.driver(n))
+                    .and_then(|p| self.families.family(pin_info(nl, p).cell))
+                    .and_then(|(f, r)| f.variants[r].drive)
+                    .map_or(0., |d| d.recip().min(20.));
+                let delay = path.get(i + 1).map_or(0., |&p| arrival(node) - arrival(p));
+                let base = v.delay_ns.unwrap_or(0.);
+                let effort = (delay - base).max(0.0);
+                // Output isolation cells are protected against rewiring. A
+                // same-signature stronger identity may still drive the port.
+                let output_buffer =
+                    f.kind == CellKind::Buffer
+                        && !self.legal.is_fixed(info.instance)
+                        && self
+                            .model
+                            .bundle
+                            .port_buffers
+                            .iter()
+                            .any(|name| names::escape_segment(name) == info.instance)
+                        && self.model.ports.get(&net).is_some_and(|ports| {
+                            ports.iter().any(|p| p.direction == PortDir::Output)
+                        });
+                if self.editable(info.instance) || output_buffer {
+                    for larger in &f.variants[rank + 1..] {
+                        let Some(p) = self.resize(info.instance, larger, Kind::Up, Target::Setup)
+                        else {
+                            continue;
+                        };
+                        let extra = if let Some(SessionNodeKey::Pin(input)) = prior {
+                            let name = pin_info(nl, input).pin;
+                            (self.families.input(&larger.name, name).cap_pf
+                                - self.families.input(info.cell, name).cap_pf)
+                                .max(0.)
+                        } else {
+                            0.
+                        };
+                        let fraction = v.drive.zip(larger.drive).map_or(0.4, |(a, b)| 1. - a / b);
+                        let gain = weight
+                            * (effort * fraction + base
+                                - larger.delay_ns.unwrap_or(base)
+                                - up_r * extra);
+                        out.push(SetupMove {
+                            key: self.key(Action::Upsize, pin, None, &larger.name),
+                            gain,
+                            nets: self.incident(pin),
+                            proposal: Some(p),
+                            moves: vec![],
+                        });
+                    }
+                }
+                let Some(SessionNodeKey::Pin(critical)) =
+                    i.checked_sub(1).map(|k| self.view.keys[path[k].index()])
+                else {
+                    continue;
+                };
+                let sinks = self.sinks(net);
+                let Some(&sink) = sinks.iter().find(|s| s.pin == critical) else {
+                    continue;
+                };
+                if f.kind == CellKind::Buffer
+                    && sinks.len() >= 2
+                    && let Some(SessionNodeKey::Pin(input)) = prior
+                    && let Some(up) = up
+                    && let Some(mut m) = self.hoist(pin, input, sink, net, up, delay, up_r)
+                {
+                    m.gain *= weight;
+                    out.push(m);
+                }
+                if !self.allow_new_cell || delay <= 0.10 || sinks.len() > self.default_max_fanout {
+                    continue;
+                }
+                let Some(at) = self.driver_location(net) else {
+                    continue;
+                };
+                let mine = self.pin_slack(critical);
+                let (rest, kept): (Vec<_>, Vec<_>) = sinks
+                    .iter()
+                    .copied()
+                    .partition(|s| s.pin != critical && self.pin_slack(s.pin) > mine + 0.20);
+                let load =
+                    steiner::load_pf(at, &self.loads(&sinks), self.stage_cap_per_dbu).max(1e-6);
+                if sinks.len() >= 3
+                    && !rest.is_empty()
+                    && f.kind == CellKind::Logic
+                    && !f.sequential
+                    && f.outputs == 1
+                    && self.editable(info.instance)
+                    && self.allowed_variant(v, Target::Setup)
+                    && self.incident(pin).iter().all(|&n| self.data_net(n))
+                    && (rank + 1 == f.variants.len() || rest.len() * 2 >= sinks.len())
+                {
+                    let (clone, wire) = self.fresh_name_pair(&mut existing, sequence);
+                    let edit = Edit::Clone {
+                        instance: info.instance.to_owned(),
+                        new_instance: clone.clone(),
+                        new_net: wire,
+                        sinks: self.sink_pins(&[sink]),
+                    };
+                    let place = PlaceAt {
+                        instance: clone,
+                        master: info.cell.to_owned(),
+                        anchor: cell_origin(midpoint(at, sink.at), &self.model.masters[info.cell]),
+                    };
+                    let gain = weight * effort * 0.6 * rest.len() as f64 / sinks.len() as f64;
+                    out.push(SetupMove {
+                        key: self.key(Action::Clone, pin, Some(critical), ""),
+                        gain,
+                        nets: self.incident(pin),
+                        proposal: Some(Proposal {
+                            edit,
+                            place: Some(place),
+                            kind: Kind::Clone,
+                            target: Target::Setup,
+                        }),
+                        moves: vec![],
+                    });
+                }
+                for (action, group) in [(Action::Isolate, &rest), (Action::StrongBuffer, &sinks)] {
+                    if group.is_empty()
+                        || (action == Action::StrongBuffer
+                            && (f.kind == CellKind::Buffer || load < 0.025))
+                    {
+                        continue;
+                    }
+                    let mid = center(group);
+                    let pos = [0, 1].map(|a| at[a] + (mid[a] - at[a]) / 5);
+                    let Some(buf) = self.sized_buffer(&variants, group, pos) else {
+                        continue;
+                    };
+                    let Some(input) = self.buffer_input_pin(&buf.name) else {
+                        continue;
+                    };
+                    let cap = self.families.input(&buf.name, input).cap_pf;
+                    let residual = if action == Action::Isolate {
+                        steiner::load_pf(at, &self.loads(&kept), self.stage_cap_per_dbu)
+                    } else {
+                        0.
+                    };
+                    let penalty = if action == Action::StrongBuffer {
+                        buf.delay_ns.unwrap_or_default() + load / buf.drive.unwrap_or(1.)
+                    } else {
+                        0.
+                    };
+                    let gain = weight * (effort * (1. - (residual + cap) / load) * 0.9 - penalty);
+                    if gain <= 0.002 {
+                        continue;
+                    }
+                    let names = self.fresh_name_pair(&mut existing, sequence);
+                    let p = self.named_buffer(
+                        net,
+                        self.sink_pins(group),
+                        cell_origin(pos, &self.model.masters[&buf.name]),
+                        buf,
+                        Target::Setup,
+                        &names,
+                    );
+                    out.push(SetupMove {
+                        key: self.key(action, pin, Some(critical), ""),
+                        gain,
+                        nets: vec![net],
+                        proposal: Some(p),
+                        moves: vec![],
+                    });
+                }
+            }
+        }
+        out
+    }
+}
+
+#[test]
+fn hoist_preserves_weak_gate_and_single_guard_stub() {
+    assert!(!safe_driver(false, 4, 4, 0.01, 0.15));
+    assert!(!safe_driver(false, 2, 1, 0.01, 0.15));
+    assert!(!safe_driver(false, 2, 2, 0.16, 0.15));
+    assert!(safe_driver(false, 2, 2, 0.14, 0.15));
+    assert!(safe_driver(true, 1, 1, 0.01, 0.15));
+}
+
+#[test]
+fn pin_swap_needs_a_characterized_faster_arc_and_sibling_reserve() {
+    assert!(exchange_gain(0.08, 0.05, -0.1, 0.0).is_some());
+    assert!(exchange_gain(0.08, 0.05, -0.1, -0.03).is_none());
+    assert!(exchange_gain(0.08, 0.076, -0.1, 0.1).is_none());
+    assert!(exchange_gain(0.08, 0.0, -0.1, 0.1).is_none());
+    assert!(exchange_gain(0.08, 0.09, -0.1, 0.1).is_none());
+}

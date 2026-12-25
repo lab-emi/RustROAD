@@ -78,6 +78,7 @@ fn bundle(source: &str) -> PhysicalBundle {
         generated_fillers: vec!["f".into()],
         generated_taps: Vec::new(),
         port_buffers: Vec::new(),
+        port_buffer_masters: Default::default(),
         input_buffers: None,
         clock_tree: None,
         routing: None,

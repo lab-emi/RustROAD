@@ -173,6 +173,7 @@ pub struct Changes {
     pub positions: BTreeMap<String, [i64; 2]>,
     pub masters: BTreeMap<String, Master>,
     pub clock_leaf_masters: BTreeMap<String, String>,
+    pub port_buffer_masters: BTreeMap<String, String>,
 }
 
 /// Publish once after optimization. A concurrent mutation wins if it has
@@ -299,6 +300,9 @@ pub fn commit_with_detail(
         design.cells = cells;
         bundle.netlist = changes.netlist;
         bundle.generated_fillers.clear();
+        bundle
+            .port_buffer_masters
+            .extend(changes.port_buffer_masters);
         bundle.routing = None;
         bundle.placement = None;
         if !changes.clock_leaf_masters.is_empty() {

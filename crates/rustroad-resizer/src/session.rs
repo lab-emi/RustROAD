@@ -8,14 +8,14 @@ use crate::{CornerMetrics, DrvCounts, Error, ResizerLimits, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 use rusteda_core::job::{Ctx, Diag};
 use rusteda_core::liberty::Library;
-use rusteda_core::netlist::{Conn, GateNetlist, NetId};
+use rusteda_core::netlist::{Conn, GateNetlist, NetId, PinId};
 use rusteda_formats::{sdc::Sdc, spef};
 use rusteda_workspace::edits::{self, Edit};
 use ruststa::engine::analysis::{
-    AnalysisOptions, CornerAnalysis, EngineAnalysis, Propagation, PropagationRecord,
+    AnalysisOptions, CornerAnalysis, CornerScreen, EngineAnalysis, Propagation, PropagationRecord,
     WireModelOption,
 };
-use ruststa::engine::delay::spef::ParasiticInput;
+use ruststa::engine::delay::spef::{ParasiticInput, ReductionCache};
 use ruststa::engine::graph::TimingGraph;
 use ruststa::engine::incr::{
     CornerBackwardState, NodeMapping, PriorAnalysis, PriorCorner, SessionNodeKey,
@@ -35,6 +35,7 @@ pub(crate) struct Timing {
     sdc: Sdc,
     options: AnalysisOptions,
     compute_backward: bool,
+    reductions: Vec<Arc<ReductionCache>>,
 }
 
 pub(crate) struct Candidate {
@@ -138,7 +139,11 @@ impl Timing {
         let frozen = netlist.freeze();
         let constraints = CompiledConstraints::compile(&sdc, &frozen, &corners)
             .map_err(|e| timing_diags(e.diags))?;
-        let (analysis, record) = with_rc(rc, options.clone(), &names, false, |options| {
+        let reductions: Vec<_> = names
+            .iter()
+            .map(|_| Arc::new(ReductionCache::default()))
+            .collect();
+        let (analysis, record) = with_rc(rc, options.clone(), &names, &reductions, |options| {
             EngineAnalysis::analyze_with_shared_libs(
                 &frozen,
                 &corners,
@@ -183,6 +188,7 @@ impl Timing {
             checks,
         };
         Ok(Self {
+            reductions,
             corner_libs: libs,
             slew_derate: limits.slew_derate,
             current,
@@ -261,9 +267,29 @@ impl Timing {
         legal_after: &Legalizer,
         placed_instances: &[&str],
     ) -> Result<(Candidate, RcUndo)> {
+        self.try_edits_with_moves(estimate, rc, edits, &[], legal_after, placed_instances)
+    }
+
+    /// The uncommitted candidate includes both structural edits and load
+    /// transfers. Re-estimate both ends of each transfer.
+    pub fn try_edits_with_moves(
+        &self,
+        estimate: &Estimate<'_>,
+        rc: &mut RcTable,
+        edits: &[Edit],
+        moves: &[(PinId, NetId)],
+        legal_after: &Legalizer,
+        placed_instances: &[&str],
+    ) -> Result<(Candidate, RcUndo)> {
         let prior_view = self.view();
         let mut nl = prior_view.nl.clone();
         let mut touched = BTreeSet::new();
+        for &(pin, to) in moves {
+            if let Conn::Net(from) = nl.move_pin(pin, Conn::Net(to))? {
+                touched.insert(from);
+            }
+            touched.insert(to);
+        }
         for edit in edits {
             let applied = edits::apply(&mut nl, edit, &|name| {
                 estimate.model.masters.get(name).map(cell_pins)
@@ -317,8 +343,25 @@ impl Timing {
         rc: &mut RcTable,
         dirty: Option<FxHashSet<SessionNodeKey>>,
     ) -> Result<Candidate> {
+        let (state, checks) = self
+            .analyze_state(&nl, rc, dirty, None)?
+            .expect("unscreened transaction");
+        Ok(Candidate {
+            netlist: nl,
+            state,
+            checks,
+        })
+    }
+
+    fn analyze_state(
+        &self,
+        nl: &GateNetlist,
+        rc: &mut RcTable,
+        dirty: Option<FxHashSet<SessionNodeKey>>,
+        mut trial: Option<&mut SetupTrial<'_>>,
+    ) -> Result<Option<(CandidateState, Checks)>> {
         let old = self.view();
-        let keys = session_node_keys(&nl);
+        let keys = session_node_keys(nl);
         let mapping = dirty.as_ref().map(|dirty| {
             let index = old
                 .keys
@@ -362,25 +405,72 @@ impl Timing {
         let frozen = nl.freeze();
         let constraints = CompiledConstraints::compile(&self.sdc, &frozen, &corners)
             .map_err(|e| timing_diags(e.diags))?;
-        let (analysis, record) = with_rc(rc, self.options.clone(), &names, false, |options| {
-            EngineAnalysis::analyze_with_shared_libs(
-                &frozen,
-                &corners,
-                compiled_libs,
-                constraints,
-                &options,
-                Ctx::NONE,
-                propagation,
-                true,
-            )
-            .map_err(timing_diags)
-        })?;
+        let primary = trial.as_ref().map(|t| t.primary);
+        let mut failure = None;
+        let mut first_work = (0, 0, 0);
+        let mut accept = |corner: &CornerAnalysis, record: &PropagationRecord| {
+            let t = trial.as_ref().expect("selected setup corner");
+            first_work = work(record);
+            match Checks::new(&keys, std::slice::from_ref(corner), self.slew_derate) {
+                Ok(checks) => (t.accept)(&checks, Some(t.primary)),
+                Err(e) => {
+                    failure = Some(e);
+                    false
+                }
+            }
+        };
+        let screen = primary.map(|index| CornerScreen {
+            index,
+            accept: &mut accept,
+        });
+        let outcome = with_rc(
+            rc,
+            self.options.clone(),
+            &names,
+            // An independent full reanalysis must not read or replace
+            // the live session's per-net reductions.
+            if mapping.is_some() {
+                &self.reductions
+            } else {
+                &[]
+            },
+            |options| {
+                EngineAnalysis::analyze_screened(
+                    &frozen,
+                    &corners,
+                    compiled_libs,
+                    constraints,
+                    &options,
+                    Ctx::NONE,
+                    propagation,
+                    true,
+                    screen,
+                )
+                .map_err(timing_diags)
+            },
+        )?;
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let Some((analysis, record)) = outcome else {
+            if let Some(t) = trial {
+                t.charge(first_work);
+                t.stats.primary_rejected += 1;
+            }
+            return Ok(None);
+        };
+        let checks = Checks::new(&keys, &analysis.corners, self.slew_derate)?;
+        if let Some(t) = trial.as_mut() {
+            t.charge(work(&record));
+            if !(t.accept)(&checks, None) {
+                return Ok(None);
+            }
+        }
         let backward = if self.compute_backward {
             backward_states(&old, &analysis, &record, mapping.as_ref())
         } else {
             Vec::new()
         };
-        let checks = Checks::new(&keys, &analysis.corners, self.slew_derate)?;
         let state = CandidateState {
             graph: analysis.graph,
             corners: analysis.corners,
@@ -389,13 +479,13 @@ impl Timing {
             keys,
             forward_nodes: record.evaluated.iter().sum(),
         };
-        Ok(Candidate {
-            netlist: nl,
-            state,
-            checks,
-        })
+        Ok(Some((state, checks)))
     }
 }
+
+mod transaction;
+pub(crate) use transaction::SetupTrial;
+use transaction::work;
 
 pub(crate) struct Estimate<'a> {
     pub model: &'a Model<'a>,
@@ -426,7 +516,7 @@ fn with_rc<T>(
     table: &mut RcTable,
     mut options: AnalysisOptions,
     corners: &[String],
-    release_on_bind: bool,
+    reductions: &[Arc<ReductionCache>],
     run: impl FnOnce(AnalysisOptions) -> Result<T>,
 ) -> Result<T> {
     if table.source.nets.is_empty() {
@@ -450,12 +540,12 @@ fn with_rc<T>(
     options.wire_model = WireModelOption::Auto;
     options.parasitics = corners
         .iter()
-        .map(|name| {
-            let input = if release_on_bind {
-                ParasiticInput::released_after_bind(name, Arc::clone(&data))
-            } else {
-                ParasiticInput::new(name, Arc::clone(&data))
-            };
+        .enumerate()
+        .map(|(index, name)| {
+            let mut input = ParasiticInput::new(name, Arc::clone(&data));
+            if let Some(cache) = reductions.get(index) {
+                input = input.with_reduction_cache(Arc::clone(cache));
+            }
             Arc::new(input)
         })
         .collect();
