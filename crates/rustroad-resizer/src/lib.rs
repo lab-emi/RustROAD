@@ -319,11 +319,12 @@ pub fn resize_with_device(
             "select an RC profile or explicit wire rates".into(),
         ));
     }
-    let (snapshot, libs) = rayon::join(
-        || rustroad_workspace::resize::read_base(path, &request.base_rev, placement),
+    let (session, libs) = rayon::join(
+        || rustroad_workspace::resize::ResizeSession::begin(path, &request.base_rev, placement),
         || read_libraries(&request.liberty),
     );
-    let snapshot = snapshot?;
+    let session = session?;
+    let snapshot = session.snapshot();
     let metadata = snapshot.metadata();
     let bundle = metadata.physical.as_ref().unwrap();
     let libs = libs?;
@@ -334,7 +335,7 @@ pub fn resize_with_device(
         .flat_map(|lib| lib.cells.iter().map(|c| c.name.as_str()))
         .collect();
     let catalog = rustroad_workspace::resize::read_catalog(
-        &snapshot,
+        snapshot,
         &names,
         request.rc_profile.is_none() && request.wire_rates.is_none(),
     )?;
@@ -375,7 +376,7 @@ pub fn resize_with_device(
         .filter(|cfg| cfg.track_router.is_some())
         .map(|cfg| {
             rustroad_workspace::resize::buffer_access(
-                &snapshot,
+                snapshot,
                 cfg,
                 families.buffers().map(|v| &masters[&v.name]),
             )
@@ -437,13 +438,10 @@ pub fn resize_with_device(
     let routing_invalidated = out.changes.is_some() && has_routes;
     drop(checker);
     drop(access_model);
-    drop(snapshot);
     let mut retimed = false;
-    let summary = rustroad_workspace::resize::commit_with_detail(
-        path,
-        &request.base_rev,
+    let summary = rustroad_workspace::resize::commit_session(
+        session,
         out.changes,
-        placement,
         connectivity,
         limits.post_resize_detail_passes,
         |design, bundle, records| {

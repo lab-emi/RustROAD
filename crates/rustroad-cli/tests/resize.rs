@@ -658,6 +658,31 @@ fn drv_only_repairs_coupled_wire_before_timing_optimization() {
 }
 
 #[test]
+fn abandoned_resize_releases_writer_lock_without_publishing() {
+    let Some(pdk) = pdk(Process::Ihp) else {
+        eprintln!("IHP unavailable, skipping resize lock fixture");
+        return;
+    };
+    let scratch = Scratch::new("resize-lock");
+    let workspace = import_and_place(&scratch, &pdk, "lock", mapped_datapath(&pdk), None);
+    let limits = Limits::default();
+    let original = fs::read(workspace.join("HEAD")).unwrap();
+    let probe = fs::File::open(workspace.join("workspace.lock")).unwrap();
+    let session = resize::ResizeSession::begin(&workspace, "rev2", &limits).unwrap();
+    assert!(matches!(
+        probe.try_lock_shared(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    drop(session);
+    probe.try_lock_shared().unwrap();
+    drop(probe);
+    assert_eq!(fs::read(workspace.join("HEAD")).unwrap(), original);
+    assert!(!workspace.join("revisions/rev3").exists());
+    assert!(resize::ResizeSession::begin(&workspace, "rev1", &limits).is_err());
+    resize::read_base(&workspace, "rev2", &limits).unwrap();
+}
+
+#[test]
 fn post_resize_detail_retimes_the_published_placement() {
     let Some(pdk) = pdk(Process::Sky) else {
         eprintln!("SKY130A unavailable, skipping detailed resize fixture");

@@ -41,6 +41,46 @@ impl Chains {
         }
     }
 
+    pub(in crate::transforms) fn root(&self, mut n: NetId, max: usize) -> NetId {
+        for _ in 0..max {
+            let Some(&next) = self.parent.get(&n) else {
+                break;
+            };
+            n = next;
+        }
+        n
+    }
+
+    pub(in crate::transforms) fn can_extend(&self, n: NetId, max: usize) -> bool {
+        max > 0 && self.depth(n, max - 1).is_some()
+    }
+
+    // A shared delay extends every branch below the split, including
+    // siblings of the endpoint that requested the repair.
+    pub(in crate::transforms) fn can_extend_branch(
+        &self,
+        n: NetId,
+        max: usize,
+        extra: usize,
+    ) -> bool {
+        let Some(limit) = max.checked_sub(extra) else {
+            return false;
+        };
+        let Some(depth) = self.depth(n, limit) else {
+            return false;
+        };
+        let mut stack = vec![(n, depth)];
+        while let Some((net, d)) = stack.pop() {
+            if let Some(children) = self.children.get(&net) {
+                if d == limit && !children.is_empty() {
+                    return false;
+                }
+                stack.extend(children.iter().map(|&child| (child, d + 1)));
+            }
+        }
+        true
+    }
+
     fn depth(&self, mut n: NetId, limit: usize) -> Option<usize> {
         let mut d = 0;
         while let Some(&next) = self.parent.get(&n) {
@@ -143,4 +183,20 @@ impl Chains {
             self.set(n, old);
         }
     }
+}
+
+#[test]
+fn shared_edits_respect_deep_siblings_but_a_leaf_can_still_extend() {
+    let mut nl = GateNetlist::new("tree").unwrap();
+    let [root, mid, leaf, side] =
+        ["r", "m", "l", "s"].map(|name| nl.add_net(Some(name), None).unwrap());
+    let mut tree = Chains::default();
+    tree.set(mid, Some(root));
+    tree.set(leaf, Some(mid));
+    tree.set(side, Some(root));
+    assert_eq!(tree.root(leaf, 2), root);
+    assert!(!tree.can_extend_branch(root, 2, 1));
+    assert!(tree.can_extend_branch(side, 2, 1));
+    assert!(!tree.can_extend_branch(side, 2, 2));
+    assert!(tree.can_extend(root, 2));
 }

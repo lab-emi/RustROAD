@@ -284,6 +284,26 @@ fn refinement(checks: &Checks, limits: &ResizerLimits, sweep: usize, accepted: u
     }
 }
 
+// Allow additional sweeps only for strict progress on negative
+// slack. Bound the total focused search by four path frontiers.
+fn next_budget(
+    checks: &Checks,
+    limits: &ResizerLimits,
+    sweep: usize,
+    accepted: usize,
+    previous_wns: f64,
+) -> usize {
+    let budget = refinement(checks, limits, sweep, accepted);
+    if budget == 0 && worst(checks).is_some_and(|(_, w)| w < 0. && w > previous_wns + EPSILON) {
+        return limits
+            .max_critical_paths
+            .saturating_mul(4)
+            .saturating_sub(accepted)
+            .min(limits.max_iterations);
+    }
+    budget
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn repair(
     timing: &mut Timing,
@@ -312,11 +332,12 @@ pub(super) fn repair(
         .filter_map(|(_, net)| net.name.map(|n| nl.resolve(n).to_owned()))
         .collect();
     // Score disjoint edits together to amortize legalization and STA.
-    const MAX_BATCH: usize = 24;
+    const MAX_BATCH: usize = 32;
     let mut max_batch = MAX_BATCH;
     let mut count = max_batch;
     let mut consecutive = 2_usize;
     // A rejected batch consumes a trial but no legalization iteration.
+    let mut previous_wns = worst(checks).map_or(0., |(_, w)| w);
     let (mut sweep, mut start, mut attempts) = (0, 0, 0);
     let mut budget = limits.max_iterations;
     loop {
@@ -325,7 +346,9 @@ pub(super) fn repair(
             if accepted == start {
                 break;
             }
-            budget = refinement(checks, limits, sweep, accepted);
+            let wns = worst(checks).map_or(0., |(_, w)| w);
+            budget = next_budget(checks, limits, sweep, accepted, previous_wns);
+            previous_wns = wns;
             if budget == 0 {
                 break;
             }
@@ -511,6 +534,21 @@ mod tests {
         assert_eq!(refinement(&a, &limits, 0, 20), 20);
         assert_eq!(refinement(&a, &limits, 1, 40), 20);
         assert_eq!(refinement(&a, &limits, 2, 60), 0);
+    }
+
+    #[test]
+    fn renewed_sweep_needs_progress_below_zero_and_stops_at_bound() {
+        let limits = ResizerLimits {
+            max_iterations: 12,
+            setup_margin_ns: 0.3,
+            ..Default::default()
+        };
+        let budget = |w, n| next_budget(&sample(w, 0.2), &limits, 2, n, -0.1);
+        assert_eq!(budget(-0.04, 24), 12);
+        assert_eq!(budget(-0.1, 24), 0);
+        assert_eq!(budget(-0.2, 24), 0);
+        assert_eq!(budget(0.01, 24), 0);
+        assert_eq!(budget(-0.04, 4 * limits.max_critical_paths), 0);
     }
 
     #[test]

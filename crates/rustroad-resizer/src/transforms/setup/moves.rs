@@ -54,8 +54,14 @@ fn exchange_gain(slow: f64, fast: f64, critical: f64, sibling: f64) -> Option<f6
     (fast > 0.0 && delta > 0.005 && sibling > critical + delta + 0.05).then_some(delta)
 }
 
+fn isolatable(count: usize, has_repeater: bool) -> bool {
+    count >= 2 && !has_repeater
+}
+
 fn safe_driver(buffer: bool, inputs: usize, above: usize, load: f64, limit: f64) -> bool {
-    buffer || (inputs < 3 && above > 1 && load <= limit)
+    // Stacked gates have less headroom. Reserve an extra quarter of
+    // their already derated limit, then check the legalized STA trial.
+    buffer || (above > 1 && load < limit * if inputs >= 3 { 0.75 } else { 1.0 })
 }
 
 impl Planner<'_> {
@@ -211,7 +217,10 @@ impl Planner<'_> {
                     .filter(|p| p.direction == PortDir::Output)
                     .count()
             });
-        if count >= fanout {
+        // Bypass a singleton by exchanging it with a genuinely cold
+        // sibling. This keeps the repeater useful and avoids dangling nets.
+        let singleton = self.view.nl.net(net).ok()?.pins.len() == 2;
+        if count >= fanout || singleton {
             let mine = self.pin_slack(critical.pin);
             let other = above
                 .iter()
@@ -429,7 +438,9 @@ impl Planner<'_> {
                         let saved = arc_gain().unwrap_or_else(|| {
                             effort * fraction + base - larger.delay_ns.unwrap_or(base)
                         });
-                        let gain = weight * (saved - up_r * extra);
+                        // Prefer a characterized substitution over a topology
+                        // change whose wire cost is still a placement estimate.
+                        let gain = 2.0 * weight * (saved - up_r * extra);
                         out.push(SetupMove {
                             key: self.key(Action::Upsize, pin, None, &larger.name),
                             gain,
@@ -449,7 +460,6 @@ impl Planner<'_> {
                     continue;
                 };
                 if f.kind == CellKind::Buffer
-                    && sinks.len() >= 2
                     && let Some(SessionNodeKey::Pin(input)) = prior
                     && let Some(up) = up
                     && let Some(mut m) = self.hoist(pin, input, sink, net, up, delay, up_r)
@@ -508,6 +518,15 @@ impl Planner<'_> {
                 }
                 for (action, group) in [(Action::Isolate, &rest), (Action::StrongBuffer, &sinks)] {
                     if group.is_empty()
+                        || action == Action::Isolate
+                            && !isolatable(
+                                group.len(),
+                                group.iter().any(|s| {
+                                    self.families
+                                        .family(pin_info(nl, s.pin).cell)
+                                        .is_some_and(|(family, _)| family.kind == CellKind::Buffer)
+                                }),
+                            )
                         || (action == Action::StrongBuffer
                             && (f.kind == CellKind::Buffer || load < 0.025))
                     {
@@ -515,7 +534,22 @@ impl Planner<'_> {
                     }
                     let mid = center(group);
                     let pos = [0, 1].map(|a| at[a] + (mid[a] - at[a]) / 5);
-                    let Some(buf) = self.sized_buffer(&variants, group, pos) else {
+                    let demand = steiner::load_pf(
+                        pos,
+                        &self.loads(group),
+                        self.wire_rate().max(self.stage_cap_per_dbu),
+                    );
+                    let Some(buf) = variants.iter().copied().find(|buf| {
+                        self.families.capacity(buf) > demand
+                            && buf.max_fanout.is_none_or(|f| f >= group.len() as f64)
+                            && (action != Action::Isolate
+                                || buf.delay_ns.unwrap_or_default()
+                                    + demand / buf.drive.unwrap_or(1.)
+                                    < group
+                                        .iter()
+                                        .map(|s| self.pin_slack(s.pin) - mine)
+                                        .fold(f64::INFINITY, f64::min))
+                    }) else {
                         continue;
                     };
                     let Some(input) = self.buffer_input_pin(&buf.name) else {
@@ -560,8 +594,16 @@ impl Planner<'_> {
 }
 
 #[test]
+fn isolation_never_wraps_a_single_sink_or_a_repeater() {
+    assert!(!isolatable(1, false));
+    assert!(!isolatable(2, true));
+    assert!(isolatable(2, false));
+}
+
+#[test]
 fn hoist_preserves_weak_gate_and_single_guard_stub() {
-    assert!(!safe_driver(false, 4, 4, 0.01, 0.15));
+    assert!(safe_driver(false, 4, 4, 0.01, 0.15));
+    assert!(!safe_driver(false, 4, 4, 0.12, 0.15));
     assert!(!safe_driver(false, 2, 1, 0.01, 0.15));
     assert!(!safe_driver(false, 2, 2, 0.16, 0.15));
     assert!(safe_driver(false, 2, 2, 0.14, 0.15));

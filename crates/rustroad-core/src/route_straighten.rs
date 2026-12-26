@@ -1951,6 +1951,13 @@ fn reroute_bends(
         return Err(invalid("straightening re-route inside a trial search"));
     }
     let limits = r.limits;
+    // A local allowance limits this optional pass without resetting the
+    // search ledger or touching the global expansion cap.
+    let stop = cfg.total_expansions.map_or(usize::MAX, |budget| {
+        r.expansions
+            .saturating_add(budget)
+            .min(limits.max_expansions)
+    });
     // Candidates: chain runs (three or more per chain) per net.
     let mut order: Vec<(std::cmp::Reverse<usize>, u32)> = Vec::new();
     let nets: Vec<u32> = routed.keys().copied().collect();
@@ -1960,6 +1967,7 @@ fn reroute_bends(
         };
         let route = &routed[&net];
         if terminals.len() > cfg.max_terminals
+            || cfg.min_vias.is_some_and(|n| route.vias.len() < n)
             || route.wires.len() > MAX_NET_RUNS
             || prior
                 .and_then(|p| p.nets.get(&net))
@@ -1990,6 +1998,9 @@ fn reroute_bends(
     let result = (|| -> Result<()> {
         let none = BTreeMap::new();
         for &(_, net) in &order {
+            if r.expansions >= stop {
+                break;
+            }
             let terminals = &groups[&net];
             let old = remove_route(routed, retained_edges, net)
                 .ok_or_else(|| invalid("straightening re-route without a route"))?;
@@ -2013,7 +2024,8 @@ fn reroute_bends(
                 r.mark_region(guide, Some(r.plan.expand_margin));
             }
             total.rerouted += 1;
-            r.trial_expansion_limit = Some(r.expansions.saturating_add(cfg.net_expansions));
+            r.trial_expansion_limit =
+                Some(r.expansions.saturating_add(cfg.net_expansions).min(stop));
             let outcome = r.route_net(net, terminals, plans, false, false, &none, 0);
             r.trial_expansion_limit = None;
             let (old_vias, old_len) = routed_size(&old, terminals, plans);

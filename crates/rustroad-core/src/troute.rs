@@ -12231,6 +12231,8 @@ mod tests {
                     bend_cost: 40,
                     max_terminals: 8,
                     net_expansions: 100_000,
+                    min_vias: None,
+                    total_expansions: None,
                     weight: 1,
                 }),
                 neighbors: None,
@@ -13225,6 +13227,8 @@ mod tests {
             bend_cost: 40,
             max_terminals: 8,
             net_expansions: 100_000,
+            min_vias: None,
+            total_expansions: None,
             weight: 1,
         };
         let (wires, vias, tally, out) =
@@ -13237,6 +13241,46 @@ mod tests {
         );
         assert_eq!(tally.kept, 0, "nothing left for the rewrites");
         assert!(out.wires.iter().all(|w| w.net == 0));
+        // A via filter skips the clean net altogether. A small shared
+        // allowance stops the search even with a generous per-net limit.
+        let (_, _, skipped, _) = straighten_staircase_with(
+            &[],
+            false,
+            Some(crate::routing::StraightenReroute {
+                min_vias: Some(1),
+                ..reroute.clone()
+            }),
+        );
+        assert_eq!(skipped.rerouted, 0);
+        for (min_vias, total_expansions) in [
+            (Some(0), None),
+            (None, Some(0)),
+            (Some((1 << 20) + 1), None),
+            (None, Some(100_000_001)),
+        ] {
+            assert!(
+                crate::routing::StraightenReroute {
+                    min_vias,
+                    total_expansions,
+                    ..reroute.clone()
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        let (wires, _, capped, _) = straighten_staircase_with(
+            &[],
+            false,
+            Some(crate::routing::StraightenReroute {
+                total_expansions: Some(1),
+                ..reroute.clone()
+            }),
+        );
+        assert_eq!(
+            (capped.rerouted, capped.reroute_kept, capped.reroute_limited),
+            (1, 0, 1)
+        );
+        assert_eq!((wires.len(), capped.kept), (3, 1));
         // A re-route capped at one expansion keeps the staircase, which the
         // rewrites then turn into the Z.
         let (wires, _, tally, _) = straighten_staircase_with(
@@ -13417,6 +13461,8 @@ mod tests {
             bend_cost: 40,
             max_terminals: 8,
             net_expansions: 100_000,
+            min_vias: None,
+            total_expansions: None,
             weight: 1,
         };
         // The net still holds its prior geometry: neither the re-route nor
@@ -13897,24 +13943,32 @@ mod tests {
                 bend_cost: 0,
                 max_terminals: 10,
                 net_expansions: 1,
+                min_vias: None,
+                total_expansions: None,
                 weight: 1,
             },
             crate::routing::StraightenReroute {
                 bend_cost: 1,
                 max_terminals: 1,
                 net_expansions: 1,
+                min_vias: None,
+                total_expansions: None,
                 weight: 1,
             },
             crate::routing::StraightenReroute {
                 bend_cost: 1,
                 max_terminals: 10,
                 net_expansions: 0,
+                min_vias: None,
+                total_expansions: None,
                 weight: 1,
             },
             crate::routing::StraightenReroute {
                 bend_cost: 1,
                 max_terminals: 10,
                 net_expansions: 1,
+                min_vias: None,
+                total_expansions: None,
                 weight: 17,
             },
         ] {
@@ -13951,6 +14005,8 @@ mod tests {
                     bend_cost: 420,
                     max_terminals: 10,
                     net_expansions: 10_000,
+                    min_vias: None,
+                    total_expansions: None,
                     weight: 1,
                 }),
                 neighbors: None,

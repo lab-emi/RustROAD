@@ -215,6 +215,12 @@ impl Policy<'_> {
         if self.max_depth > minimum {
             builder.depth -= 1;
         }
+        // The unbuffered timing graph can make unrelated paths appear
+        // critical. Retain shared branches, but keep the absolute victims
+        // within three levels of minimum height until timing is refreshed.
+        if !self.critical && !self.asynchronous && sinks.iter().any(|l| l.violating) {
+            builder.depth = builder.depth.min(minimum + 3);
+        }
         let mut front = sinks.to_vec();
         let mut direct = Vec::new();
         if self.critical && !self.isolate_root && !self.asynchronous {
@@ -610,6 +616,21 @@ mod tests {
         assert!(tree.iter().any(|b| b.loads.len() == 1));
         assert_eq!(check(&rules, &s, &tree), 6);
         assert_eq!(tree.last().unwrap().at, [0, 0]);
+    }
+
+    #[test]
+    fn absolute_violation_limits_an_otherwise_cold_trunk() {
+        let rules = policy();
+        let mut s = loads(5);
+        for l in &mut s {
+            l.at[0] += 1_000_000;
+        }
+        let cold = rules.plan([0, 0], &s).unwrap();
+        s[0].violating = true;
+        s[0].critical = true;
+        let guarded = rules.plan([0, 0], &s).unwrap();
+        assert!(check(&rules, &s, &cold) > check(&rules, &s, &guarded));
+        assert!(check(&rules, &s, &guarded) <= minimum_depth(s.len(), rules.fanout) + 3);
     }
 
     #[test]

@@ -22,6 +22,7 @@ use ruststa::engine::prop::SlackRecord;
 use ruststa::engine::types::{An, NodeId};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod area;
 mod depth;
 mod drv;
 mod hold;
@@ -191,6 +192,17 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
         if !enabled || (pass == Pass::Drv && !cleanup) {
             continue;
         }
+        // Post-setup area recovery spends only surplus slack. Keep
+        // marginal paths and their electrical guard cells intact.
+        if pass == Pass::Area
+            && operations.repair_setup
+            && checks.corners.iter().any(|c| {
+                c.worst_setup_slack_ns
+                    .is_some_and(|s| s < 2. * limits.setup_margin_ns)
+            })
+        {
+            continue;
+        }
         if pass == Pass::Setup {
             setup_pending = false;
             cleanup = setup::repair(
@@ -217,6 +229,25 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
         }
         // The first DRV sweep splits fanout. The preventive sweep then
         // sizes every coupled wire before iterating remaining demand.
+        let mut attempts = hold::Attempts::default();
+        let mut blocked_area = BTreeSet::new();
+        let mut area_reserve = FxHashMap::default();
+        if pass == Pass::Area && limits.slew_derate < 1. {
+            let view = timing.view();
+            // The wire guard reserves transition margin for two effects,
+            // cell relocation and routed RC. Area recovery can spend the
+            // first half once legalization has stabilized.
+            for (i, c) in view.corners.iter().enumerate() {
+                for row in &c.limits.rows {
+                    if row.kind == LimitKind::MaxTransition && row.limit > 0. {
+                        area_reserve.insert(
+                            (i, view.keys[row.node.index()], row.kind),
+                            -0.5 * (1. - limits.slew_derate) * row.limit,
+                        );
+                    }
+                }
+            }
+        }
         let mut chains = (pass == Pass::Hold).then(|| {
             setup::chains::Chains::new(timing.view().nl, &model, &families, limits.max_depth)
         });
@@ -268,10 +299,17 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                             .into_iter()
                             .collect(),
                         Pass::Hold => plan
-                            .hold_batch(&mut sequence, remaining_cells)
+                            .hold_batch(
+                                &mut sequence,
+                                remaining_cells,
+                                &attempts,
+                                chains.as_ref().unwrap(),
+                                access,
+                                &mut legalization,
+                            )?
                             .into_iter()
                             .collect(),
-                        Pass::Area => plan.area_batches(),
+                        Pass::Area => plan.area_batches(&blocked_area),
                         _ => Vec::new(),
                     }
                 };
@@ -290,6 +328,15 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                     if batch.proposals.is_empty() {
                         continue;
                     }
+                    let hold_targets: Vec<_> = if pass == Pass::Hold {
+                        batch
+                            .proposals
+                            .chunk_by(|a, b| a.target == b.target)
+                            .map(|p| p[0].target)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     let BatchPlacement {
                         undo: batch_undo,
                         placed: placed_edits,
@@ -303,12 +350,21 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                         &families,
                         (pass == Pass::Drv && checks.drvs.is_empty()).then_some(preventive_detour),
                     )?;
+                    for target in hold_targets {
+                        if !kept.iter().any(|p| p.target == target) {
+                            attempts.reject(target);
+                        }
+                    }
                     if kept.is_empty() {
                         continue;
                     }
                     let batch = ProposalBatch {
+                        target: if pass == Pass::Hold {
+                            kept[0].target
+                        } else {
+                            batch.target
+                        },
                         proposals: kept,
-                        target: batch.target,
                     };
                     let repairs_slew = batch.proposals.iter().any(|p| p.target.is_slew());
                     let edit_list: Vec<Edit> =
@@ -351,6 +407,22 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                                 &batch.proposals,
                                 limits.hold_margin_ns,
                             ) {
+                                if !ok {
+                                    retry = trial.inspect(
+                                        before,
+                                        limits.slew_derate,
+                                        false,
+                                        |before, after, _| {
+                                            attempts.prune(
+                                                &batch,
+                                                nl,
+                                                before,
+                                                after,
+                                                limits.hold_margin_ns,
+                                            )
+                                        },
+                                    );
+                                }
                                 return ok;
                             }
                             let electrical =
@@ -370,6 +442,50 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                                         setup_pending,
                                         fixed_endpoints,
                                     );
+                                    if !ok && pass == Pass::Hold {
+                                        retry = attempts.prune(
+                                            &batch,
+                                            nl,
+                                            before,
+                                            after,
+                                            limits.hold_margin_ns,
+                                        );
+                                    }
+                                    if pass == Pass::Area {
+                                        let regressions = after
+                                            .slew_goals
+                                            .iter()
+                                            .filter_map(|(k, &v)| {
+                                                let floor = before
+                                                    .slew_goals
+                                                    .get(k)
+                                                    .copied()
+                                                    .unwrap_or_default()
+                                                    .min(
+                                                        area_reserve
+                                                            .get(k)
+                                                            .copied()
+                                                            .unwrap_or_default(),
+                                                    );
+                                                (v + EPSILON < floor).then_some(k.1)
+                                            })
+                                            .collect::<Vec<_>>();
+                                        if !ok || !regressions.is_empty() {
+                                            if batch_idx < 6 {
+                                                retry = area::retry_area(
+                                                    batch.clone(),
+                                                    nl,
+                                                    after
+                                                        .drvs
+                                                        .keys()
+                                                        .map(|k| k.1)
+                                                        .chain(regressions),
+                                                    &mut blocked_area,
+                                                );
+                                            }
+                                            return false;
+                                        }
+                                    }
                                     if !ok && pass == Pass::LongWire && batch_idx < 3 {
                                         retry = drv::retry_guard(batch.clone(), nl, after, before);
                                     }
@@ -382,6 +498,9 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                         c.finish(matches!(next, Ok(true)));
                     }
                     if !depth_ok {
+                        for p in batch.proposals.chunk_by(|a, b| a.target == b.target) {
+                            attempts.reject(p[0].target);
+                        }
                         legal.rollback_apply(batch_undo);
                         // Preserve independent driver upgrades if extending an
                         // existing path would exceed the insertion budget.
@@ -405,6 +524,9 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                     match next {
                         Ok(true) => {}
                         Err(Error::Edit(_)) => {
+                            for p in batch.proposals.chunk_by(|a, b| a.target == b.target) {
+                                attempts.reject(p[0].target);
+                            }
                             legal.rollback_apply(batch_undo);
                             transforms.rollbacks += 1;
                             transforms.slew_rollbacks += usize::from(repairs_slew);
@@ -418,11 +540,12 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                             legal.rollback_apply(batch_undo);
                             transforms.rollbacks += 1;
                             transforms.slew_rollbacks += usize::from(repairs_slew);
-                            if ((pass == Pass::Area && batch_idx == 1) || pass == Pass::Hold)
+                            if pass == Pass::Area
+                                && retry.is_none()
+                                && batch_idx == 1
                                 && batch.proposals.len() > 1
                             {
-                                // Keep the most urgent half. If none pass, the
-                                // single-edit path can try alternate delay cells.
+                                // Retry the most urgent area edits first.
                                 let mut proposals = batch.proposals;
                                 proposals.truncate(proposals.len() / 2);
                                 batches.push(ProposalBatch {
@@ -458,6 +581,9 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                     forward_nodes = forward_nodes.saturating_add(timing.forward_nodes());
                     record_placements(&mut legalization, &placed_edits);
                     cleanup |= pass == Pass::Hold;
+                    if pass == Pass::Hold {
+                        attempts.accepted(&batch.proposals);
+                    }
                     for p in &batch.proposals {
                         record_kind(
                             p.kind,
@@ -471,6 +597,18 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                     accepted = true;
                     changed = true;
                     break;
+                }
+                if pass == Pass::Area && !batch_accepted && !blocked_area.is_empty() {
+                    if batch_idx > 1 {
+                        continue;
+                    }
+                    break;
+                }
+                if pass == Pass::Hold && !batch_accepted {
+                    if batch_idx == 0 {
+                        break;
+                    }
+                    continue;
                 }
                 if batch_accepted || pass == Pass::LongWire {
                     if !accepted {
@@ -1043,7 +1181,7 @@ impl<'a> Planner<'a> {
             Pass::Drv => self.drv(),
             Pass::LongWire => Vec::new(),
             Pass::Setup => unreachable!("setup is batched"),
-            Pass::Hold => self.hold(),
+            Pass::Hold => unreachable!("hold is batched"),
             Pass::Skew => self.skew(),
             Pass::Area => self.area(),
         }
@@ -1289,121 +1427,6 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn area_batches(&self) -> Vec<ProposalBatch> {
-        let mut candidates: Vec<(f64, f64, String, Proposal)> = Vec::new();
-        for (_, i) in self.view.nl.instances() {
-            let name = self.view.nl.resolve(i.name);
-            if !self.editable(name) {
-                continue;
-            }
-            let master = self
-                .view
-                .nl
-                .resolve(self.view.nl.cell(i.cell).unwrap().name);
-            let Some((family, rank)) = self.families.family(master) else {
-                continue;
-            };
-            let before = &family.variants[rank];
-            let mut outputs = i
-                .connected
-                .iter()
-                .filter(|&&p| pin_info(self.view.nl, p).direction == PinDir::Output)
-                .peekable();
-            let is_noncritical = outputs.peek().is_some()
-                && outputs.all(|&p| {
-                    let n = self.nodes[&SessionNodeKey::Pin(p)];
-                    let Some(net) = self.net_of(SessionNodeKey::Pin(p)) else {
-                        return false;
-                    };
-                    if !self.data_net(net) {
-                        return false;
-                    }
-                    // Preserve drive strength on multi-load or long-span nets so
-                    // post-route 3D coupled wire capacitance never triggers cap/slew DRVs.
-                    let sinks = self.sinks(net);
-                    if sinks.len() >= 5 {
-                        return false;
-                    }
-                    if let Some(d_pos) = self.location(SessionNodeKey::Pin(p)) {
-                        let (mut lx, mut ux, mut ly, mut uy) =
-                            (d_pos[0], d_pos[0], d_pos[1], d_pos[1]);
-                        for s in &sinks {
-                            lx = lx.min(s.at[0]);
-                            ux = ux.max(s.at[0]);
-                            ly = ly.min(s.at[1]);
-                            uy = uy.max(s.at[1]);
-                        }
-                        let span_dbu = ux.abs_diff(lx).saturating_add(uy.abs_diff(ly));
-                        let limit_dbu = self.long_wire_dbu / 2;
-                        if span_dbu >= limit_dbu {
-                            return false;
-                        }
-                    }
-                    self.view.backward.iter().all(|s| {
-                        s.pin_slack[n.index()]
-                            .iter()
-                            .map(|p| p[An::Late.index()])
-                            .filter(|x| x.is_finite())
-                            .reduce(f64::min)
-                            .is_some_and(|slack| slack > self.limits.area_margin_ns)
-                    })
-                });
-            if !is_noncritical {
-                continue;
-            }
-            let best = family.variants[..rank]
-                .iter()
-                .filter(|v| {
-                    (v.area < before.area - EPSILON
-                        && v.leakage
-                            .zip(before.leakage)
-                            .is_none_or(|(a, b)| a <= b + EPSILON))
-                        || ((v.area - before.area).abs() <= EPSILON
-                            && v.leakage
-                                .zip(before.leakage)
-                                .is_some_and(|(a, b)| a + EPSILON < b))
-                })
-                .min_by(|a, b| {
-                    a.area
-                        .total_cmp(&b.area)
-                        .then_with(|| {
-                            a.leakage
-                                .unwrap_or(f64::INFINITY)
-                                .total_cmp(&b.leakage.unwrap_or(f64::INFINITY))
-                        })
-                        .then(a.name.cmp(&b.name))
-                });
-            if let Some(v) = best
-                && let Some(prop) = self.resize(name, v, Kind::Down, Target::Area)
-            {
-                let area_gain = (before.area - v.area).max(0.0);
-                let leak_gain = before
-                    .leakage
-                    .zip(v.leakage)
-                    .map_or(0.0, |(b, a)| (b - a).max(0.0));
-                candidates.push((area_gain, leak_gain, name.to_owned(), prop));
-            }
-        }
-        candidates.sort_by(|a, b| {
-            b.0.total_cmp(&a.0)
-                .then(b.1.total_cmp(&a.1))
-                .then(a.2.cmp(&b.2))
-        });
-        if candidates.is_empty() {
-            return Vec::new();
-        }
-        let batch_size = 256.min(candidates.len());
-        let proposals: Vec<Proposal> = candidates
-            .into_iter()
-            .take(batch_size)
-            .map(|(_, _, _, p)| p)
-            .collect();
-        vec![ProposalBatch {
-            proposals,
-            target: Target::Area,
-        }]
-    }
-
     fn ranked(&self, hold: bool) -> Vec<(usize, SessionNodeKey, f64)> {
         let list = if hold {
             &self.checks.hold
@@ -1439,7 +1462,7 @@ impl<'a> Planner<'a> {
             let mut seen = BTreeSet::new();
             list.retain(|&(_, key, _)| seen.insert(key_order(key)));
         }
-        list.truncate(self.limits.max_critical_paths);
+        // The hold planner limits the frontier after skipping blocked pins.
         list
     }
 
@@ -1460,82 +1483,6 @@ impl<'a> Planner<'a> {
             path.push(node);
         }
         path
-    }
-
-    fn area(&self) -> Vec<Proposal> {
-        let mut cells: Vec<_> = self.view.nl.instances().collect();
-        cells.sort_unstable_by_key(|(_, i)| self.view.nl.resolve(i.name));
-        let mut out = Vec::new();
-        for (_, i) in cells {
-            let name = self.view.nl.resolve(i.name);
-            if !self.editable(name) {
-                continue;
-            }
-            let master = self
-                .view
-                .nl
-                .resolve(self.view.nl.cell(i.cell).unwrap().name);
-            let Some((family, rank)) = self.families.family(master) else {
-                continue;
-            };
-            let before = &family.variants[rank];
-            let mut outputs = i
-                .connected
-                .iter()
-                .filter(|&&p| pin_info(self.view.nl, p).direction == PinDir::Output)
-                .peekable();
-            let is_noncritical = outputs.peek().is_some()
-                && outputs.all(|&p| {
-                    let n = self.nodes[&SessionNodeKey::Pin(p)];
-                    let Some(net) = self.net_of(SessionNodeKey::Pin(p)) else {
-                        return false;
-                    };
-                    if !self.data_net(net) {
-                        return false;
-                    }
-                    // Preserve drive strength on multi-load or long-span nets so
-                    // post-route 3D coupled wire capacitance never triggers cap/slew DRVs.
-                    let sinks = self.sinks(net);
-                    if sinks.len() >= 5 {
-                        return false;
-                    }
-                    if let Some(d_pos) = self.location(SessionNodeKey::Pin(p)) {
-                        let (mut lx, mut ux, mut ly, mut uy) =
-                            (d_pos[0], d_pos[0], d_pos[1], d_pos[1]);
-                        for s in &sinks {
-                            lx = lx.min(s.at[0]);
-                            ux = ux.max(s.at[0]);
-                            ly = ly.min(s.at[1]);
-                            uy = uy.max(s.at[1]);
-                        }
-                        let span_dbu = ux.abs_diff(lx).saturating_add(uy.abs_diff(ly));
-                        let limit_dbu = self.long_wire_dbu / 2;
-                        if span_dbu >= limit_dbu {
-                            return false;
-                        }
-                    }
-                    self.view.backward.iter().all(|s| {
-                        s.pin_slack[n.index()]
-                            .iter()
-                            .map(|p| p[An::Late.index()])
-                            .filter(|x| x.is_finite())
-                            .reduce(f64::min)
-                            .is_some_and(|slack| slack > self.limits.area_margin_ns)
-                    })
-                });
-            if is_noncritical {
-                for v in family.variants[..rank].iter().filter(|v| {
-                    v.area < before.area
-                        && v.leakage.zip(before.leakage).is_none_or(|(a, b)| a <= b)
-                }) {
-                    out.extend(self.resize(name, v, Kind::Down, Target::Area));
-                }
-            }
-            if out.len() >= self.limits.max_candidates_per_pass {
-                break;
-            }
-        }
-        out
     }
 
     fn skew(&self) -> Vec<Proposal> {

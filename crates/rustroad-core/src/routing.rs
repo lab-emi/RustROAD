@@ -734,6 +734,15 @@ pub struct StraightenReroute {
     pub max_terminals: usize,
     /// Search expansions one net's re-route may use (1..=10^8).
     pub net_expansions: usize,
+    /// Skip nets below this routed via count (1..=2^20). Omission also
+    /// allows via-free staircases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_vias: Option<usize>,
+    /// Aggregate expansion allowance shared by all candidates (1..=10^8).
+    /// Counts against the normal routing limit. Omission retains per-net
+    /// limits alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_expansions: Option<usize>,
     /// Priority weight of the re-route searches (1..=16, default 1).
     #[serde(default = "one_u64")]
     pub weight: u64,
@@ -743,6 +752,10 @@ impl StraightenReroute {
         if !(1..=1 << 20).contains(&self.bend_cost)
             || !(2..=4096).contains(&self.max_terminals)
             || !(1..=100_000_000).contains(&self.net_expansions)
+            || self.min_vias.is_some_and(|v| !(1..=1 << 20).contains(&v))
+            || self
+                .total_expansions
+                .is_some_and(|v| !(1..=100_000_000).contains(&v))
             || !(1..=16).contains(&self.weight)
         {
             return Err(invalid("track router straightening re-route"));

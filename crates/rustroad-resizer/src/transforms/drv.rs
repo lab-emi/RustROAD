@@ -30,6 +30,12 @@ fn output_drive(
     steiner::select(drives, distance(at, port.at?) as f64 * rate, 1)
 }
 
+// Net pins include the driver. Isolating the output adds one input
+// and leaves all internal sinks (including protected ones) on this net.
+fn output_fits(pins: usize, design_limit: usize, cell_limit: Option<f64>) -> bool {
+    pins <= design_limit && cell_limit.is_none_or(|f| pins as f64 <= f)
+}
+
 /// An electrically overloaded branch can already meet fanout. Split it
 /// spatially. When a wide tree fills the rows, reserve a diode load on
 /// new branches without weakening the fanout check on existing nets.
@@ -82,6 +88,20 @@ impl Planner<'_> {
                 return (inst, wire);
             }
         }
+    }
+
+    fn can_add_load(&self, net: NetId, driver: PinId, removed: usize) -> bool {
+        let limit = self
+            .families
+            .family(pin_info(self.view.nl, driver).cell)
+            .and_then(|(f, i)| f.variants[i].max_fanout);
+        self.view.nl.net(net).is_ok_and(|n| {
+            output_fits(
+                n.pins.len().saturating_sub(removed),
+                self.default_max_fanout,
+                limit,
+            )
+        })
     }
 
     fn isolate_output(
@@ -178,17 +198,14 @@ impl Planner<'_> {
                 };
                 for p in &b.pin_slack[n.index()] {
                     let slack = p[An::Late.index()];
-                    // On deep trees the first sweep can see thousands of
-                    // spurious negative slacks from one overloaded source.
-                    // Restore absolute protection after electrical cleanup.
-                    let use_reserve = self.checks.drvs.is_empty()
-                        || packed_tree(self.model, self.default_max_fanout);
-                    if in_window(slack, worst)
-                        || (use_reserve
-                            && slack.is_finite()
-                            && slack < self.limits.setup_margin_ns + 0.5)
-                    {
-                        critical = true;
+                    // A distant overload can dominate the global worst.
+                    // Give absolute violations a depth bound even before
+                    // electrical cleanup, without flattening every branch.
+                    let relative = in_window(slack, worst);
+                    if relative || slack.is_finite() && slack < self.limits.setup_margin_ns + 0.5 {
+                        critical |= relative
+                            || self.checks.drvs.is_empty()
+                            || packed_tree(self.model, self.default_max_fanout);
                         load.critical = true;
                         load.violating |= slack < 0.
                             || (self.checks.drvs.is_empty() && slack < self.limits.setup_margin_ns);
@@ -221,7 +238,7 @@ impl Planner<'_> {
         let root = self.driver_location(net).unwrap_or_else(|| center(sinks));
         let mut loads = self.loads(sinks);
         let drives = self.drives(variants);
-        let rules = steiner::Policy {
+        let mut rules = steiner::Policy {
             fanout: f,
             wire_pf_per_dbu: self.stage_cap_per_dbu,
             max_depth: self.limits.max_depth,
@@ -238,8 +255,17 @@ impl Planner<'_> {
                 // the source before placing its long shared trunks.
                 || self.default_max_fanout > 8 && sinks.len() > self.default_max_fanout.pow(2),
         };
-        let Some(stages) = rules.plan(root, &loads) else {
-            return Vec::new();
+        // A wide spatial group can fit fanout while exceeding every
+        // drive's wire capacity. Repartition before falling back to
+        // downstream slew fixes. No failed plan consumes names or budget.
+        let stages = loop {
+            if let Some(tree) = rules.plan(root, &loads) {
+                break tree;
+            }
+            if rules.fanout <= 2 {
+                return Vec::new();
+            }
+            rules.fanout = rules.fanout.div_ceil(2);
         };
         let net = self.view.nl.net_label(net);
         let mut pins: Vec<_> = sinks
@@ -385,6 +411,31 @@ impl Planner<'_> {
                 && slew.get(&net).copied().unwrap_or_default()
                     > wire_slew_target(self.limits.slew_derate)
             {
+                if !self.can_add_load(net, driver, 0) {
+                    // The output repeater takes an input on the original
+                    // driver. Free its slot by collecting the interior pins
+                    // first. The legalizer and retry filter keep both edits
+                    // on this source net together.
+                    if budget < 2
+                        || sinks.len() < 2
+                        || !self.can_add_load(net, driver, sinks.len() - 1)
+                    {
+                        continue;
+                    }
+                    let Some(interior) = self.sized_buffer(&all_buffers, &sinks, at) else {
+                        continue;
+                    };
+                    let names = self.fresh_name_pair(&mut existing_nets, sequence);
+                    proposals.push(self.named_buffer(
+                        net,
+                        self.sink_pins(&sinks),
+                        cell_origin(at, &self.model.masters[&interior.name]),
+                        interior,
+                        Target::LongWire,
+                        &names,
+                    ));
+                    budget -= 1;
+                }
                 let names = self.fresh_name_pair(&mut existing_nets, sequence);
                 budget -= 1;
                 proposals.push(self.isolate_output(
@@ -679,6 +730,23 @@ impl Planner<'_> {
                 }
             }
         }
+        // A propagated input can be close to the hard transition limit
+        // even after its source is repaired. Keep the last quarter of the
+        // derating band available for changes in the following stage.
+        let mut urgent = BTreeSet::new();
+        if self.checks.drvs.is_empty() && reserve < 1. {
+            for (i, c) in self.view.corners.iter().enumerate() {
+                for row in &c.limits.rows {
+                    if row.kind == LimitKind::MaxTransition
+                        && row.limit > 0.
+                        && row.value > (0.75 + 0.25 * reserve) * row.limit
+                        && let Some(n) = self.net_of(self.view.keys[row.node.index()])
+                    {
+                        urgent.insert((i, n));
+                    }
+                }
+            }
+        }
         // If a non-editable upstream transition stays slow, its downstream
         // drivers must still be considered on the next repair pass.
         for (&key, _) in list {
@@ -690,6 +758,7 @@ impl Planner<'_> {
             }
             if key.2 == LimitKind::MaxTransition
                 && !non_slew.contains(&net)
+                && !urgent.contains(&(key.0, net))
                 && let Some(driver) = self.driver(net)
                 && let Ok(pin) = self.view.nl.pin(driver)
                 && let Ok(inst) = self.view.nl.instance(pin.inst)
@@ -834,10 +903,24 @@ impl Planner<'_> {
                 }
             }
         }
+        let chains = guarded.then(|| {
+            setup::chains::Chains::new(
+                self.view.nl,
+                self.model,
+                self.families,
+                self.limits.max_depth,
+            )
+        });
         for &(key, net) in &net_entries {
             let target = Target::Drv(key);
             let sinks = self.sinks(net);
+            let headroom = |extra| {
+                chains
+                    .as_ref()
+                    .is_none_or(|c| c.can_extend_branch(net, self.limits.max_depth, extra))
+            };
             let split_load = wide
+                && headroom(2)
                 && (3..=tree_fanout).contains(&sinks.len())
                 && self
                     .sized_buffer(
@@ -867,6 +950,7 @@ impl Planner<'_> {
                 // Upsizing a stacked gate can overload its predecessor.
                 // Isolate the source on residual wide-tree violations.
                 let isolate = guarded
+                    && headroom(1)
                     && (electrical || packed && sinks.len() == 1)
                     && wide
                     && !sinks.is_empty()
@@ -885,6 +969,9 @@ impl Planner<'_> {
                     continue;
                 }
             }
+            if !headroom(1) {
+                continue;
+            }
             // A top-level output cannot move to another net. After the first
             // wire pass, isolate a persistently overloaded output branch at
             // its driver. Re-buffering just the internal loads leaves the
@@ -896,6 +983,10 @@ impl Planner<'_> {
                 && key.2 == LimitKind::MaxTransition
                 && let Some(driver) = self.driver(net)
                 && self.model.can_rewire(driver)
+                // Port isolation leaves every internal load on the source
+                // and adds the new buffer input. If full, split the internal
+                // branch first. Count protected pins as well.
+                && self.can_add_load(net, driver, 0)
                 && self.editable(pin_info(self.view.nl, driver).instance)
                 && let Some(ports) = self.model.ports.get(&net)
                 && let Some(at) = self.driver_location(net)
@@ -1151,6 +1242,13 @@ mod tests {
         assert_eq!(wire_slew_target(1.0), 0.75);
         assert_eq!(wire_slew_target(0.81), 0.75);
         assert_eq!(wire_slew_target(0.65), 0.65);
+    }
+
+    #[test]
+    fn output_isolation_reserves_one_local_fanout_slot() {
+        assert!(!output_fits(9, 8, None));
+        assert!(output_fits(8, 8, Some(8.)));
+        assert!(!output_fits(8, 16, Some(7.)));
     }
 
     #[test]

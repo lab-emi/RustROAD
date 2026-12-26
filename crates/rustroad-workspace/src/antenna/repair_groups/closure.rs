@@ -23,6 +23,10 @@ mod diodes;
 mod headroom;
 
 const CHECK_GROUP: usize = 1024;
+// Closure charges both native checks and the routed input of each
+// repair. A full-chip input alone can exceed the geometry-only default.
+// Keep the per-trial ceiling independent of the aggregate work budget.
+const MAX_CLOSURE_WORK: usize = 1_000_000_000;
 // Match the admitted routed-ID count in Session::open. Individual checks
 // still process at most CHECK_GROUP nets under the aggregate work limit.
 const MAX_NETS: usize = 1_000_000;
@@ -66,7 +70,10 @@ impl Default for CloseAntennaRequest {
             max_rounds: 3,
             enable_via_offsets: false,
             drv_headroom: None,
-            resources: ResourceLimits::default(),
+            resources: ResourceLimits {
+                max_work: MAX_CLOSURE_WORK,
+                ..ResourceLimits::default()
+            },
         }
     }
 }
@@ -166,7 +173,7 @@ fn budget(request: &CloseAntennaRequest) -> Result<AntennaRequest> {
         || !(1..=hard.max_candidates).contains(&r.max_candidates)
         || !(1..=hard.max_anchors).contains(&r.max_anchors)
         || !(1..=hard.max_bin_entries).contains(&r.max_bin_entries)
-        || !(1..=hard.max_work).contains(&r.max_work)
+        || !(1..=MAX_CLOSURE_WORK).contains(&r.max_work)
     {
         return Err(Error::Budget(
             "ANTENNA_CLOSURE: rounds or resource limits".into(),
@@ -178,7 +185,7 @@ fn budget(request: &CloseAntennaRequest) -> Result<AntennaRequest> {
         max_total_shapes: defaults.max_total_shapes.min(r.max_shapes),
         max_union_cells: defaults.max_union_cells.min(r.max_region_items),
         max_pair_checks: defaults.max_pair_checks.min(r.max_work),
-        max_work: defaults.max_work.min(r.max_work),
+        max_work: r.max_work,
         ..defaults
     };
     check_budgets(&antenna)?;
@@ -1212,4 +1219,16 @@ pub fn close_antenna(
             "incremental_lef_rc_and_fanout"
         },
     })
+}
+
+#[test]
+fn closure_respects_explicit_work_and_retains_the_antenna_margin() {
+    let mut request = CloseAntennaRequest::default();
+    let limits = budget(&request).unwrap();
+    assert_eq!(limits.max_work, MAX_CLOSURE_WORK);
+    assert_eq!(limits.safety_margin, 0.10);
+    request.resources.max_work = 1234;
+    assert_eq!(budget(&request).unwrap().max_work, 1234);
+    request.resources.max_work = MAX_CLOSURE_WORK + 1;
+    assert!(budget(&request).is_err());
 }

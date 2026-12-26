@@ -84,7 +84,11 @@ pub fn supply_keepouts(
 }
 
 pub fn read_base(path: &Path, base: &str, limits: &Limits) -> Result<Snapshot> {
-    let lock = crate::lock(path, false, false)?;
+    checked_base(path, base, limits, false)
+}
+
+fn checked_base(path: &Path, base: &str, limits: &Limits, exclusive: bool) -> Result<Snapshot> {
+    let lock = crate::lock(path, false, exclusive)?;
     crate::check_base(base, &crate::head(path)?)?;
     let snapshot = crate::load(path, lock, limits)?;
     if snapshot.metadata.stage != Stage::Placed || snapshot.metadata.physical.is_none() {
@@ -93,6 +97,30 @@ pub fn read_base(path: &Path, base: &str, limits: &Limits) -> Result<Snapshot> {
         ));
     }
     Ok(snapshot)
+}
+
+/// A resize keeps one validated revision under the writer lock from
+/// import through timing and publication. Dropping it aborts the edit.
+pub struct ResizeSession<'a> {
+    path: &'a Path,
+    base: &'a str,
+    limits: &'a Limits,
+    snapshot: Snapshot,
+}
+
+impl<'a> ResizeSession<'a> {
+    pub fn begin(path: &'a Path, base: &'a str, limits: &'a Limits) -> Result<Self> {
+        Ok(Self {
+            path,
+            base,
+            limits,
+            snapshot: checked_base(path, base, limits, true)?,
+        })
+    }
+
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
 }
 
 pub struct Catalog {
@@ -206,9 +234,31 @@ pub fn commit_with_detail(
     passes: usize,
     retime: impl FnOnce(&Design, &PhysicalBundle, &[Placed]) -> Result<()>,
 ) -> Result<crate::Summary> {
-    let lock = crate::lock(path, false, true)?;
+    commit_session(
+        ResizeSession::begin(path, base, limits)?,
+        changes,
+        connection_limits,
+        passes,
+        retime,
+    )
+}
+
+/// Consume the same locked input, without reopening or decoding it again.
+/// Base identity and all checks on the rebuilt design precede publication.
+pub fn commit_session(
+    session: ResizeSession<'_>,
+    changes: Option<Changes>,
+    connection_limits: &ConnectivityLimits,
+    passes: usize,
+    retime: impl FnOnce(&Design, &PhysicalBundle, &[Placed]) -> Result<()>,
+) -> Result<crate::Summary> {
+    let ResizeSession {
+        path,
+        base,
+        limits,
+        snapshot,
+    } = session;
     crate::check_base(base, &crate::head(path)?)?;
-    let snapshot = crate::load(path, lock, limits)?;
     let mut records: Vec<Placed> = snapshot.records().collect();
     let (_lock, mut metadata) = snapshot.into_metadata();
     let bundle = metadata
@@ -354,8 +404,12 @@ pub fn commit_with_detail(
             physical::relink(bundle)?;
         }
         design.validate(limits)?;
-        rustroad_core::validate_placement(design, &records, limits)?;
-        pdk::validate_bundle(bundle, design, connection_limits)?;
+        let (placement, connectivity) = rayon::join(
+            || rustroad_core::validate_placement(design, &records, limits),
+            || pdk::validate_bundle(bundle, design, connection_limits),
+        );
+        placement?;
+        connectivity?;
         if passes > 0 {
             retime(design, bundle, &records)?;
         }

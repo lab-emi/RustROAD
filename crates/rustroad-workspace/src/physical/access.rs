@@ -328,7 +328,7 @@ impl Detail<'_> {
             .placer
             .as_ref()
             .unwrap();
-        let opts = DetailOptions {
+        let mut opts = DetailOptions {
             mirrored: &mut mirrored,
             symmetry_y: &symmetry,
             anchors,
@@ -399,7 +399,57 @@ impl Detail<'_> {
                 .and_then(|i| i.window(at, bounds[id][o.index()]))
                 .map(|w| (id, o, w))
         };
+        // With anchors the core changes positions only, never pin offsets
+        // or mirror flags. Collect a tentative sweep on scratch positions,
+        // then certify every requested access against the immutable model.
+        // On any miss replay in order, charging both sweeps and reusing only
+        // exact, successful probes. Speculative errors cannot decide a move.
+        use rayon::prelude::*;
         let mut cache = HashMap::new();
+        let mut work = 0;
+        let mut certified = false;
+        if anchors.is_some() && passes > 0 {
+            let mut candidate = result.positions.clone();
+            let mut requests = Vec::new();
+            let mut complete = true;
+            work = physical_detail(
+                problem,
+                &mut candidate,
+                DetailOptions {
+                    mirrored: opts.mirrored,
+                    ..opts
+                },
+                |c, at, mirror| {
+                    if requests.len() == 65_536 {
+                        complete = false;
+                        return Ok(false);
+                    }
+                    requests.push(locate(c, at, mirror)?);
+                    Ok(true)
+                },
+            )?;
+            let replies = requests
+                .par_iter()
+                .with_min_len(8)
+                .map(|&(id, o, at)| {
+                    let pins = &self.access.classes[id][o.index()];
+                    pins.is_empty() || matches!(probe(pins, at), Ok(true))
+                })
+                .collect::<Vec<_>>();
+            for (key, ok) in requests.into_iter().zip(replies) {
+                if ok {
+                    cache.insert(key, true);
+                } else {
+                    complete = false;
+                }
+            }
+            if complete {
+                result.positions = candidate;
+                certified = true;
+            } else {
+                opts.max_work -= work;
+            }
+        }
         let mut allowed = |c: usize, at: [i64; 2], mirror: bool| {
             let key @ (id, o, _) = locate(c, at, mirror)?;
             let pins = &self.access.classes[id][o.index()];
@@ -425,12 +475,13 @@ impl Detail<'_> {
             }
             Ok(ok)
         };
-        let work = physical_detail(problem, &mut result.positions, opts, &mut allowed)?;
+        if !certified {
+            work += physical_detail(problem, &mut result.positions, opts, &mut allowed)?;
+        }
         // The placement is now immutable. Speculate only on independent
         // pin escapes in bounded chunks. Consume answers in instance order,
         // rechecking the caches before observing even a speculative error.
         // Earlier positions may have established a translation certificate.
-        use rayon::prelude::*;
         let mut blocked = 0;
         for (start, chunk) in result.positions.chunks(1024).enumerate() {
             let check = |(offset, &at): (usize, &[i64; 2])| -> rustroad_core::Result<_> {
