@@ -338,7 +338,8 @@ pub(super) fn repair(
     let mut consecutive = 2_usize;
     // A rejected batch consumes a trial but no legalization iteration.
     let mut previous_wns = worst(checks).map_or(0., |(_, w)| w);
-    let (mut sweep, mut start, mut attempts) = (0, 0, 0);
+    let initial = transforms.setup.accepted;
+    let (mut sweep, mut start, mut attempts) = (0, initial, 0);
     let mut budget = limits.max_iterations;
     loop {
         let accepted = transforms.setup.accepted;
@@ -485,7 +486,7 @@ pub(super) fn repair(
             }
         }
     }
-    Ok(transforms.setup.accepted > 0)
+    Ok(transforms.setup.accepted > initial)
 }
 
 #[cfg(test)]

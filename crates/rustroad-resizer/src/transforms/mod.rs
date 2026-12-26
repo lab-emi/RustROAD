@@ -26,6 +26,7 @@ mod area;
 mod depth;
 mod drv;
 mod hold;
+mod power;
 mod setup;
 mod steiner;
 
@@ -188,7 +189,21 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
         long_wire_dbu
     };
     let mut cleanup = true;
-    for (pass, enabled) in repair_passes(operations) {
+    let passes = repair_passes(operations);
+    let followup = [
+        (Pass::Setup, true),
+        (Pass::Drv, operations.repair_drv),
+        (Pass::Hold, operations.repair_hold),
+        (Pass::Drv, operations.repair_drv && operations.repair_hold),
+    ];
+    for (index, (pass, enabled)) in passes.into_iter().chain(followup).enumerate() {
+        if index == passes.len()
+            && !(operations.recover_area
+                && operations.repair_setup
+                && area::revisit_setup(&checks, limits, transforms.setup.accepted))
+        {
+            break;
+        }
         if !enabled || (pass == Pass::Drv && !cleanup) {
             continue;
         }
@@ -196,15 +211,28 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
         // marginal paths and their electrical guard cells intact.
         if pass == Pass::Area
             && operations.repair_setup
-            && checks.corners.iter().any(|c| {
-                c.worst_setup_slack_ns
-                    .is_some_and(|s| s < 2. * limits.setup_margin_ns)
-            })
+            && (transforms.setup.accepted > limits.max_iterations
+                || checks
+                    .corners
+                    .iter()
+                    .any(|c| c.worst_setup_slack_ns.is_none_or(|s| s <= 0.)))
         {
             continue;
         }
         if pass == Pass::Setup {
             setup_pending = false;
+            let followup_limits;
+            let limits = if index < passes.len() {
+                limits
+            } else {
+                followup_limits = ResizerLimits {
+                    max_iterations: limits.max_iterations.div_ceil(4),
+                    setup_margin_ns: limits.setup_margin_ns * 0.5,
+                    ..limits.clone()
+                };
+                &followup_limits
+            };
+            let prior = (transforms.setup.accepted, transforms.setup.forward_nodes);
             cleanup = setup::repair(
                 &mut timing,
                 &mut checks,
@@ -223,13 +251,19 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                 &mut legalization,
             )?;
             changed |= cleanup;
-            forward_nodes = forward_nodes.saturating_add(transforms.setup.forward_nodes);
-            iterations += transforms.setup.accepted;
+            forward_nodes = forward_nodes.saturating_add(transforms.setup.forward_nodes - prior.1);
+            iterations += transforms.setup.accepted - prior.0;
             continue;
         }
         // The first DRV sweep splits fanout. The preventive sweep then
         // sizes every coupled wire before iterating remaining demand.
         let mut attempts = hold::Attempts::default();
+        let guarded = pass == Pass::Area
+            && operations.repair_setup
+            && checks.corners.iter().any(|c| {
+                c.worst_setup_slack_ns
+                    .is_some_and(|s| s < 2. * limits.setup_margin_ns)
+            });
         let mut blocked_area = BTreeMap::new();
         let mut area_reserve = area::Reserve::default();
         let mut chains = (pass == Pass::Hold).then(|| {
@@ -301,7 +335,7 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                             .collect(),
                         Pass::Area => {
                             area_reserve = area::Reserve::new(&plan);
-                            plan.area_batches(&blocked_area)
+                            plan.area_batches(&blocked_area, guarded)
                         }
                         _ => Vec::new(),
                     }
@@ -520,7 +554,7 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                             transforms.slew_rollbacks += usize::from(repairs_slew);
                             if pass == Pass::Area
                                 && retry.is_none()
-                                && batch_idx == 1
+                                && (batch_idx == 1 || (guarded && batch_idx < 4))
                                 && batch.proposals.len() > 1
                             {
                                 // Retry the most urgent area edits first.
@@ -574,6 +608,10 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                     batch_accepted = true;
                     accepted = true;
                     changed = true;
+                    break;
+                }
+                if guarded {
+                    iterations += usize::from(batch_accepted);
                     break;
                 }
                 if pass == Pass::Area && !batch_accepted && !blocked_area.is_empty() {
@@ -730,6 +768,51 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                 break;
             }
             iterations += 1;
+        }
+    }
+    if !model.activity.is_empty() && has_work(Pass::Area, &checks, limits.hold_margin_ns) {
+        let plan = Planner::new(
+            timing.view(),
+            &checks,
+            &model,
+            &legal,
+            &families,
+            limits,
+            long_wire_dbu,
+            Default::default(),
+            false,
+            default_max_fanout,
+            rates.stage_cap_per_dbu(),
+        );
+        let mut edits = plan.power_swaps();
+        let estimate = Estimate {
+            model: &model,
+            legal: &legal,
+            rates: &rates,
+        };
+        while !edits.is_empty() {
+            if timing.try_batch(
+                &estimate,
+                &mut rc,
+                &edits,
+                None,
+                &mut checks,
+                |_| true,
+                None,
+                |_, before, trial, _| {
+                    trial.inspect(before, limits.slew_derate, false, |before, after, fixed| {
+                        power::safe(before, after, limits, fixed)
+                    })
+                },
+            )? {
+                transforms.pins_swapped += edits.len();
+                forward_nodes = forward_nodes.saturating_add(timing.forward_nodes());
+                changed = true;
+                iterations += 1;
+                break;
+            }
+            transforms.rollbacks += 1;
+            edits.truncate(edits.len() / 2);
         }
     }
     if legalization.placements != 0 {

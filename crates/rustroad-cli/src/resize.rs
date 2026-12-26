@@ -58,6 +58,9 @@ pub(crate) struct Args {
     repair_hold: bool,
     #[arg(long)]
     recover_area: bool,
+    /// Flat JSON mapping net names to transitions per cycle. Enables pre-route area recovery.
+    #[arg(long)]
+    activity: Option<PathBuf>,
     #[arg(long)]
     useful_skew: bool,
     #[arg(long, default_value_t = 20)]
@@ -99,6 +102,20 @@ fn library(arg: &str) -> Result<(String, PathBuf), String> {
     Ok((corner.to_owned(), PathBuf::from(path)))
 }
 
+fn read_activity(path: &Path) -> Result<rustroad_resizer::Activity, String> {
+    use std::io::Read;
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    let error = |e: String| format!("--activity '{}': {e}", path.display());
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| error(e.to_string()))?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(error("file exceeds 64 MiB".into()));
+    }
+    serde_json::from_slice(&bytes).map_err(|e| error(e.to_string()))
+}
+
 impl Args {
     pub(crate) fn run(
         self,
@@ -129,7 +146,7 @@ impl Args {
         for (corner, path) in self.libraries {
             liberty.entry(corner).or_default().push(path);
         }
-        let operations = if self.repair_drv
+        let mut operations = if self.repair_drv
             || self.repair_setup
             || self.repair_hold
             || self.recover_area
@@ -145,10 +162,13 @@ impl Args {
         } else {
             Operations::default()
         };
+        let activity = self.activity.as_deref().map(read_activity).transpose()?;
+        operations.recover_area |= activity.is_some();
         let report = rustroad_resizer::resize_with_device(
             workspace,
             &Request {
                 base_rev,
+                activity,
                 dont_use: self.dont_use,
                 liberty,
                 sdc: self.sdc,

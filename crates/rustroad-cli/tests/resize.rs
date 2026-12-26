@@ -1037,3 +1037,93 @@ fn resize_preserves_an_analog_inout_with_digital_endpoints() {
             .any(|line| line.starts_with("- pad (") && line.contains("USE ANALOG"))
     );
 }
+
+#[test]
+fn activity_rejects_malformed_rates_before_opening_a_workspace() {
+    let scratch = Scratch::new("activity-invalid");
+    for invalid in [
+        "{}",
+        "[]",
+        r#"{"x": -0.5}"#,
+        r#"{"x": 1e7}"#,
+        r#"{"x": "1"}"#,
+        r#"{"a b": 0.1}"#,
+        r#"{"":0}"#,
+        r#"{"a":1,"a":2}"#,
+        r#"{"a":1} []"#,
+    ] {
+        let path = scratch.file("activity.json", invalid);
+        let result = cli(&scratch.0.join("missing"))
+            .args([
+                "resize",
+                "--base-rev",
+                "rev2",
+                "--lib",
+                "tt=missing.lib",
+                "--sdc",
+                "missing.sdc",
+                "--activity",
+            ])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let message = format!(
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            message.contains("--activity") && message.contains("activity.json"),
+            "{invalid} {message}"
+        );
+    }
+}
+
+#[test]
+fn activity_swaps_only_equivalent_annotated_inputs() {
+    let Some(pdk) = pdk(Process::Ihp) else {
+        eprintln!("IHP unavailable, skipping measured pin load test");
+        return;
+    };
+    let scratch = Scratch::new("activity");
+    let rtl = format!(
+        "module chip(input a,b,output y,z);\n{} u0 (.A(a),.B(b),.Y(y));\n{} u1 (.A(b),.B(a),.Y(z));\nendmodule\n",
+        pdk.nand, pdk.nand
+    );
+    let sdc = scratch.file(
+        "timing.sdc",
+        concat!(
+            "create_clock -name core -period 10\n",
+            "set_input_delay -clock core 0.02 [get_ports {a b}]\n",
+            "set_output_delay -clock core 0.02 [get_ports {y z}]\n",
+            "set_input_transition 0.025 [get_ports {a b}]\n"
+        ),
+    );
+    let run = |tag: &str, rates: Option<&str>| {
+        let ws = import_and_place(&scratch, &pdk, tag, rtl.clone(), None);
+        let mut cmd = resize_cmd(&ws, &pdk, &sdc, "rev2");
+        if let Some(text) = rates {
+            cmd.arg("--activity").arg(scratch.file("rates.json", text));
+        }
+        let report: Value = serde_json::from_str(&execute(&mut cmd)).unwrap();
+        assert_eq!(report["transforms"]["slew_rollbacks"], 0);
+        (report, execute(cli(&ws).arg("export-verilog")))
+    };
+    let (base, original) = run("default", None);
+    assert!(base["transforms"].get("activity").is_none());
+    let (partial, unchanged) = run("partial", Some(r#"{"a":1}"#));
+    assert_eq!(partial["transforms"]["activity"]["swaps"], 0);
+    assert_eq!(unchanged, original);
+    let (full, swapped) = run("full", Some(r#"{"a":1.25,"b":0,"other[0]":1}"#));
+    let activity = &full["transforms"]["activity"];
+    assert_eq!(activity["supplied_names"], 3);
+    assert_eq!(activity["matched_names"], 2);
+    assert_eq!(activity["swaps"], 1, "{full}");
+    assert_ne!(swapped, original);
+    for corner in full["after"].as_array().unwrap() {
+        assert_eq!(corner["setup_violations"], 0);
+        assert_eq!(corner["hold_violations"], 0);
+        assert_eq!(corner["drvs"], json!({"slew":0,"cap":0,"fanout":0}));
+    }
+}

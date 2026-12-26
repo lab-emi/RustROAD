@@ -2,6 +2,12 @@
 //! Recover surplus area after the final electrical pass.
 use super::*;
 
+// Downsize and pin assignment can both affect a branched route. Preserve
+// its full transition reserve when doing both in an annotated run.
+fn may_relax_load(annotated: bool, sinks: usize) -> bool {
+    !annotated || sinks == 1
+}
+
 // The routed wire can pick up coupling and detours. For wire-dominated
 // loads (at least 60% wire), a third more wire capacitance can add 20%
 // or more to total load. Keep the entire transition margin on those nets.
@@ -38,7 +44,9 @@ impl Reserve {
             let loads = plan.loads(&sinks);
             let pin_pf = loads.iter().map(|l| l.pin_pf).sum::<f64>();
             let total_pf = steiner::load_pf(at, &loads, plan.stage_cap_per_dbu);
-            if can_release_margin(pin_pf, total_pf) {
+            if may_relax_load(!plan.model.activity.is_empty(), sinks.len())
+                && can_release_margin(pin_pf, total_pf)
+            {
                 compact.insert(net);
             }
         }
@@ -73,12 +81,42 @@ impl Reserve {
     }
 }
 
+/// A short final setup sweep is useful only when the regular pass ran
+/// out of budget with less than half the requested guard. Never spend the
+/// extra sweeps needed for negative-slack repair on area recovery.
+pub(super) fn revisit_setup(checks: &Checks, limits: &ResizerLimits, accepted: usize) -> bool {
+    accepted == limits.max_iterations
+        && checks.drvs.is_empty()
+        && checks.corners.iter().all(|c| c.setup_violations == 0)
+        && checks.corners.iter().any(|c| {
+            c.worst_setup_slack_ns
+                .is_some_and(|s| s < limits.setup_margin_ns * 0.5)
+        })
+}
+
+struct Candidate {
+    switching: f64,
+    headroom: f64,
+    area: f64,
+    leakage: f64,
+    instance: String,
+    proposal: Proposal,
+}
+
 impl Planner<'_> {
     pub(super) fn area_batches(
         &self,
         blocked: &BTreeMap<String, BTreeSet<String>>,
+        guarded: bool,
     ) -> Vec<ProposalBatch> {
-        let mut candidates: Vec<(f64, f64, String, Proposal)> = Vec::new();
+        let mut candidates = Vec::new();
+        let slack_floor = if guarded {
+            self.limits
+                .area_margin_ns
+                .max(2. * self.limits.setup_margin_ns)
+        } else {
+            self.limits.area_margin_ns
+        };
         for (_, i) in self.view.nl.instances() {
             let name = self.view.nl.resolve(i.name);
             if !self.editable(name) {
@@ -91,6 +129,9 @@ impl Planner<'_> {
             let Some((family, rank)) = self.families.family(master) else {
                 continue;
             };
+            if guarded && (family.sequential || rank == 0) {
+                continue;
+            }
             let before = &family.variants[rank];
             let mut outputs = i
                 .connected
@@ -127,7 +168,7 @@ impl Planner<'_> {
                             .map(|p| p[An::Late.index()])
                             .filter(|x| x.is_finite())
                             .reduce(f64::min)
-                            .is_some_and(|slack| slack > self.limits.area_margin_ns)
+                            .is_some_and(|slack| slack > slack_floor)
                     })
                 });
             if !is_noncritical {
@@ -141,8 +182,9 @@ impl Planner<'_> {
                         .is_some_and(|cells| cells.contains(&v.name))
                 })
                 .filter(|v| {
-                    v.max_cap
-                        .is_none_or(|cap| cap * self.limits.slew_derate > required_pf)
+                    (!guarded || self.families.capacity(v) > required_pf)
+                        && v.max_cap
+                            .is_none_or(|cap| cap * self.limits.slew_derate > required_pf)
                 })
                 .filter(|v| {
                     (v.area < before.area - EPSILON
@@ -172,22 +214,42 @@ impl Planner<'_> {
                     .leakage
                     .zip(v.leakage)
                     .map_or(0.0, |(b, a)| (b - a).max(0.0));
-                candidates.push((area_gain, leak_gain, name.to_owned(), prop));
+                // On marginal designs prefer cells with the greatest
+                // characterized drive reserve after downsizing. The full
+                // corner checks still decide whether the batch commits.
+                let headroom = if guarded {
+                    self.families.capacity(v) / required_pf.max(EPSILON)
+                } else {
+                    0.
+                };
+                candidates.push(Candidate {
+                    switching: self.downsize_gain(&i.connected, &v.name),
+                    headroom,
+                    area: area_gain,
+                    leakage: leak_gain,
+                    instance: name.to_owned(),
+                    proposal: prop,
+                });
             }
         }
         candidates.sort_by(|a, b| {
-            b.0.total_cmp(&a.0)
-                .then(b.1.total_cmp(&a.1))
-                .then(a.2.cmp(&b.2))
+            b.switching
+                .total_cmp(&a.switching)
+                .then(b.headroom.total_cmp(&a.headroom))
+                .then(b.area.total_cmp(&a.area))
+                .then(b.leakage.total_cmp(&a.leakage))
+                .then(a.instance.cmp(&b.instance))
         });
         if candidates.is_empty() {
             return Vec::new();
         }
-        let batch_size = 256.min(candidates.len());
-        let proposals: Vec<Proposal> = candidates
+        // A guarded sweep tries one batch with bounded backoff. The
+        // ordinary sweep can repeatedly refill the smaller batch.
+        let batch_size = if guarded { 512 } else { 256 };
+        let proposals = candidates
             .into_iter()
             .take(batch_size)
-            .map(|(_, _, _, p)| p)
+            .map(|c| c.proposal)
             .collect();
         vec![ProposalBatch {
             proposals,
@@ -317,6 +379,47 @@ pub(super) fn retry_area(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_exhausted_setup_with_a_partial_margin_gets_an_extra_sweep() {
+        let limits = ResizerLimits {
+            max_iterations: 8,
+            setup_margin_ns: 0.4,
+            ..Default::default()
+        };
+        let row = |slack: f64| CornerMetrics {
+            corner: "ss".into(),
+            wns_ns: Some(slack.min(0.)),
+            tns_ns: slack.min(0.),
+            worst_setup_slack_ns: Some(slack),
+            worst_hold_slack_ns: Some(0.2),
+            setup_violations: u32::from(slack < 0.),
+            hold_violations: 0,
+            drvs: Default::default(),
+        };
+        let check = |slack, accepted| {
+            revisit_setup(
+                &Checks {
+                    corners: vec![row(0.8), row(slack)],
+                    ..Default::default()
+                },
+                &limits,
+                accepted,
+            )
+        };
+        assert!(check(0.1, 8));
+        assert!(!check(0.1, 7));
+        assert!(!check(0.1, 9));
+        assert!(!check(0.2, 8));
+        assert!(!check(-0.02, 8));
+    }
+
+    #[test]
+    fn only_point_to_point_loads_may_spend_margin_during_activity_recovery() {
+        assert!(may_relax_load(false, 2));
+        assert!(may_relax_load(true, 1));
+        assert!(!may_relax_load(true, 2));
+    }
 
     #[test]
     fn only_a_small_wire_share_can_release_half_the_transition_margin() {

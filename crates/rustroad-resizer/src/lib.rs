@@ -2,6 +2,8 @@
 //! In-memory physical timing optimization of immutable RustROAD revisions.
 #![deny(unsafe_code)]
 
+mod activity;
+pub use activity::{Activity, ActivityReport};
 pub mod family;
 mod legalize;
 mod model;
@@ -179,6 +181,7 @@ impl ResizerLimits {
 
 #[derive(Debug)]
 pub struct Request {
+    pub activity: Option<Activity>,
     pub base_rev: String,
     /// Additional PDK exclusions (exact cell names or whole-name globs).
     pub dont_use: Vec<String>,
@@ -212,6 +215,8 @@ pub struct CornerMetrics {
 
 #[derive(Debug, Default, Serialize)]
 pub struct TransformCounts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<ActivityReport>,
     pub upsized: usize,
     pub downsized: usize,
     pub cloned: usize,
@@ -319,6 +324,11 @@ pub fn resize_with_device(
 ) -> Result<Report> {
     let start = Instant::now();
     request.limits.validate()?;
+    if request.activity.is_some() && (!request.operations.recover_area || request.phase.routed()) {
+        return Err(Error::Invalid(
+            "--activity requires pre-route area recovery".into(),
+        ));
+    }
     let dont_use = rustroad_core::dont_use::DontUse::new(&request.dont_use)?;
     if request.rc_profile.is_some() && request.wire_rates.is_some() {
         return Err(Error::Invalid(
@@ -419,7 +429,12 @@ pub fn resize_with_device(
         }
         Ok(true)
     };
-    let (model, netlist) = model::Model::from_bundle(bundle, masters)?;
+    let (mut model, netlist) = model::Model::from_bundle(bundle, masters)?;
+    let activity = request
+        .activity
+        .as_ref()
+        .map(|a| a.bind(&mut model))
+        .transpose()?;
     let rc = rc::RcTable::new(&model, &netlist, &legal, request.phase, &rates)?;
     let routed_nets_used = rc.routed_nets;
     let has_routes = bundle.routing.is_some();
@@ -455,6 +470,10 @@ pub fn resize_with_device(
         long_wire_dbu,
         device,
     })?;
+    out.transforms.activity = activity.map(|mut report| {
+        report.swaps = out.transforms.pins_swapped - out.transforms.setup.swapped;
+        report
+    });
     let routing_invalidated = out.changes.is_some() && has_routes;
     drop(checker);
     drop(access_model);
