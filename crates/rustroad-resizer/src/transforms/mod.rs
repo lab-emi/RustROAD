@@ -257,6 +257,7 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                 let remaining_cells = limits
                     .max_new_cells
                     .saturating_sub(transforms.buffers_inserted + transforms.cloned);
+                let mut wire_upgrades = Vec::new();
                 let mut batches = {
                     let view = timing.view();
                     let plan = Planner::new(
@@ -279,7 +280,12 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                             long_wire_checked && !rates.zero(),
                         ),
                         Pass::LongWire => plan
-                            .long_wire_guard_batch(&mut sequence, remaining_cells, rates.units())
+                            .long_wire_guard_batch(
+                                &mut sequence,
+                                remaining_cells,
+                                rates.units(),
+                                &mut wire_upgrades,
+                            )
                             .into_iter()
                             .collect(),
                         Pass::Hold => plan
@@ -328,14 +334,21 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                         undo: batch_undo,
                         placed: placed_edits,
                         kept,
-                    } = legalize_batch(
-                        &mut legal,
-                        &model.masters,
+                    } = place_with_driver_fallbacks(
                         batch.proposals,
-                        &mut legalization,
-                        access,
-                        &families,
-                        (pass == Pass::Drv && checks.drvs.is_empty()).then_some(preventive_detour),
+                        std::mem::take(&mut wire_upgrades),
+                        |edits| {
+                            legalize_batch(
+                                &mut legal,
+                                &model.masters,
+                                edits,
+                                &mut legalization,
+                                access,
+                                &families,
+                                (pass == Pass::Drv && checks.drvs.is_empty())
+                                    .then_some(preventive_detour),
+                            )
+                        },
                     )?;
                     for target in hold_targets {
                         if !kept.iter().any(|p| p.target == target) {
@@ -765,6 +778,36 @@ struct BatchPlacement {
     undo: Vec<(String, Option<crate::legalize::CellPosition>)>,
     placed: Vec<(String, crate::legalize::PlacementEdit, bool)>,
     kept: Vec<Proposal>,
+}
+
+// Keep the preferred buffers and all placement decisions in their original
+// order. Retry only rejected buffer instances, after all variants have failed.
+// Both sets of edits share a single STA transaction and rollback journal.
+fn place_with_driver_fallbacks(
+    proposals: Vec<Proposal>,
+    alternatives: Vec<(String, Proposal)>,
+    mut place: impl FnMut(Vec<Proposal>) -> Result<BatchPlacement>,
+) -> Result<BatchPlacement> {
+    let mut batch = place(proposals)?;
+    if alternatives.is_empty() {
+        return Ok(batch);
+    }
+    let placed: BTreeSet<_> = batch
+        .placed
+        .iter()
+        .map(|(name, _, _)| name.as_str())
+        .collect();
+    let retry: Vec<_> = alternatives
+        .into_iter()
+        .filter_map(|(name, driver)| (!placed.contains(name.as_str())).then_some(driver))
+        .collect();
+    if !retry.is_empty() {
+        let extra = place(retry)?;
+        batch.undo.extend(extra.undo);
+        batch.placed.extend(extra.placed);
+        batch.kept.extend(extra.kept);
+    }
+    Ok(batch)
 }
 
 // A tree is emitted in bottom-up order. Every edit for that tree moves
@@ -1862,6 +1905,70 @@ mod tests {
         let serial = run(1);
         assert_eq!(serial, run(4));
         assert_eq!(serial, run(12));
+    }
+
+    #[test]
+    fn only_a_rejected_wire_buffer_retries_its_driver() {
+        for (buffer, expected) in [("wide", "existing"), ("small", "repeater")] {
+            let (mut legal, master) = crate::legalize::tests::fixture();
+            let original = legal.position("existing").unwrap().0;
+            let mut wide = master.clone();
+            wide.size[0] = 100_000;
+            let masters = BTreeMap::from([("small".into(), master), ("wide".into(), wide)]);
+            let insert = Proposal {
+                kind: Kind::Buffer,
+                edit: Edit::InsertBuffer {
+                    net: "data".into(),
+                    cell: buffer.into(),
+                    instance: "repeater".into(),
+                    net_out: "branch".into(),
+                    sinks: vec![],
+                },
+                place: Some(PlaceAt {
+                    instance: "repeater".into(),
+                    master: buffer.into(),
+                    anchor: [6_000, 0],
+                }),
+                target: Target::LongWire,
+            };
+            let upgrade = Proposal {
+                kind: Kind::Up,
+                edit: Edit::Resize {
+                    instance: "existing".into(),
+                    cell: "small".into(),
+                },
+                place: Some(PlaceAt {
+                    instance: "existing".into(),
+                    master: "small".into(),
+                    anchor: [original.x, original.y],
+                }),
+                target: Target::LongWire,
+            };
+            let mut stats = LegalizationStats::default();
+            let batch = place_with_driver_fallbacks(
+                vec![insert],
+                vec![("repeater".into(), upgrade)],
+                |edits| {
+                    legalize_batch(
+                        &mut legal,
+                        &masters,
+                        edits,
+                        &mut stats,
+                        &|_, _, _| Ok(true),
+                        &Families::default(),
+                        None,
+                    )
+                },
+            )
+            .unwrap();
+            assert_eq!(batch.kept.len(), 1);
+            assert_eq!(batch.placed.len(), 1);
+            assert_eq!(batch.placed[0].0, expected);
+            assert_eq!(stats.rejected, usize::from(buffer == "wide"));
+            legal.rollback_apply(batch.undo);
+            assert!(legal.position("repeater").is_none());
+            assert_eq!(legal.position("existing").unwrap().0.x, original.x);
+        }
     }
 
     #[test]

@@ -413,6 +413,53 @@ pub(super) fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ihp_top_metal_fills_strap_corridors_on_the_manufacturing_grid() {
+        let rules: Rules = serde_json::from_str(include_str!(
+            "../../../../fixtures/pdk/ihp-metal-fill-rules.json"
+        ))
+        .unwrap();
+        let limits = ResourceLimits::default();
+        let pitch = 17_760;
+        let die = [0, 0, 12 * pitch, 12 * pitch];
+        let straps: Vec<_> = (0..12)
+            .map(|i| Shape::Rect([i * pitch, 0, i * pitch + 2_200, die[3]]))
+            .collect();
+        for name in ["TopMetal1", "TopMetal2"] {
+            let mut rule = rules
+                .layers
+                .iter()
+                .find(|r| r.name == name)
+                .unwrap()
+                .clone();
+            rule.validate(1000, 1000, &limits).unwrap();
+            let obstacles: Vec<_> = straps.iter().map(|s| (s, rule.same_layer_halo)).collect();
+            let (tiles, report) =
+                fill_layer(&rule, die, &straps, &obstacles, BelowTarget::Emit, &limits).unwrap();
+            assert!(!report.below_geometric_target, "{report:?}");
+            assert!(report.geometric_coverage_pct >= 25.0, "{report:?}");
+            for (i, &tile) in tiles.iter().enumerate() {
+                assert!(tile.iter().all(|v| v % 5 == 0));
+                for axis in 0..2 {
+                    assert!((5_000..=10_000).contains(&(tile[axis + 2] - tile[axis])));
+                }
+                let keepout = expanded(tile, 3_100);
+                assert_eq!(intersection(keepout, die), Some(keepout));
+                assert!(
+                    straps
+                        .iter()
+                        .all(|s| intersection(keepout, s.bounding_box()).is_none())
+                );
+                assert!(
+                    tiles[..i]
+                        .iter()
+                        .all(|&b| intersection(keepout, b).is_none())
+                );
+            }
+        }
+    }
+
     #[test]
     fn clipped_windows_count_the_union_of_drawing_and_local_tiles() {
         let window: Window =

@@ -36,6 +36,25 @@ fn output_fits(pins: usize, design_limit: usize, cell_limit: Option<f64>) -> boo
     pins <= design_limit && cell_limit.is_none_or(|f| pins as f64 <= f)
 }
 
+// Isolating a port adds a receiver to the original driver. If that
+// consumes the last fanout slot on a slew-violating net, also check
+// whether the remaining tree can be driven at the target transition.
+// The capacity already includes the Liberty slew and load reserves.
+fn split_output(
+    pins: usize,
+    design_limit: usize,
+    cell_limit: Option<f64>,
+    slew_ratio: f64,
+    capacity_pf: f64,
+    retained_pf: impl FnOnce() -> f64,
+) -> bool {
+    !output_fits(pins, design_limit, cell_limit)
+        || (slew_ratio > 1.0
+            && !output_fits(pins.saturating_add(1), design_limit, cell_limit)
+            && capacity_pf > 0.0
+            && retained_pf() > capacity_pf)
+}
+
 /// An electrically overloaded branch can already meet fanout. Split it
 /// spatially. When a wide tree fills the rows, reserve a diode load on
 /// new branches without weakening the fanout check on existing nets.
@@ -62,11 +81,21 @@ pub(super) fn packed_tree(model: &Model<'_>, fanout: usize) -> bool {
         })
 }
 
-// When pin access has consumed the padding, a point-to-point wire
-// can detour around several occupied rows. Reserve another 15% of
-// the transition target for these long branches on stacked gates.
+// Without row padding, detours and coupling can dominate a long branch
+// even at low fanout. Allow 15% transition headroom for two-input gates.
+// Deeper stacks have a weaker series path. Reserve twice that margin
+// and cover a second receiver. A wide branch can also have substantial
+// tree length inside a small bounding box, so use its transition directly.
 fn dense_branch(packed: bool, loads: usize, inputs: usize, span_um: f64, slew_ratio: f64) -> bool {
-    packed && loads == 1 && inputs >= 2 && span_um >= 65.0 && slew_ratio > 0.85
+    if !packed || inputs < 2 {
+        return false;
+    }
+    match loads {
+        1 | 2 if inputs >= 3 => span_um >= 65.0 && slew_ratio > 0.70,
+        1 => span_um >= 65.0 && slew_ratio > 0.85,
+        4.. => slew_ratio > 0.85,
+        _ => false,
+    }
 }
 
 // A distributed buffer or inverter can be near its transition target
@@ -358,6 +387,7 @@ impl Planner<'_> {
         sequence: &mut usize,
         max_new_cells: usize,
         dbu_per_um: f64,
+        wire_upgrades: &mut Vec<(String, Proposal)>,
     ) -> Option<ProposalBatch> {
         let mut existing_nets: rustc_hash::FxHashSet<String> = self
             .view
@@ -432,11 +462,26 @@ impl Planner<'_> {
                 && slew.get(&net).copied().unwrap_or_default()
                     > wire_slew_target(self.limits.slew_derate)
             {
-                if !self.can_add_load(net, driver, 0) {
-                    // The output repeater takes an input on the original
-                    // driver. Free its slot by collecting the interior pins
-                    // first. The legalizer and retry filter keep both edits
-                    // on this source net together.
+                let Ok(source) = self.view.nl.net(net) else {
+                    continue;
+                };
+                let variant = self
+                    .families
+                    .family(pin_info(self.view.nl, driver).cell)
+                    .map(|(family, rank)| &family.variants[rank]);
+                if split_output(
+                    source.pins.len(),
+                    self.default_max_fanout,
+                    variant.and_then(|v| v.max_fanout),
+                    slew[&net],
+                    variant.map_or(0.0, |v| self.families.capacity(v)),
+                    || {
+                        steiner::load_pf(at, &self.loads(&sinks), self.stage_cap_per_dbu)
+                            + drives[index].input_pf
+                    },
+                ) {
+                    // Collect the interior pins before isolating the port.
+                    // Both edits stay together through legalization and retry.
                     if budget < 2
                         || sinks.len() < 2
                         || !self.can_add_load(net, driver, sinks.len() - 1)
@@ -639,13 +684,15 @@ impl Planner<'_> {
             // the wire also protects a driver with no stronger variant.
             let dense = dense_branch(packed, sinks.len(), input_count, span_um, slew_ratio)
                 && family_info.is_some_and(|(f, _)| !f.sequential);
-            let isolate = dense
+            // Prefer a stronger driver for a distributed branch. Inserting a
+            // source buffer is useful primarily for a long low-fanout stem.
+            let isolate = dense && sinks.len() <= 2
                 || est_cap_pf >= 0.50 * cur_cap
                     && input_count >= 3
                     && sinks.len() == 1
                     && span_um >= 145.0
                     && family_info.is_some_and(|(f, _)| !f.sequential);
-            if !isolate && slew_ratio <= 1.0 && est_cap_pf <= safe_fraction * cur_cap {
+            if !isolate && !dense && slew_ratio <= 1.0 && est_cap_pf <= safe_fraction * cur_cap {
                 continue;
             }
             let needed_cap = est_cap_pf / safe_fraction;
@@ -674,6 +721,27 @@ impl Planner<'_> {
                     || input_count >= 3
                 {
                     let (inst, wire) = self.fresh_name_pair(&mut existing_nets, sequence);
+                    // A dense distributed net may need transition headroom even
+                    // though the previous DRV pass met the hard limit. If this
+                    // repeater cannot be placed, keep a single-output upsize
+                    // available. Require twice the estimated load capacity and
+                    // enough measured drive to reach the wire slew target.
+                    if dense
+                        && !isolate
+                        && slew_ratio > 1.0
+                        && slew.get(&net).is_some_and(|&ratio| ratio <= 1.0)
+                        && let Some((family, rank)) = family_info
+                        && family.outputs == 1
+                        && let Some(prev) = family.variants[rank].drive
+                        && let Some(up) = family.variants[rank + 1..].iter().find(|v| {
+                            v.max_cap.is_some_and(|c| c >= 2.0 * est_cap_pf)
+                                && v.drive.is_some_and(|d| d > prev && d >= prev * slew_ratio)
+                        })
+                        && let Some(prop) =
+                            self.resize(info.instance, up, Kind::Up, Target::LongWire)
+                    {
+                        wire_upgrades.push((inst.clone(), prop));
+                    }
                     budget -= 1;
                     let c_pos = center(&sinks);
                     let place_pos = [
@@ -1252,6 +1320,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn output_isolation_checks_transition_load_at_legal_fanout() {
+        // Three sinks and the source pin become four loads on isolation.
+        // The isolator input pushes the retained tree over its slew budget.
+        let split = |pins, limit, slew, isolator| {
+            split_output(pins, 6, limit, slew, 0.050, || 0.048 + isolator)
+        };
+        assert!(output_fits(4, 6, Some(4.0)));
+        assert!(split(4, Some(4.0), 1.2, 0.003));
+        assert!(split(6, None, 1.2, 0.003));
+        assert!(!split(4, Some(4.0), 1.2, 0.001));
+        assert!(!split(4, Some(4.0), 1.0, 0.003));
+        assert!(!split(4, Some(5.0), 1.2, 0.003));
+        assert!(split(5, Some(4.0), 0.9, 0.001));
+    }
+
+    #[test]
     fn overloaded_branch_splits_and_packed_trees_keep_diode_headroom() {
         assert_eq!(branch_fanout(16, 11, false), 6);
         assert_eq!(branch_fanout(16, 32, true), 15);
@@ -1268,6 +1352,22 @@ mod tests {
         assert!(!dense_branch(true, 2, 2, 100.0, 0.9));
         assert!(!dense_branch(false, 1, 2, 100.0, 0.9));
         assert!(!dense_branch(true, 1, 1, 100.0, 0.9));
+    }
+
+    #[test]
+    fn dense_stacks_reserve_transition_margin_for_one_or_two_receivers() {
+        assert!(dense_branch(true, 1, 3, 100.0, 0.74));
+        assert!(dense_branch(true, 2, 4, 150.0, 0.98));
+        assert!(!dense_branch(true, 2, 3, 100.0, 0.70));
+        assert!(!dense_branch(true, 2, 3, 64.9, 0.98));
+        assert!(!dense_branch(true, 3, 4, 150.0, 0.98));
+        assert!(!dense_branch(true, 0, 4, 150.0, 0.98));
+        assert!(!dense_branch(false, 1, 3, 100.0, 0.98));
+        assert!(!dense_branch(false, 2, 4, 150.0, 0.98));
+        assert!(dense_branch(true, 6, 2, 25.0, 0.96));
+        assert!(!dense_branch(true, 6, 2, 25.0, 0.85));
+        assert!(!dense_branch(false, 6, 2, 25.0, 0.96));
+        assert!(!dense_branch(true, 6, 1, 25.0, 0.96));
     }
 
     #[test]

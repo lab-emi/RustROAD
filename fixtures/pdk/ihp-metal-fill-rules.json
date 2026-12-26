@@ -255,12 +255,16 @@
       "min_density_pct": 25,
       "max_density_pct": 60,
       "phase_offsets": [
-        [3100, 3100]
+        [3100, 3100],
+        [8400, 8400],
+        [8400, 3100],
+        [3100, 8400]
       ],
       "infill": {
         "gap": 3100,
         "max_size": 10000,
-        "growth": [800]
+        "growth": [800, 400, 200, 100, 50],
+        "secondary_width": 5000
       },
       "edge_halo": 3100
     },
@@ -291,12 +295,16 @@
       "min_density_pct": 25,
       "max_density_pct": 60,
       "phase_offsets": [
-        [3100, 3100]
+        [3100, 3100],
+        [8400, 8400],
+        [8400, 3100],
+        [3100, 8400]
       ],
       "infill": {
         "gap": 3100,
         "max_size": 10000,
-        "growth": [800]
+        "growth": [800, 400, 200, 100, 50],
+        "secondary_width": 5000
       },
       "edge_halo": 3100
     }
