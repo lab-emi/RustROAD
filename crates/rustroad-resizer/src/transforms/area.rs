@@ -2,12 +2,86 @@
 //! Recover surplus area after the final electrical pass.
 use super::*;
 
+// The routed wire can pick up coupling and detours. For wire-dominated
+// loads (at least 60% wire), a third more wire capacitance can add 20%
+// or more to total load. Keep the entire transition margin on those nets.
+fn can_release_margin(pin_pf: f64, total_pf: f64) -> bool {
+    pin_pf > 0. && total_pf >= pin_pf && total_pf - pin_pf < 0.60 * total_pf
+}
+
+#[derive(Default)]
+pub(super) struct Reserve(FxHashMap<(usize, SessionNodeKey, LimitKind), f64>);
+
+impl Reserve {
+    pub(super) fn new(plan: &Planner<'_>) -> Self {
+        let mut reserve = Self::default();
+        let derate = plan.limits.slew_derate;
+        if derate >= 1. {
+            return reserve;
+        }
+        let mut compact = rustc_hash::FxHashSet::default();
+        for (net, info) in plan.view.nl.nets() {
+            if info.pins.len() < 2
+                || info.pins.len() - 1 > plan.default_max_fanout
+                || plan.model.ports.contains_key(&net)
+                || !plan.data_net(net)
+            {
+                continue;
+            }
+            let Some(at) = plan.driver_location(net) else {
+                continue;
+            };
+            let sinks = plan.sinks(net);
+            if sinks.len() + 1 != info.pins.len() {
+                continue;
+            }
+            let loads = plan.loads(&sinks);
+            let pin_pf = loads.iter().map(|l| l.pin_pf).sum::<f64>();
+            let total_pf = steiner::load_pf(at, &loads, plan.stage_cap_per_dbu);
+            if can_release_margin(pin_pf, total_pf) {
+                compact.insert(net);
+            }
+        }
+        // Both endpoints of the same wire share its uncertainty. A missing
+        // or incomplete model keeps the full guard, as does a new pin.
+        for (i, c) in plan.view.corners.iter().enumerate() {
+            for row in &c.limits.rows {
+                let key = plan.view.keys[row.node.index()];
+                if row.kind == LimitKind::MaxTransition
+                    && row.limit > 0.
+                    && plan.net_of(key).is_some_and(|net| compact.contains(&net))
+                {
+                    reserve
+                        .0
+                        .insert((i, key, row.kind), -0.5 * (1. - derate) * row.limit);
+                }
+            }
+        }
+        reserve
+    }
+
+    pub(super) fn regressions<'a>(
+        &'a self,
+        before: &'a Checks,
+        after: &'a Checks,
+    ) -> impl Iterator<Item = SessionNodeKey> + 'a {
+        after.slew_goals.iter().filter_map(|(key, &slack)| {
+            let old = before.slew_goals.get(key).copied().unwrap_or_default();
+            let floor = old.min(self.0.get(key).copied().unwrap_or_default());
+            (slack + EPSILON < floor).then_some(key.1)
+        })
+    }
+}
+
 impl Planner<'_> {
-    pub(super) fn area_batches(&self, blocked: &BTreeSet<String>) -> Vec<ProposalBatch> {
+    pub(super) fn area_batches(
+        &self,
+        blocked: &BTreeMap<String, BTreeSet<String>>,
+    ) -> Vec<ProposalBatch> {
         let mut candidates: Vec<(f64, f64, String, Proposal)> = Vec::new();
         for (_, i) in self.view.nl.instances() {
             let name = self.view.nl.resolve(i.name);
-            if blocked.contains(name) || !self.editable(name) {
+            if !self.editable(name) {
                 continue;
             }
             let master = self
@@ -45,7 +119,7 @@ impl Planner<'_> {
                     let Some(at) = self.driver_location(net) else {
                         return false;
                     };
-                    let rate = self.wire_rate();
+                    let rate = self.wire_rate().max(self.stage_cap_per_dbu);
                     required_pf = required_pf.max(steiner::load_pf(at, &self.loads(&sinks), rate));
                     self.view.backward.iter().all(|s| {
                         s.pin_slack[n.index()]
@@ -61,6 +135,11 @@ impl Planner<'_> {
             }
             let best = family.variants[..rank]
                 .iter()
+                .filter(|v| {
+                    !blocked
+                        .get(name)
+                        .is_some_and(|cells| cells.contains(&v.name))
+                })
                 .filter(|v| {
                     v.max_cap
                         .is_none_or(|cap| cap * self.limits.slew_derate > required_pf)
@@ -200,8 +279,9 @@ pub(super) fn retry_area(
     mut batch: ProposalBatch,
     nl: &GateNetlist,
     violations: impl Iterator<Item = SessionNodeKey>,
-    blocked: &mut BTreeSet<String>,
+    blocked: &mut BTreeMap<String, BTreeSet<String>>,
 ) -> Option<ProposalBatch> {
+    let mut drivers = BTreeSet::new();
     for key in violations {
         let SessionNodeKey::Pin(pin) = key else {
             continue;
@@ -210,14 +290,41 @@ pub(super) fn retry_area(
             for &p in &nl.net(n).ok()?.pins {
                 let info = pin_info(nl, p);
                 if info.direction == PinDir::Output {
-                    blocked.insert(info.instance.to_owned());
+                    drivers.insert(info.instance);
                 }
             }
         }
     }
     let old_len = batch.proposals.len();
-    batch
-        .proposals
-        .retain(|p| !matches!(&p.edit,Edit::Resize{instance,..} if blocked.contains(instance)));
+    // A weak variant failing transition does not rule out an
+    // intermediate drive strength on the next area sweep.
+    batch.proposals.retain(|p| {
+        if let Edit::Resize { instance, cell } = &p.edit
+            && drivers.contains(instance.as_str())
+        {
+            blocked
+                .entry(instance.clone())
+                .or_default()
+                .insert(cell.clone());
+            false
+        } else {
+            true
+        }
+    });
     (!batch.proposals.is_empty() && batch.proposals.len() < old_len).then_some(batch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_small_wire_share_can_release_half_the_transition_margin() {
+        assert!(can_release_margin(0.030, 0.045));
+        assert!(can_release_margin(0.050, 0.100));
+        assert!(!can_release_margin(2., 5.));
+        assert!(!can_release_margin(0.020, 0.100));
+        assert!(!can_release_margin(0., 0.));
+        assert!(!can_release_margin(0., 0.100));
+    }
 }

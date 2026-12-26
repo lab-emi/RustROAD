@@ -176,6 +176,9 @@ pub struct RouteQorConfig {
     pub small_net_terminals: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub small_net_weight: u64,
+    /// Reserve the small-net search for severe global congestion.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adaptive_small_net_weight: bool,
     /// Prioritize short fanout groups spanning multiple dense GCells.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dense_net_order: bool,
@@ -1598,6 +1601,7 @@ fn route_qor(
         bend_cost: config.bend_cost,
         small_net_terminals: config.small_net_terminals,
         small_net_weight: config.small_net_weight,
+        adaptive_small_net_weight: config.adaptive_small_net_weight,
         dense_net_order: config.dense_net_order,
         notch_bridge: config.notch_bridge,
         strict_wide_cycles: config.strict_wide_cycles,
@@ -2945,6 +2949,7 @@ mod qor_config_tests {
         assert!(!resolved.atomic_eager_repair);
         assert!(!resolved.short_net_access);
         assert!(!resolved.dense_net_order);
+        assert!(!resolved.adaptive_small_net_weight);
         assert_eq!(resolved.via_reduction, None);
         assert_eq!(
             serde_json::to_string(&off).unwrap(),
@@ -2952,7 +2957,8 @@ mod qor_config_tests {
         );
         let on: RouteQorConfig = serde_json::from_str(
             r#"{"strict_wide_cycles": true, "atomic_eager_repair": true, "short_net_access": true,
-               "dense_net_order": true, "via_reduction": {"passes": 1,
+               "dense_net_order": true, "adaptive_small_net_weight": true,
+               "small_net_weight": 1, "small_net_terminals": 4, "via_reduction": {"passes": 1,
                 "via_milli": 3000, "max_terminals": 10, "length_per_via": 1680,
                 "net_expansions": 10000, "max_connection_length": 40000}}"#,
         )
@@ -2962,6 +2968,7 @@ mod qor_config_tests {
         assert!(resolved.atomic_eager_repair);
         assert!(resolved.short_net_access);
         assert!(resolved.dense_net_order);
+        assert!(resolved.adaptive_small_net_weight);
         let reduction = resolved.via_reduction.unwrap();
         assert_eq!(
             (reduction.passes, reduction.via_milli, reduction.weight),

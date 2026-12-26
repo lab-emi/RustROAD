@@ -38,15 +38,7 @@ impl Router<'_> {
         let mut swapped = false;
         let mut last_outcome = RawOutcome::Failed;
 
-        let mut heuristic_weight = match self.plan.qor.as_ref() {
-            Some(q)
-                if self.heuristic_weight_override.is_none()
-                    && terms.len() <= q.small_net_terminals =>
-            {
-                q.small_net_weight
-            }
-            _ => self.detail_weight(false),
-        };
+        let mut heuristic_weight = self.search_weight(false, terms.len());
         let via_cost = self.plan.via_cost;
         let near_cost = via_cost;
         let wrong = self

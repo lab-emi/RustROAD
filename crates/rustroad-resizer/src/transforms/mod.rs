@@ -230,24 +230,8 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
         // The first DRV sweep splits fanout. The preventive sweep then
         // sizes every coupled wire before iterating remaining demand.
         let mut attempts = hold::Attempts::default();
-        let mut blocked_area = BTreeSet::new();
-        let mut area_reserve = FxHashMap::default();
-        if pass == Pass::Area && limits.slew_derate < 1. {
-            let view = timing.view();
-            // The wire guard reserves transition margin for two effects,
-            // cell relocation and routed RC. Area recovery can spend the
-            // first half once legalization has stabilized.
-            for (i, c) in view.corners.iter().enumerate() {
-                for row in &c.limits.rows {
-                    if row.kind == LimitKind::MaxTransition && row.limit > 0. {
-                        area_reserve.insert(
-                            (i, view.keys[row.node.index()], row.kind),
-                            -0.5 * (1. - limits.slew_derate) * row.limit,
-                        );
-                    }
-                }
-            }
-        }
+        let mut blocked_area = BTreeMap::new();
+        let mut area_reserve = area::Reserve::default();
         let mut chains = (pass == Pass::Hold).then(|| {
             setup::chains::Chains::new(timing.view().nl, &model, &families, limits.max_depth)
         });
@@ -309,7 +293,10 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                             )?
                             .into_iter()
                             .collect(),
-                        Pass::Area => plan.area_batches(&blocked_area),
+                        Pass::Area => {
+                            area_reserve = area::Reserve::new(&plan);
+                            plan.area_batches(&blocked_area)
+                        }
                         _ => Vec::new(),
                     }
                 };
@@ -441,6 +428,7 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                                         operations.repair_hold,
                                         setup_pending,
                                         fixed_endpoints,
+                                        &area_reserve,
                                     );
                                     if !ok && pass == Pass::Hold {
                                         retry = attempts.prune(
@@ -451,40 +439,17 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                                             limits.hold_margin_ns,
                                         );
                                     }
-                                    if pass == Pass::Area {
-                                        let regressions = after
-                                            .slew_goals
-                                            .iter()
-                                            .filter_map(|(k, &v)| {
-                                                let floor = before
-                                                    .slew_goals
-                                                    .get(k)
-                                                    .copied()
-                                                    .unwrap_or_default()
-                                                    .min(
-                                                        area_reserve
-                                                            .get(k)
-                                                            .copied()
-                                                            .unwrap_or_default(),
-                                                    );
-                                                (v + EPSILON < floor).then_some(k.1)
-                                            })
-                                            .collect::<Vec<_>>();
-                                        if !ok || !regressions.is_empty() {
-                                            if batch_idx < 6 {
-                                                retry = area::retry_area(
-                                                    batch.clone(),
-                                                    nl,
-                                                    after
-                                                        .drvs
-                                                        .keys()
-                                                        .map(|k| k.1)
-                                                        .chain(regressions),
-                                                    &mut blocked_area,
-                                                );
-                                            }
-                                            return false;
-                                        }
+                                    if pass == Pass::Area && !ok && batch_idx < 6 {
+                                        retry = area::retry_area(
+                                            batch.clone(),
+                                            nl,
+                                            after
+                                                .drvs
+                                                .keys()
+                                                .map(|k| k.1)
+                                                .chain(area_reserve.regressions(before, after)),
+                                            &mut blocked_area,
+                                        );
                                     }
                                     if !ok && pass == Pass::LongWire && batch_idx < 3 {
                                         retry = drv::retry_guard(batch.clone(), nl, after, before);
@@ -702,6 +667,7 @@ pub(crate) fn optimize(problem: Problem<'_>) -> Result<Outcome> {
                                     operations.repair_hold,
                                     false,
                                     fixed_endpoints,
+                                    &area_reserve,
                                 )
                             },
                         )
@@ -1002,6 +968,7 @@ fn accept(
         repair_hold,
         false,
         false,
+        &area::Reserve::default(),
     )
 }
 
@@ -1015,6 +982,7 @@ fn accept_candidate(
     repair_hold: bool,
     setup_pending: bool,
     fixed_endpoints: bool,
+    area_reserve: &area::Reserve,
 ) -> bool {
     if matches!(target, Target::Drv(_) | Target::LongWire) {
         // Electrical repair precedes timing optimization. Preserve coverage,
@@ -1077,7 +1045,9 @@ fn accept_candidate(
         if matches!(target, Target::Area) {
             let before_slk = a.worst_setup_slack_ns.unwrap_or(f64::NEG_INFINITY);
             let after_slk = b.worst_setup_slack_ns.unwrap_or(f64::NEG_INFINITY);
-            let floor = before_slk.min(limits.area_margin_ns);
+            // The setup pass already reserved this much slack for RC drift.
+            // A smaller area target must not spend that reserve again.
+            let floor = before_slk.min(limits.area_margin_ns.max(limits.setup_margin_ns));
             if after_slk + EPSILON < floor {
                 return false;
             }
@@ -1110,7 +1080,9 @@ fn accept_candidate(
                         .is_none_or(|old| (slack - old).abs() <= limits.max_skew_delta_ns)
                 })
         }
-        Target::Area => after.drvs.is_empty(),
+        Target::Area => {
+            after.drvs.is_empty() && area_reserve.regressions(before, after).next().is_none()
+        }
     }
 }
 
@@ -1744,6 +1716,53 @@ mod tests {
         let mut lost = sample(0.06, 0.08);
         lost.hold.remove(&(0, pin));
         assert!(!ok(&lost));
+    }
+
+    #[test]
+    fn area_recovery_respects_the_larger_of_setup_and_area_margins() {
+        let checks = |slack| Checks {
+            corners: vec![crate::CornerMetrics {
+                corner: "ss".into(),
+                wns_ns: Some(0.0),
+                tns_ns: 0.0,
+                worst_setup_slack_ns: Some(slack),
+                worst_hold_slack_ns: Some(0.1),
+                setup_violations: 0,
+                hold_violations: 0,
+                drvs: Default::default(),
+            }],
+            ..Default::default()
+        };
+        for (setup_margin_ns, area_margin_ns) in [(0.5, 0.1), (0.1, 0.5)] {
+            let limits = ResizerLimits {
+                setup_margin_ns,
+                area_margin_ns,
+                ..Default::default()
+            };
+            let ok = |a, b| accept(&checks(a), &checks(b), Target::Area, &limits, false);
+            assert!(ok(1.0, 0.5));
+            assert!(!ok(1.0, 0.4));
+            assert!(ok(0.3, 0.3));
+            assert!(!ok(0.3, 0.2));
+        }
+    }
+
+    #[test]
+    fn area_recovery_preserves_derated_transition_slack_per_pin_and_corner() {
+        let limits = ResizerLimits::default();
+        let key = (0, SessionNodeKey::PortBit(0), LimitKind::MaxTransition);
+        let mut before = Checks::default();
+        let mut after = Checks::default();
+        let ok = |a: &Checks, b: &Checks| accept(a, b, Target::Area, &limits, false);
+        assert!(ok(&before, &after));
+        after.slew_goals.insert(key, -0.02);
+        assert!(!ok(&before, &after));
+        before.slew_goals.insert(key, -0.01);
+        assert!(!ok(&before, &after));
+        before.slew_goals.insert(key, -0.03);
+        assert!(ok(&before, &after));
+        after.slew_goals.insert((1, key.1, key.2), -0.001);
+        assert!(!ok(&before, &after));
     }
 
     #[test]

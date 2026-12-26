@@ -497,6 +497,10 @@ pub struct RouteQor {
     /// admissible A*.
     #[serde(skip_serializing_if = "is_zero_u64")]
     pub small_net_weight: u64,
+    /// Use the small-net weight only when the most oversubscribed
+    /// global edge exhausts an entire nominal guide corridor.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub adaptive_small_net_weight: bool,
     /// Route short fanout groups in dense pin regions earlier during detail routing.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dense_net_order: bool,
@@ -889,6 +893,7 @@ impl RouteQor {
             || self.bend_cost > 1 << 40
             || self.small_net_terminals > 1 << 20
             || (self.small_net_terminals > 0) != (self.small_net_weight > 0)
+            || (self.adaptive_small_net_weight && self.small_net_terminals == 0)
             || self.small_net_weight > 16
         {
             return Err(invalid("track router quality controls"));

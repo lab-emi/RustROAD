@@ -1497,10 +1497,26 @@ fn nearest_axis(axis: &[i64], point: i64) -> u64 {
         .unwrap_or(0)
 }
 
+/// Use the edge with the largest absolute track shortfall. In a tie,
+/// prefer the narrower channel. A one-track edge with a few crossings
+/// should not dictate search effort for a larger bottleneck elsewhere.
+/// The guide spans the center plus `margin` parallel bins on each side.
+fn guide_saturated(usage: &[u32], capacity: &[u32], margin: usize) -> bool {
+    usage
+        .iter()
+        .zip(capacity)
+        .map(|(&used, &cap)| (used.saturating_sub(cap), std::cmp::Reverse(cap)))
+        .max()
+        .is_some_and(|(spill, std::cmp::Reverse(cap))| {
+            spill > 0 && spill as usize >= margin.saturating_mul(2).saturating_mul(cap as usize)
+        })
+}
+
 struct Router<'a> {
     input: &'a RouteInput,
     plan: &'a TrackPlan,
     heuristic_weight_override: Option<u64>,
+    use_small_net_weight: bool,
     close_expanded: bool,
     last_search_touched_guide: bool,
     query_indices_override: Option<crate::routing::QueryIndices>,
@@ -1699,6 +1715,10 @@ impl<'a> Router<'a> {
             input,
             plan,
             heuristic_weight_override: None,
+            use_small_net_weight: !plan
+                .qor
+                .as_ref()
+                .is_some_and(|q| q.adaptive_small_net_weight),
             close_expanded: input.terminals.len() > 64,
             last_search_touched_guide: false,
             query_indices_override: None,
@@ -1832,6 +1852,19 @@ impl<'a> Router<'a> {
             self.history.increment(node)
         }
     }
+    fn search_weight(&self, soft: bool, terminals: usize) -> u64 {
+        if self.use_small_net_weight
+            && !soft
+            && self.heuristic_weight_override.is_none()
+            && let Some(q) = &self.plan.qor
+            && terminals <= q.small_net_terminals
+        {
+            q.small_net_weight
+        } else {
+            self.detail_weight(soft)
+        }
+    }
+
     fn detail_weight(&self, soft: bool) -> u64 {
         self.heuristic_weight_override.unwrap_or_else(|| {
             if soft {
@@ -4009,6 +4042,22 @@ impl<'a> Router<'a> {
             }
         }
         self.expansions = self.expansions.saturating_add(work);
+        // Freeze one policy for the whole detailed pass before the
+        // parallel and serial searches begin. It changes no budgets.
+        if self
+            .plan
+            .qor
+            .as_ref()
+            .is_some_and(|q| q.adaptive_small_net_weight)
+        {
+            self.spatial.work = self
+                .spatial
+                .work
+                .checked_add(cap.len())
+                .filter(|&n| n <= self.limits.max_comparisons)
+                .ok_or_else(|| budget("global congestion scan"))?;
+            self.use_small_net_weight = guide_saturated(&usage, &cap, self.plan.guide_margin);
+        }
         // Guides: dilated GCell sets.
         let m = self.plan.guide_margin as i64;
         let mut guides = BTreeMap::new();
@@ -4596,16 +4645,7 @@ impl<'a> Router<'a> {
         rips: &BTreeMap<u32, usize>,
         round: usize,
     ) -> Result<Outcome> {
-        let heuristic_weight = match self.plan.qor.as_ref() {
-            Some(q)
-                if !soft
-                    && self.heuristic_weight_override.is_none()
-                    && terminals.len() <= q.small_net_terminals =>
-            {
-                q.small_net_weight
-            }
-            _ => self.detail_weight(soft),
-        };
+        let heuristic_weight = self.search_weight(soft, terminals.len());
         let large_trace = (terminals.len() >= 1024
             && std::env::var_os("RUSTROAD_ROUTE_TRACE").is_some())
         .then(std::time::Instant::now);
@@ -6806,6 +6846,7 @@ pub(crate) fn route_with_prior(
     let saved_weight = r.heuristic_weight_override;
     if prior.is_none()
         && saved_weight.is_none()
+        && r.use_small_net_weight
         && r.expansions > limits.max_expansions / 2
         && limits
             .scouts
@@ -10155,6 +10196,10 @@ mod tests {
                 input: &design,
                 plan,
                 heuristic_weight_override: None,
+                use_small_net_weight: !plan
+                    .qor
+                    .as_ref()
+                    .is_some_and(|q| q.adaptive_small_net_weight),
                 close_expanded: false,
                 last_search_touched_guide: false,
                 query_indices_override: None,
@@ -12204,6 +12249,17 @@ mod tests {
     }
 
     #[test]
+    fn guide_pressure_is_relative_to_the_largest_track_shortfall() {
+        assert!(!guide_saturated(&[], &[], 1));
+        assert!(!guide_saturated(&[0, 4], &[0, 4], 0));
+        assert!(guide_saturated(&[1], &[0], 1));
+        assert!(!guide_saturated(&[3, 10], &[1, 6], 1));
+        assert!(guide_saturated(&[6, 10], &[2, 6], 1));
+        assert!(guide_saturated(&[10, 6], &[6, 2], 1));
+        assert!(!guide_saturated(&[10, 6], &[6, 2], 2));
+    }
+
+    #[test]
     fn quality_controls_route_validly_and_deterministically() {
         let mut design = crossing_nets();
         design.tracks.as_mut().unwrap().qor = Some(crate::routing::RouteQor {
@@ -12218,6 +12274,7 @@ mod tests {
             bend_cost: 40,
             small_net_terminals: 3,
             small_net_weight: 1,
+            adaptive_small_net_weight: false,
             dense_net_order: true,
             notch_bridge: true,
             strict_wide_cycles: true,

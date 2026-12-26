@@ -69,6 +69,27 @@ fn dense_branch(packed: bool, loads: usize, inputs: usize, span_um: f64, slew_ra
     packed && loads == 1 && inputs >= 2 && span_um >= 65.0 && slew_ratio > 0.85
 }
 
+// A distributed buffer or inverter can be near its transition target
+// even while its Liberty max-cap check has ample room. When almost all
+// of the projected load is wire, scale the required drive by the ratio
+// of projected to nominal load. Cap the correction by the existing
+// branch load reserve so it does not compound the capacitance guard.
+fn distributed_slew_ratio(
+    ratio: f64,
+    wire_pf: f64,
+    total_pf: f64,
+    stage_rate: f64,
+    wire_rate: f64,
+    safe_fraction: f64,
+) -> f64 {
+    if wire_pf > 0.9 * total_pf && stage_rate > 0.0 && ratio > 0.85 {
+        let nominal = total_pf - wire_pf + wire_pf * stage_rate / wire_rate;
+        ratio * (total_pf / nominal).clamp(1.0, safe_fraction.recip())
+    } else {
+        ratio
+    }
+}
+
 impl Planner<'_> {
     pub(super) fn fresh_name_pair(
         &self,
@@ -599,6 +620,18 @@ impl Planner<'_> {
                 safe_fraction.min((cap / cur_cap).clamp(0.10, 0.50))
             } else {
                 safe_fraction
+            };
+            let slew_ratio = if input_count == 1 && sinks.len() >= 2 {
+                distributed_slew_ratio(
+                    slew_ratio,
+                    span_um * wire_pf_per_um,
+                    est_cap_pf,
+                    self.stage_cap_per_dbu,
+                    self.wire_rate(),
+                    safe_fraction,
+                )
+            } else {
+                slew_ratio
             };
             // Long point-to-point routes from stacked gates have little
             // margin for a detour or an antenna diode. When the estimated
@@ -1235,6 +1268,17 @@ mod tests {
         assert!(!dense_branch(true, 2, 2, 100.0, 0.9));
         assert!(!dense_branch(false, 1, 2, 100.0, 0.9));
         assert!(!dense_branch(true, 1, 1, 100.0, 0.9));
+    }
+
+    #[test]
+    fn distributed_drive_estimate_is_bounded_and_never_relaxes_the_target() {
+        let ratio =
+            |slew, wire, nominal| distributed_slew_ratio(slew, wire, 1., nominal, 0.35, 0.62);
+        assert_eq!(ratio(0.90, 0.90, 0.18), 0.90);
+        assert_eq!(ratio(0.85, 0.94, 0.18), 0.85);
+        assert_eq!(ratio(0.93, 0.94, 0.40), 0.93);
+        assert_eq!(ratio(0.93, 0.94, 0.0), 0.93);
+        assert!((ratio(0.93, 0.94, 0.18) - 0.93 / 0.62).abs() < 1e-12);
     }
 
     #[test]
