@@ -501,6 +501,19 @@ pub fn place_with_device(
     seed: Option<&Path>,
     device: rusteda_compute::device::DeviceChoice,
 ) -> Result<Summary> {
+    place_with_feedback(path, base_rev, limits, weights, seed, device, None)
+}
+
+/// Timing is supplied by the caller so neither core nor workspace links STA.
+pub fn place_with_feedback(
+    path: &Path,
+    base_rev: &str,
+    limits: &Limits,
+    weights: Option<&Path>,
+    seed: Option<&Path>,
+    device: rusteda_compute::device::DeviceChoice,
+    feedback: Option<&mut physical::PlacementTiming<'_>>,
+) -> Result<Summary> {
     let seed = match seed {
         Some(file) => {
             let bytes = read_bounded(file, 64 << 20)?;
@@ -526,6 +539,23 @@ pub fn place_with_device(
     check_base(base_rev, &current)?;
     let snapshot = load(path, lock, limits)?;
     let (_lock, mut metadata) = snapshot.into_metadata();
+    if feedback.is_some()
+        && (seed.is_some()
+            || weights.is_some()
+            || metadata.physical.as_ref().is_none_or(|b| {
+                b.placement_seed.is_some()
+                    || b.config
+                        .as_ref()
+                        .and_then(|c| c.placer.as_ref())
+                        .and_then(|p| p.electrostatic.as_ref())
+                        .and_then(|c| c.overflow_target_milli)
+                        .is_none()
+            }))
+    {
+        return Err(Error::Invalid(
+            "timing placement requires unseeded adaptive global placement".into(),
+        ));
+    }
     if let Some(w) = weights {
         let bundle = metadata.physical.as_mut().ok_or_else(|| {
             Error::Invalid("net weights need a physical (import-pdk) workspace".into())
@@ -573,6 +603,7 @@ pub fn place_with_device(
             limits,
             device,
             supply.expect("planned physical supply"),
+            feedback,
         )?;
         records = p;
         expansions = expansions

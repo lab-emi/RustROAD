@@ -1541,6 +1541,7 @@ pub fn synthesize_with_dont_use(
         limits,
         rusteda_compute::device::DeviceChoice::Cpu,
         supply,
+        None,
     )?;
     if let Some(passes) = saved_passes
         && let Some(placer) = bundle.config.as_mut().and_then(|c| c.placer.as_mut())

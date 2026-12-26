@@ -31,6 +31,7 @@ pub use electrostatic::diagnostics::{
     DiagnosticContext, DiagnosticPhase, DiagnosticPhaseView, DiagnosticResult, DiagnosticStage,
     DiagnosticSummary, NativeCost, diagnose_cpu_ref,
 };
+pub use electrostatic::timing::{TimingFeedback, TimingUpdate};
 pub use electrostatic::{
     Counters as ElectrostaticCounters, ElectrostaticConfig, ElectrostaticReport,
     StageReport as ElectrostaticStageReport,
@@ -1421,7 +1422,7 @@ pub fn place_with_device(
     limits: &PlaceLimits,
     device: rusteda_compute::device::DeviceChoice,
 ) -> Result<PlaceResult> {
-    place_dispatch(problem, config, limits, None, device)
+    place_dispatch(problem, config, limits, None, device, None)
 }
 /// Use an explicit integer core rectangle for the numerical density domain.
 /// With no numerical mode, this calls the unchanged legacy backend.
@@ -1447,7 +1448,7 @@ pub fn place_in_region_with_device(
     core: crate::Rect,
     device: rusteda_compute::device::DeviceChoice,
 ) -> Result<PlaceResult> {
-    place_dispatch(problem, config, limits, Some(core), device)
+    place_dispatch(problem, config, limits, Some(core), device, None)
 }
 pub(crate) fn baseline_legacy_config(config: &PlaceConfig) -> PlaceConfig {
     let mut legacy = config.clone();
@@ -1464,6 +1465,34 @@ pub fn refine_from_legal(
     positions: Vec<[i64; 2]>,
     device: rusteda_compute::device::DeviceChoice,
 ) -> Result<PlaceResult> {
+    place_with_feedback(problem, config, limits, core, Some(positions), device, None)
+}
+
+/// Fixed-IO solve with optional warm start. Timing never affects the free-IO pass.
+pub fn place_with_feedback(
+    problem: &PlaceProblem,
+    config: &PlaceConfig,
+    limits: &PlaceLimits,
+    core: crate::Rect,
+    warm: Option<Vec<[i64; 2]>>,
+    device: rusteda_compute::device::DeviceChoice,
+    feedback: Option<&mut TimingFeedback<'_>>,
+) -> Result<PlaceResult> {
+    if feedback.is_some()
+        && (config
+            .electrostatic
+            .as_ref()
+            .and_then(|c| c.overflow_target_milli)
+            .is_none()
+            || !problem.weights.is_empty())
+    {
+        return Err(invalid(
+            "timing feedback requires adaptive placement without static weights",
+        ));
+    }
+    let Some(positions) = warm else {
+        return place_dispatch(problem, config, limits, Some(core), device, feedback);
+    };
     let limits = electrostatic::bounded_limits(limits);
     validate(problem, config, &limits)?;
     if positions.len() != problem.widths.len() || config.electrostatic.is_none() {
@@ -1490,6 +1519,7 @@ pub fn refine_from_legal(
         (baseline, true),
         Some(core),
         device,
+        feedback,
     )
 }
 
@@ -1499,6 +1529,7 @@ fn place_dispatch(
     limits: &PlaceLimits,
     core: Option<crate::Rect>,
     device: rusteda_compute::device::DeviceChoice,
+    feedback: Option<&mut TimingFeedback<'_>>,
 ) -> Result<PlaceResult> {
     if config.electrostatic.is_none() {
         return place_legacy(problem, config, limits);
@@ -1520,7 +1551,15 @@ fn place_dispatch(
         legacy.detailed_passes = 0;
     }
     let baseline = place_legacy(problem, &legacy, &limits)?;
-    electrostatic::refine_with_device(problem, config, &limits, (baseline, false), core, device)
+    electrostatic::refine_with_device(
+        problem,
+        config,
+        &limits,
+        (baseline, false),
+        core,
+        device,
+        feedback,
+    )
 }
 fn initial_centres(problem: &PlaceProblem) -> Result<([f64; 4], Vec<[f64; 2]>)> {
     let n = problem.widths.len();

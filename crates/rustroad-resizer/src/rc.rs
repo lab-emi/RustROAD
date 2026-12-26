@@ -914,9 +914,87 @@ pub(crate) struct RcTable {
     pub source: Spef,
     lookup: BTreeMap<NetId, usize>,
     pub routed_nets: usize,
+    immutable_routes: bool,
 }
 
 impl RcTable {
+    /// Collapse each live bounding box into a star with equal branches.
+    /// The sum of the pi capacitances is the entire HPWL load, independent
+    /// of terminal order. Timing IDs remain stable across both samples.
+    pub fn placement(
+        model: &Model<'_>,
+        nl: &GateNetlist,
+        rates: &WireModel,
+        ids: &[Option<NetId>],
+    ) -> Result<Self> {
+        struct NoPositions;
+        impl crate::legalize::Coordinates for NoPositions {
+            fn position(
+                &self,
+                _: &str,
+            ) -> Option<(rustroad_core::Placed, rustroad_core::Orientation)> {
+                None
+            }
+        }
+        let mut table = Self::empty(nl);
+        for id in ids.iter().copied().flatten() {
+            let Some(terms) = Terminals::new(model, nl, id, &NoPositions, None, rates)? else {
+                continue;
+            };
+            let count = terms.pins.len();
+            if count < 2 {
+                continue;
+            }
+            let mut network = Network::new(terms);
+            let root = network.node();
+            for i in 0..count {
+                network.edge(root, i, [0., 0.]);
+            }
+            let net = network.finish();
+            table.source.node_count += net.nodes.len();
+            table.source.element_count += net.resistors.len();
+            table.lookup.insert(id, table.source.nets.len());
+            table.source.nets.push(net);
+        }
+        Ok(table)
+    }
+
+    pub fn set_spans(&mut self, rates: &WireModel, ids: &[Option<NetId>], spans: &[[i64; 2]]) {
+        for (id, &[x, y]) in ids.iter().zip(spans) {
+            let Some(&k) = id.as_ref().and_then(|id| self.lookup.get(id)) else {
+                continue;
+            };
+            let net = &mut self.source.nets[k];
+            let [rx, cx] = rates.axis[0].edge(x as f64 / rates.units);
+            let [ry, cy] = rates.axis[1].edge(y as f64 / rates.units);
+            let n = net.resistors.len() as f64;
+            net.total_cap_pf = cx + cy;
+            net.nodes.caps_mut().fill(net.total_cap_pf / (2. * n));
+            *net.nodes.caps_mut().last_mut().unwrap() = net.total_cap_pf / 2.;
+            for r in &mut net.resistors {
+                r.kohm = (rx + ry) / n;
+            }
+        }
+    }
+
+    fn empty(nl: &GateNetlist) -> Self {
+        Self {
+            source: Spef {
+                design: nl.name().to_owned(),
+                divider: '/',
+                delimiter: ':',
+                bus_delimiter: ('[', ']'),
+                nets: Vec::new(),
+                coupling_records: 0,
+                metadata_records: 0,
+                node_count: 0,
+                element_count: 0,
+            },
+            lookup: BTreeMap::new(),
+            routed_nets: 0,
+            immutable_routes: false,
+        }
+    }
     pub fn new(
         model: &Model<'_>,
         nl: &GateNetlist,
@@ -924,24 +1002,18 @@ impl RcTable {
         phase: Phase,
         rates: &WireModel,
     ) -> Result<Self> {
-        let mut source = Spef {
-            design: nl.name().to_owned(),
-            divider: '/',
-            delimiter: ':',
-            bus_delimiter: ('[', ']'),
-            nets: Vec::new(),
-            coupling_records: 0,
-            metadata_records: 0,
-            node_count: 0,
-            element_count: 0,
-        };
-        let mut lookup = BTreeMap::new();
-        let mut routed_nets = 0;
+        let Self {
+            mut source,
+            mut lookup,
+            mut routed_nets,
+            ..
+        } = Self::empty(nl);
         if rates.zero() {
             return Ok(Self {
                 source,
                 lookup,
                 routed_nets,
+                immutable_routes: false,
             });
         }
         let route = model.bundle.routing.as_ref().filter(|_| phase.routed());
@@ -983,6 +1055,12 @@ impl RcTable {
                         .get(&id)
                         .zip(route)
                         .and_then(|(p, r)| p.network(&terms, r, rates));
+                    if phase == Phase::PostRoute && routed.is_none() {
+                        return Err(Error::Invalid(format!(
+                            "no complete extracted route for {}",
+                            terms.net
+                        )));
+                    }
                     Ok(Some((
                         routed.is_some(),
                         routed.unwrap_or_else(|| terms.estimated(rates)),
@@ -1003,6 +1081,7 @@ impl RcTable {
             source,
             lookup,
             routed_nets,
+            immutable_routes: phase == Phase::PostRoute,
         })
     }
 
@@ -1052,6 +1131,26 @@ impl RcTable {
         rates: &WireModel,
         touched: &BTreeSet<NetId>,
     ) -> Result<(crate::session::RcUndo, Vec<NetPatch<'a>>)> {
+        // The post-route planner has no topology or movement operations.
+        // Rebind pin capacitances without replacing any extracted RC by HPWL.
+        if self.immutable_routes {
+            let mut bindings = Vec::new();
+            for &id in touched {
+                let Some(terms) = Terminals::new(model, nl, id, legal, None, rates)? else {
+                    continue;
+                };
+                let k = self
+                    .lookup
+                    .get(&id)
+                    .ok_or_else(|| Error::Invalid("unextracted ECO net".into()))?;
+                bindings.push(NetPatch {
+                    id,
+                    terminals: terms.pins.iter().map(|p| p.key).collect(),
+                    net: &self.source.nets[*k],
+                });
+            }
+            return Ok((Vec::new(), bindings));
+        }
         let mut nets = Vec::new();
         let mut keys = Vec::new();
         if !rates.zero() {

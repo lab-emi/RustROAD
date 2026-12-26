@@ -746,7 +746,7 @@ fn post_resize_detail_retimes_the_published_placement() {
 }
 
 #[test]
-fn post_route_uses_wire_geometry_and_rolls_back_density_failures() {
+fn post_grt_uses_wire_geometry_and_rolls_back_density_failures() {
     let Some(pdk) = pdk(Process::Sky) else {
         eprintln!("SKY130A unavailable, skipping routed resizer test");
         return;
@@ -793,7 +793,7 @@ endmodule
                 .args([
                     "resize",
                     "--phase",
-                    "post-route",
+                    "post-grt",
                     "--base-rev",
                     rev,
                     "--repair-hold",
@@ -825,6 +825,113 @@ endmodule
     assert_eq!(repaired["routing_invalidated"], true);
     let def = execute(cli(&workspace).arg("export-def"));
     verify_placement(&def, &workspace);
+}
+
+#[test]
+fn post_route_changes_only_equivalent_masters_and_preserves_wire_records() {
+    let Some(mut pdk) = pdk(Process::Sky) else {
+        eprintln!("SKY130A unavailable, skipping routed resizer test");
+        return;
+    };
+    let scratch = Scratch::new("footprint");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdk");
+    // Make a synthetic cell library for this fixture only. Retain the real
+    // Liberty drive curves and substitute an identical physical abstract.
+    let mut cells = fs::read_to_string(&pdk.cells).unwrap();
+    let strong = pdk.buf.replace("buf_1", "buf_4");
+    let block = |name: &str| {
+        let start = cells.find(&format!("MACRO {name}\n")).unwrap();
+        let end = format!("END {name}\n");
+        start..start + cells[start..].find(&end).unwrap() + end.len()
+    };
+    let copy = cells[block(&pdk.buf)].replace(&pdk.buf, &strong);
+    cells.replace_range(block(&strong), &copy);
+    pdk.cells = scratch.file("synthetic.lef", cells);
+    let sdc=scratch.file("repair.sdc","create_clock -name core -period 1.5\nset_input_delay -clock core 0.02 [get_ports a]\nset_output_delay -clock core 0.02 [get_ports y]\nset_load 0.12 [get_ports y]\nset_max_transition 0.7 [current_design]\n");
+    let mut expected = None;
+    for t in ["1", "4", "12"] {
+        let workspace = import_and_place(
+            &scratch,
+            &pdk,
+            t,
+            format!(
+                "module chip(input a, output y); wire n; {buf} u0 (.A(a),.X(n)); {buf} u1 (.A(n),.X(y)); endmodule\n",
+                buf = pdk.buf
+            ),
+            Some(&fixtures.join("sky130-power-io.json")),
+        );
+        execute(
+            cli(&workspace)
+                .args([
+                    "--threads",
+                    t,
+                    "route",
+                    "--scope",
+                    "all",
+                    "--base-rev",
+                    "rev2",
+                    "--config",
+                ])
+                .arg(fixtures.join("sky130-routing.json")),
+        );
+        let original = execute(cli(&workspace).arg("export-def"));
+        let mut cmd = cli(&workspace);
+        cmd.args([
+            "--threads",
+            t,
+            "resize",
+            "--phase",
+            "post-route",
+            "--base-rev",
+            "rev3",
+            "--sdc",
+        ])
+        .arg(&sdc)
+        .arg("--json");
+        for (corner, lib) in ["tt", "ss", "ff"].iter().zip(&pdk.library) {
+            cmd.arg("--lib").arg(format!("{corner}={}", lib.display()));
+        }
+        let r: Value = serde_json::from_str(&execute(&mut cmd)).unwrap();
+        assert_eq!(r["routed_nets_used"], 3, "{r}");
+        assert_eq!(r["routing_invalidated"], false);
+        assert!(r["transforms"]["upsized"].as_u64().unwrap() > 0, "{r}");
+        assert_eq!(r["new_rev"], "rev4");
+        assert_eq!(r["after"].as_array().unwrap().len(), 3);
+        assert!(
+            r["before"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["setup_violations"].as_u64().unwrap() > 0)
+        );
+        assert!(
+            r["before"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["drvs"]["slew"].as_u64().unwrap() > 0)
+        );
+        for corner in r["after"].as_array().unwrap() {
+            assert_eq!(corner["setup_violations"], 0);
+            assert_eq!(corner["hold_violations"], 0);
+            assert_eq!(corner["drvs"], json!({"slew":0,"cap":0,"fanout":0}));
+        }
+        for file in ["routing.rbin", "instances.rbin", "physical.rbin"] {
+            let bytes =
+                |rev: &str| fs::read(workspace.join("revisions").join(rev).join(file)).unwrap();
+            assert!(bytes("rev3") == bytes("rev4"), "{file} changed");
+        }
+        let def = execute(cli(&workspace).arg("export-def"));
+        let v = execute(cli(&workspace).arg("export-verilog"));
+        assert!(def.contains(&strong) && v.contains(&strong));
+        assert_eq!(def.replace(&strong, &pdk.buf), original);
+        verify_placement(&def, &workspace);
+        let sample = (def, v, r["after"].clone(), r["transforms"].clone());
+        if let Some(first) = &expected {
+            assert_eq!(first, &sample);
+        }
+        expected = Some(sample);
+    }
 }
 
 #[test]

@@ -7,6 +7,7 @@ mod density;
 pub(super) mod diagnostics;
 mod optimizer;
 mod poisson;
+pub(super) mod timing;
 mod wire;
 
 const HARD_TOTAL_WORK: u64 = 384_000_000_000;
@@ -272,6 +273,8 @@ pub struct ElectrostaticReport {
     pub maximum_poisson_residual: Option<f64>,
     pub counts: Counters,
     pub stages: Vec<StageReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timing_updates: Vec<timing::TimingUpdate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute_device: Option<String>,
 }
@@ -423,6 +426,7 @@ struct Model<'a> {
     fillers: usize,
     bodies: Vec<density::Body>,
     degree: Vec<f64>,
+    weights: Vec<u32>,
     max_net_pins: usize,
     modeled_pins: usize,
     total_pins: usize,
@@ -433,6 +437,12 @@ struct Model<'a> {
     boundary: Vec<(usize, usize)>,
 }
 impl Model<'_> {
+    fn weight(&self, k: usize) -> u32 {
+        self.weights
+            .get(k)
+            .copied()
+            .unwrap_or_else(|| self.problem.weight(k))
+    }
     fn objects(&self) -> usize {
         self.real + self.fillers
     }
@@ -724,6 +734,7 @@ fn prepare_model<'a>(
         fillers: 0,
         bodies,
         degree,
+        weights: Vec::new(),
         max_net_pins: config.max_net_pins.min(pins),
         modeled_pins,
         total_pins: pins,
@@ -898,10 +909,14 @@ pub(super) fn refine_with_device(
     baseline: (PlaceResult, bool),
     region: Option<Rect>,
     device: rusteda_compute::device::DeviceChoice,
+    feedback: Option<&mut timing::TimingFeedback<'_>>,
 ) -> Result<PlaceResult> {
-    refine_observed(problem, config, limits, baseline, region, device, None)
+    refine_observed(
+        problem, config, limits, baseline, region, device, None, feedback,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refine_observed(
     problem: &PlaceProblem,
     config: &PlaceConfig,
@@ -910,7 +925,12 @@ fn refine_observed(
     region: Option<Rect>,
     device: rusteda_compute::device::DeviceChoice,
     mut capture: Option<&mut diagnostics::Capture<'_>>,
+    callback: Option<&mut timing::TimingFeedback<'_>>,
 ) -> Result<PlaceResult> {
+    let mut feedback = timing::Feedback {
+        callback,
+        error: None,
+    };
     use rusteda_compute::device::{DeviceChoice, WorkloadProfile, select_device};
     use rusteda_compute::{BackendKind, GpuRuntime, InputOrigin};
 
@@ -940,6 +960,7 @@ fn refine_observed(
         maximum_poisson_residual: None,
         counts: Counters::default(),
         stages: Vec::new(),
+        timing_updates: Vec::new(),
         compute_device: None,
     };
     if problem.widths.is_empty() {
@@ -1103,6 +1124,7 @@ fn refine_observed(
             &mut meter,
             &mut report,
             capture.as_deref_mut(),
+            &mut feedback,
         )?;
         if let Some(capture) = capture.as_deref_mut() {
             capture.released = meter.work.release_reserved();
@@ -1207,6 +1229,9 @@ fn refine_observed(
         capture.final_work = work.used;
         capture.final_counts = counts.clone();
     }
+    if let Some(error) = feedback.error {
+        return Err(error);
+    }
     if let Err(failure) = attempt {
         if capture.is_some() {
             return Err(match failure {
@@ -1262,6 +1287,7 @@ pub(super) fn skipped_seeded(
         maximum_poisson_residual: None,
         counts: Counters::default(),
         stages: Vec::new(),
+        timing_updates: Vec::new(),
         compute_device: None,
     }
 }

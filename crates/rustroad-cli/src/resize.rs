@@ -11,6 +11,11 @@ use std::path::{Path, PathBuf};
 pub(crate) struct Args {
     #[arg(long)]
     base_rev: String,
+    /// Export the final routed revision after checked master swaps.
+    #[arg(long)]
+    out_def: Option<PathBuf>,
+    #[arg(long)]
+    out_verilog: Option<PathBuf>,
     /// Prohibited cells. Repeat or comma-separate names and * or ? globs.
     #[arg(long, value_delimiter = ',')]
     dont_use: Vec<String>,
@@ -100,6 +105,7 @@ impl Args {
         workspace: &Path,
         placement: &Limits,
         connectivity: &ConnectivityLimits,
+        parser_limits: &rustroad_formats::verilog::VerilogLimits,
         ctx: RunContext,
     ) -> Result<(), Box<dyn std::error::Error>> {
         if ctx.is_verbose() {
@@ -109,6 +115,16 @@ impl Args {
                 ctx.device.name()
             );
         }
+        if (self.out_def.is_some() || self.out_verilog.is_some())
+            && !matches!(self.phase, PhaseArg::Route)
+        {
+            return Err("routed exports require --phase post-route".into());
+        }
+        let base_rev = if self.base_rev == "HEAD" && matches!(self.phase, PhaseArg::Route) {
+            rustroad_workspace::head_revision(workspace)?
+        } else {
+            self.base_rev
+        };
         let mut liberty: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (corner, path) in self.libraries {
             liberty.entry(corner).or_default().push(path);
@@ -132,7 +148,7 @@ impl Args {
         let report = rustroad_resizer::resize_with_device(
             workspace,
             &Request {
-                base_rev: self.base_rev,
+                base_rev,
                 dont_use: self.dont_use,
                 liberty,
                 sdc: self.sdc,
@@ -158,7 +174,8 @@ impl Args {
                     post_resize_detail_passes: self.post_resize_detail_passes,
                     routing_config: self
                         .routing_config
-                        .map(|p| rustroad_workspace::resize::read_routing_config(&p))
+                        .as_deref()
+                        .map(rustroad_workspace::resize::read_routing_config)
                         .transpose()?,
                     long_wire_cap_ff_per_um: self.long_wire_cap_ff_per_um,
                     slew_derate: self.slew_derate,
@@ -172,6 +189,17 @@ impl Args {
             connectivity,
             ctx.device,
         )?;
+        if self.out_def.is_some() || self.out_verilog.is_some() {
+            crate::export_routed(
+                workspace,
+                placement,
+                parser_limits,
+                self.out_def,
+                self.out_verilog,
+                crate::routing_export_memory_mib(self.routing_config.as_deref()),
+                Some(&report.new_rev),
+            )?;
+        }
         if ctx.is_json(self.json) {
             return crate::emit(&report);
         }

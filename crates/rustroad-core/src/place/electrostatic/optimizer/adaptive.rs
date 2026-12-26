@@ -101,6 +101,7 @@ impl Checkpoint {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     model: &mut Model<'_>,
     density: &mut density::Density,
@@ -109,6 +110,7 @@ pub(super) fn run(
     meter: &mut Meter<'_>,
     report: &mut ElectrostaticReport,
     mut capture: Option<&mut Capture<'_>>,
+    feedback: &mut super::super::timing::Feedback<'_, '_>,
 ) -> Result<Output, Failure> {
     let target = f64::from(
         cfg.overflow_target_milli
@@ -249,12 +251,22 @@ pub(super) fn run(
         // defines a different energy, so restart momentum and rebase the
         // checkpoint and force at this same accepted position.
         let mut value = value;
-        let mut changed = false;
-        if density.overflow < 0.20
+        let reweighted = meter.counts.evaluations < cfg.max_evaluations
+            && feedback.update(model, &y, density.overflow, meter, report)?;
+        let inflated = if density.overflow < 0.20
             && meter.counts.evaluations < cfg.max_evaluations
             && let Some(spacing) = pitch.take()
-            && super::super::congestion::inflate(model, &y, spacing, meter)?
         {
+            super::super::congestion::inflate(model, &y, spacing, meter)?
+        } else {
+            false
+        };
+        let changed = reweighted || inflated;
+        if changed {
+            // GPU plans cache net weights. Rebuild them at the new objective.
+            if reweighted {
+                scratch = wire::Scratch::default();
+            }
             value = evaluate(
                 model,
                 density,
@@ -264,7 +276,6 @@ pub(super) fn run(
                 meter,
                 report,
             )?;
-            changed = true;
             a = 1.0;
             meter.counts.momentum_restarts += 1;
         }

@@ -134,7 +134,7 @@ impl GpuWaPlan {
             let end = u32::try_from(pin_cell.len())
                 .map_err(|_| Failure::Numerical("gpu_wa_pin_range"))?;
             net_ptr.push(end);
-            net_w.push(f64::from(model.problem.weight(k)) / 1000.0);
+            net_w.push(f64::from(model.weight(k)) / 1000.0);
         }
         let n_slots = model.real.saturating_add(1);
         Ok(Self {
@@ -333,7 +333,7 @@ pub(super) fn evaluate(
             if net.len() < 2 || net.len() > model.max_net_pins {
                 continue;
             }
-            let weight = f64::from(model.problem.weight(k)) / 1000.0;
+            let weight = f64::from(model.weight(k)) / 1000.0;
             let pins = &c.derivative[d..d + net.len()];
             length += c.energy[e][2];
             energy += weight * c.energy[e][0];

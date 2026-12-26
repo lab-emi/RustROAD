@@ -5,7 +5,9 @@
 pub mod family;
 mod legalize;
 mod model;
+pub mod placement;
 mod rc;
+mod routed;
 mod session;
 mod transforms;
 
@@ -282,6 +284,10 @@ pub struct Report {
     pub forward_nodes_evaluated: u64,
     pub post_detail_retimed: bool,
     pub routed_nets_used: usize,
+    /// Directed, cross-corner equivalent master pairs with identical geometry.
+    /// No available pair means no extraction, no timing claim, and no new revision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compatible_master_pairs: Option<usize>,
     pub routing_invalidated: bool,
     pub wall_ms: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -360,6 +366,20 @@ pub fn resize_with_device(
         dont_use,
         slew_ns * request.limits.slew_derate,
     );
+    if request.phase == Phase::PostRoute {
+        return routed::repair(
+            session,
+            request,
+            connectivity,
+            device,
+            start,
+            masters,
+            catalog.layer_rc,
+            families,
+            libs,
+            sdc,
+        );
+    }
     let design = &metadata.design;
     let legal = legalize::Legalizer::new(design, bundle, snapshot.records(), &request.limits)?;
     let rates = rc::WireModel::new(
@@ -490,6 +510,7 @@ pub fn resize_with_device(
         forward_nodes_evaluated: out.forward_nodes,
         post_detail_retimed: retimed,
         routed_nets_used,
+        compatible_master_pairs: None,
         routing_invalidated,
         wall_ms: start.elapsed().as_secs_f64() * 1000.0,
         compute_device,

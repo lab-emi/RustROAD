@@ -1454,3 +1454,53 @@ fn actual_macro_envelope_deposits_its_full_keepout_once() {
     assert_eq!(d.capacity[17 * 64 + 32], 0.0);
     assert!(d.capacity[14 * 64 + 32] > 0.0);
 }
+
+#[test]
+fn neutral_feedback_matches_omission_and_is_repeatable() {
+    use rusteda_compute::device::DeviceChoice;
+    let p = problem();
+    let core = super::interval_region(&p).unwrap();
+    let pc = PlaceConfig {
+        electrostatic: Some(ElectrostaticConfig {
+            overflow_target_milli: Some(1),
+            max_iterations: 200,
+            max_evaluations: 400,
+            max_fillers: 64,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let run = |t| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(t)
+            .build()
+            .unwrap()
+            .install(|| {
+                let mut weights = |spans: &[[i64; 2]]| {
+                    assert_eq!(spans.len(), p.nets.len());
+                    assert!(spans.iter().flatten().any(|&v| v > 0));
+                    Ok(vec![1000; spans.len()])
+                };
+                super::super::place_with_feedback(
+                    &p,
+                    &pc,
+                    &PlaceLimits::default(),
+                    core,
+                    None,
+                    DeviceChoice::Cpu,
+                    Some(&mut weights),
+                )
+                .unwrap()
+            })
+    };
+    let base = super::super::place_in_region(&p, &pc, &PlaceLimits::default(), core).unwrap();
+    assert!(base.electrostatic.unwrap().timing_updates.is_empty());
+    let first = run(1).electrostatic.unwrap().timing_updates;
+    assert!(!first.is_empty());
+    for threads in [1, 4, 12] {
+        let result = run(threads);
+        assert_eq!(result.positions, base.positions);
+        assert_eq!(result.hpwl, base.hpwl);
+        assert_eq!(result.electrostatic.unwrap().timing_updates, first);
+    }
+}

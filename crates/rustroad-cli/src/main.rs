@@ -194,6 +194,28 @@ impl EcoBudgetArgs {
     }
 }
 
+#[derive(clap::Args)]
+struct PlaceArgs {
+    #[arg(long)]
+    base_rev: String,
+    /// Timing-driven net weights (`rustroad.net-weights.v1`, analytic placer only).
+    #[arg(long)]
+    net_weights: Option<PathBuf>,
+    /// Refresh slow-corner slack weights during fixed-IO global placement.
+    #[arg(long, requires_all=["timing_lib","timing_rc_profile"], conflicts_with_all=["seed","net_weights"])]
+    timing_sdc: Option<PathBuf>,
+    #[arg(long, requires = "timing_sdc")]
+    timing_lib: Vec<PathBuf>,
+    #[arg(long, requires = "timing_sdc")]
+    timing_rc_profile: Option<PathBuf>,
+    #[arg(long, requires = "timing_sdc")]
+    timing_alpha_milli: Option<u32>,
+    /// ECO placement seed (`rustroad.placement-seed.v1`): seeded cells are
+    /// legalized from their seed, new cells start at their neighbours.
+    #[arg(long)]
+    seed: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Print documented JSON schemas and copy-pasteable examples for config files.
@@ -227,17 +249,7 @@ enum Command {
         physical_config: Option<PathBuf>,
     },
     /// Place standard cells with analytic/electrostatic global placement and row legalization.
-    Place {
-        #[arg(long)]
-        base_rev: String,
-        /// Timing-driven net weights (`rustroad.net-weights.v1`, analytic placer only).
-        #[arg(long)]
-        net_weights: Option<PathBuf>,
-        /// ECO placement seed (`rustroad.placement-seed.v1`): seeded cells are
-        /// legalized from their seed, new cells start at their neighbours.
-        #[arg(long)]
-        seed: Option<PathBuf>,
-    },
+    Place(PlaceArgs),
     /// [diagnostic] Research-only stage-current observations; writes no physical design revision.
     #[command(hide = true)]
     PlaceP1Diagnose {
@@ -1213,7 +1225,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
     match cli.command {
-        Command::Resize(args) => args.run(&workspace, &limits, &connection_limits, ctx),
+        Command::Resize(args) => {
+            args.run(&workspace, &limits, &connection_limits, &parser_limits, ctx)
+        }
         Command::Init { base_rev, input } => {
             let design = rustroad_workspace::read_design(&input, &limits)?;
             emit(&rustroad_workspace::init(
@@ -1244,18 +1258,35 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 &parser_limits,
             )?)
         }
-        Command::Place {
+        Command::Place(PlaceArgs {
             base_rev,
             net_weights,
             seed,
-        } => {
-            let summary = rustroad_workspace::place_with_device(
+            timing_sdc,
+            timing_lib,
+            timing_rc_profile,
+            timing_alpha_milli,
+        }) => {
+            let mut feedback = timing_sdc
+                .as_deref()
+                .zip(timing_rc_profile.as_deref())
+                .map(|(sdc, profile)| {
+                    rustroad_resizer::placement::feedback(
+                        sdc,
+                        &timing_lib,
+                        profile,
+                        timing_alpha_milli.unwrap_or(1000),
+                    )
+                })
+                .transpose()?;
+            let summary = rustroad_workspace::place_with_feedback(
                 &workspace,
                 &base_rev,
                 &limits,
                 net_weights.as_deref(),
                 seed.as_deref(),
                 ctx.device,
+                feedback.as_deref_mut(),
             )?;
             if ctx.is_verbose() {
                 let device_note = summary
@@ -1336,37 +1367,15 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 },
                 &limits,
             )?;
-            if out_def.is_some() || out_verilog.is_some() {
-                let snapshot = rustroad_workspace::read_with(
-                    &workspace,
-                    &limits,
-                    rustroad_workspace::ReadOptions {
-                        routes: out_def.is_some(),
-                    },
-                )?;
-                if let Some(path) = &out_def {
-                    let file = std::fs::File::create(path)?;
-                    let mut output = io::BufWriter::with_capacity(256 * 1024, file);
-                    snapshot.export_def(&mut output)?;
-                    output.flush()?;
-                }
-                if let Some(path) = &out_verilog {
-                    let file = std::fs::File::create(path)?;
-                    let mut output = io::BufWriter::with_capacity(256 * 1024, file);
-                    let mut syntax = parser_limits.clone();
-                    syntax.max_input_bytes = 256 * 1024 * 1024;
-                    snapshot.export_verilog_bounded(
-                        rustroad_workspace::netlist_export::SupplyMode::Logical,
-                        &rustroad_workspace::netlist_export::ExportLimits {
-                            verilog: syntax,
-                            memory_mib: routing_export_memory_mib(Some(config.as_path())),
-                            max_work: 50_000_000,
-                        },
-                        &mut output,
-                    )?;
-                    output.flush()?;
-                }
-            }
+            export_routed(
+                &workspace,
+                &limits,
+                &parser_limits,
+                out_def,
+                out_verilog,
+                routing_export_memory_mib(Some(config.as_path())),
+                None,
+            )?;
             emit(&report)
         }
         Command::ExportRoutes => {
@@ -1726,37 +1735,15 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 },
                 &limits,
             )?;
-            if out_def.is_some() || out_verilog.is_some() {
-                let snapshot = rustroad_workspace::read_with(
-                    &workspace,
-                    &limits,
-                    rustroad_workspace::ReadOptions {
-                        routes: out_def.is_some(),
-                    },
-                )?;
-                if let Some(path) = &out_def {
-                    let file = std::fs::File::create(path)?;
-                    let mut output = io::BufWriter::with_capacity(256 * 1024, file);
-                    snapshot.export_def(&mut output)?;
-                    output.flush()?;
-                }
-                if let Some(path) = &out_verilog {
-                    let file = std::fs::File::create(path)?;
-                    let mut output = io::BufWriter::with_capacity(256 * 1024, file);
-                    let mut syntax = parser_limits.clone();
-                    syntax.max_input_bytes = 256 * 1024 * 1024;
-                    snapshot.export_verilog_bounded(
-                        rustroad_workspace::netlist_export::SupplyMode::Logical,
-                        &rustroad_workspace::netlist_export::ExportLimits {
-                            verilog: syntax,
-                            memory_mib: export_mem_mib,
-                            max_work: 50_000_000,
-                        },
-                        &mut output,
-                    )?;
-                    output.flush()?;
-                }
-            }
+            export_routed(
+                &workspace,
+                &limits,
+                &parser_limits,
+                out_def,
+                out_verilog,
+                export_mem_mib,
+                None,
+            )?;
             if ctx.is_json(json) {
                 emit(&report)
             } else if ctx.quiet {
@@ -1910,6 +1897,52 @@ fn main() {
 
 /// Honor `track_router.memory_mib` (or top-level `memory_mib`) from the routing config JSON
 /// for the post-route Verilog export (falling back to 2048 MiB when absent, clamped to `netlist_export` bounds).
+fn export_routed(
+    workspace: &std::path::Path,
+    limits: &rustroad_core::Limits,
+    parser_limits: &rustroad_formats::verilog::VerilogLimits,
+    out_def: Option<PathBuf>,
+    out_verilog: Option<PathBuf>,
+    export_mem_mib: u64,
+    expected: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if out_def.is_some() || out_verilog.is_some() {
+        let snapshot = rustroad_workspace::read_with(
+            workspace,
+            limits,
+            rustroad_workspace::ReadOptions {
+                routes: out_def.is_some(),
+            },
+        )?;
+        if expected.is_some_and(|r| r != snapshot.metadata().revision) {
+            return Err("workspace changed before post-route export".into());
+        }
+        if let Some(path) = &out_def {
+            let file = std::fs::File::create(path)?;
+            let mut output = io::BufWriter::with_capacity(256 * 1024, file);
+            snapshot.export_def(&mut output)?;
+            output.flush()?;
+        }
+        if let Some(path) = &out_verilog {
+            let file = std::fs::File::create(path)?;
+            let mut output = io::BufWriter::with_capacity(256 * 1024, file);
+            let mut syntax = parser_limits.clone();
+            syntax.max_input_bytes = 256 * 1024 * 1024;
+            snapshot.export_verilog_bounded(
+                rustroad_workspace::netlist_export::SupplyMode::Logical,
+                &rustroad_workspace::netlist_export::ExportLimits {
+                    verilog: syntax,
+                    memory_mib: export_mem_mib,
+                    max_work: 50_000_000,
+                },
+                &mut output,
+            )?;
+            output.flush()?;
+        }
+    }
+    Ok(())
+}
+
 fn routing_export_memory_mib(config_path: Option<&std::path::Path>) -> u64 {
     let from_cfg = config_path
         .and_then(|p| std::fs::read_to_string(p).ok())

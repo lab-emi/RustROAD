@@ -39,7 +39,7 @@ fn evaluate(
     meter.work(model.boundary.len() as u64)?;
     for &(k, c) in &model.boundary {
         let (axis, sign, distance) = nearest_wall(model.pin(k, 0, positions)?, model.domain.extent);
-        let pull = 0.16 * f64::from(model.problem.weight(k)) / 1000.0;
+        let pull = 0.16 * f64::from(model.weight(k)) / 1000.0;
         wire += pull * distance;
         wire_gradient[c][axis] += sign * pull;
     }
@@ -96,6 +96,7 @@ fn diagonal(model: &Model<'_>, i: usize, weight: f64) -> Result<f64, Failure> {
     }
     Ok(value)
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     model: &mut Model<'_>,
     density: &mut density::Density,
@@ -104,9 +105,12 @@ pub(super) fn run(
     meter: &mut Meter<'_>,
     report: &mut ElectrostaticReport,
     mut capture: Option<&mut super::diagnostics::Capture<'_>>,
+    feedback: &mut super::timing::Feedback<'_, '_>,
 ) -> Result<Output, Failure> {
     if cfg.overflow_target_milli.is_some() {
-        return adaptive::run(model, density, initial, cfg, meter, report, capture);
+        return adaptive::run(
+            model, density, initial, cfg, meter, report, capture, feedback,
+        );
     }
     let n = model.objects();
     let mut x = initial;

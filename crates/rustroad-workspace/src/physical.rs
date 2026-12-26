@@ -1661,6 +1661,10 @@ pub(super) fn plan_supply(
     crate::segmented_supply::build(design, bundle, &rows)
 }
 
+/// Called in canonical net order after fixing IO and before inserting taps.
+pub type PlacementTiming<'a> =
+    dyn FnMut(&PhysicalBundle, &[usize], &[[i64; 2]]) -> rustroad_core::Result<Vec<u32>> + 'a;
+
 pub(super) fn prepare_with_device(
     design: &mut Design,
     bundle: &mut PhysicalBundle,
@@ -1668,6 +1672,7 @@ pub(super) fn prepare_with_device(
     limits: &Limits,
     device: rusteda_compute::device::DeviceChoice,
     supply: SupplyGrid,
+    feedback: Option<&mut PlacementTiming<'_>>,
 ) -> Result<(Vec<Placed>, usize)> {
     let cfg = bundle
         .config
@@ -1712,6 +1717,7 @@ pub(super) fn prepare_with_device(
             limits,
             device,
             &supply,
+            None,
         )?;
         let plan = reoptimize_io_plan_from_placed(design, bundle, &provisional, &supply)?;
         bundle.config.as_mut().expect("checked above").io_plan = Some(plan);
@@ -1739,6 +1745,7 @@ pub(super) fn prepare_with_device(
             limits,
             device,
             &supply,
+            feedback,
         )?;
         if let Some(first) = io_pass {
             report.work = report
@@ -2489,6 +2496,7 @@ fn fixed_pin_centre(
 /// One owned compute problem borrowing the existing immutable physical config.
 pub(crate) struct AnalyticProblem<'config> {
     pub(crate) moving: Vec<usize>,
+    selected: Vec<usize>,
     pub(crate) problem: rustroad_core::place::PlaceProblem,
     pub(crate) limits: rustroad_core::place::PlaceLimits,
     pub(crate) config: &'config rustroad_core::place::PlaceConfig,
@@ -2762,6 +2770,7 @@ fn analytic_problem<'config>(
         admission.io_pins = Some(io);
     }
     Ok(AnalyticProblem {
+        selected,
         moving,
         problem,
         limits: place_limits,
@@ -2864,6 +2873,7 @@ pub(super) fn post_resize_detail(
 }
 
 /// Analytic placement precedes physical tap/filler insertion, as before.
+#[allow(clippy::too_many_arguments)]
 fn analytic_with_device(
     design: &Design,
     bundle: &PhysicalBundle,
@@ -2872,6 +2882,7 @@ fn analytic_with_device(
     limits: &Limits,
     device: rusteda_compute::device::DeviceChoice,
     supply: &SupplyGrid,
+    feedback: Option<&mut PlacementTiming<'_>>,
 ) -> Result<PlacementReport> {
     let gap = i64::from(bundle.config.as_ref().unwrap().cell_spacing_sites)
         .checked_mul(design.site.width)
@@ -2881,6 +2892,7 @@ fn analytic_with_device(
         mut problem,
         limits: place_limits,
         config: pc,
+        selected,
         weight_use,
     } = analytic_problem(design, bundle, placed, gap, limits, io_mode, None)?;
     problem.intervals = exclude_supply(design, bundle, supply, problem.intervals)?;
@@ -2909,6 +2921,7 @@ fn analytic_with_device(
     let pc = &solver;
     let mut seed_use = None;
     let mut seeds = Vec::new();
+    let mut callback = feedback.map(|f| move |spans: &[[i64; 2]]| f(bundle, &selected, spans));
     let mut result = match &bundle.placement_seed {
         Some(seed) => {
             seed.validate()?;
@@ -2936,20 +2949,17 @@ fn analytic_with_device(
             }
             rustroad_core::place::place_seeded(&problem, &seeds, &seeded_config, &place_limits)?
         }
-        None if io_mode == PlacementIo::Warm => rustroad_core::place::refine_from_legal(
+        None if pc.electrostatic.is_some() => rustroad_core::place::place_with_feedback(
             &problem,
             pc,
             &place_limits,
             design.core_area,
-            moving.iter().map(|&i| [placed[i].x, placed[i].y]).collect(),
+            (io_mode == PlacementIo::Warm)
+                .then(|| moving.iter().map(|&i| [placed[i].x, placed[i].y]).collect()),
             device,
-        )?,
-        None if pc.electrostatic.is_some() => rustroad_core::place::place_in_region_with_device(
-            &problem,
-            pc,
-            &place_limits,
-            design.core_area,
-            device,
+            callback
+                .as_mut()
+                .map(|f| f as &mut rustroad_core::place::TimingFeedback<'_>),
         )?,
         None => rustroad_core::place::place_with_device(&problem, pc, &place_limits, device)?,
     };

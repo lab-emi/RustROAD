@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Workspace boundaries for in-memory physical ECOs.
+mod routed;
 use crate::pdk::PhysicalBundle;
 use crate::routing::{self, RoutingConfig};
 use crate::{Error, Result, Snapshot, Stage, pdk, physical};
+pub use routed::{commit_routed, identical_footprint};
 use rustroad_core::connectivity::{ConnectivityLimits, Master};
 use rustroad_core::routing::{CandidatePin, RouteInput};
 use rustroad_core::{Cell, Limits, Placed};

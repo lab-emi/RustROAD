@@ -283,6 +283,15 @@ impl Timing {
         Ok((summaries, record.evaluated.iter().sum()))
     }
 
+    /// Rebind live HPWL parasitics while retaining compiled Liberty and verified waveforms.
+    pub(crate) fn update_wires(&mut self, rc: &mut RcTable) -> Result<()> {
+        let (state, _) = self
+            .analyze_state(&self.current.netlist, rc, None, None, true)?
+            .ok_or_else(|| Error::Invalid("placement timing refresh failed".into()))?;
+        self.current.state = state;
+        Ok(())
+    }
+
     pub fn view(&self) -> TimingView<'_> {
         let c = &self.current;
         TimingView {

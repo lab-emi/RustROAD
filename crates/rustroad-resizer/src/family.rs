@@ -638,3 +638,32 @@ fn input_delay_uses_related_pin_polarity_and_liberty_time_units() {
     assert_eq!(delay("B"), Some(0.05));
     assert_eq!(delay("absent"), None);
 }
+
+impl Families {
+    /// Liberty equivalence across *all* libraries is necessary but does not
+    /// imply routing compatibility. Do this intersection once per master.
+    pub(crate) fn routed_variants(
+        &self,
+        masters: &BTreeMap<String, Master>,
+    ) -> BTreeMap<String, Vec<(String, bool)>> {
+        let mut result = BTreeMap::new();
+        for f in self.families.iter().filter(|f| !f.sequential) {
+            for (i, a) in f.variants.iter().enumerate() {
+                for (j, b) in f.variants.iter().enumerate() {
+                    if i != j
+                        && rustroad_workspace::resize::identical_footprint(
+                            &masters[&a.name],
+                            &masters[&b.name],
+                        )
+                    {
+                        result
+                            .entry(a.name.clone())
+                            .or_insert_with(Vec::new)
+                            .push((b.name.clone(), j > i));
+                    }
+                }
+            }
+        }
+        result
+    }
+}
